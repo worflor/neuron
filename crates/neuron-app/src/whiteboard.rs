@@ -247,13 +247,49 @@ fn board_save(pen: &Pen, presets: &[Pen], swatches: &[u32; 8]) {
     }
 }
 
-/// Roll a cohesive 8-swatch ink palette using Neuron's built-in Luma-T model, anchored on `anchor`
-/// while keeping White (`#FFFFFF`) and Graphite (`#2C3038`) pinned at slots 1 & 2 so light and
-/// dark desktops always have crisp utility ink.
+/// Chromatic swatch indices in the 8-slot board palette (slots 1 & 2 stay pinned to White and
+/// Graphite so both dark IDEs and light docs always have crisp utility ink).
+const CHROM_SLOTS: [usize; 6] = [0, 3, 4, 5, 6, 7];
+
+/// Outcome of a deterministic Luma-T palette curation pass (zero RNG).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
-fn roll_board_swatches(anchor: u32, seed: u64) -> [u32; 8] {
+enum CurateKind {
+    /// Luma-T's taste head spotted genuine discordance and tuned only the out-of-place swatches.
+    Repaired(usize),
+    /// The palette already passed Luma-T's taste head (`keep`); stepped to explicit `Asked` round.
+    Variant(usize),
+    /// All chromatic slots were pinned or Luma-T had no stronger move to offer.
+    Unchanged,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn luma_model() -> &'static neuron::assist::learned::Learned {
     static LUMA: std::sync::OnceLock<neuron::assist::learned::Learned> = std::sync::OnceLock::new();
-    let model = LUMA.get_or_init(neuron::assist::learned::Learned::builtin);
+    LUMA.get_or_init(|| {
+        neuron::assist::learned::Learned::open(&neuron::runroot::run_root().join("models"))
+    })
+}
+
+/// Curate the 6 chromatic whiteboard swatches deterministically through Luma-T's learned model
+/// (`Learned::open` — reading the user's real `picker-sessions.jsonl` taste head and Neuron's
+/// saved lighting palette `library`).
+///
+/// Never uses RNG:
+/// - Pins White (`[1]`), Graphite (`[2]`), the active pen color, and all parked `presets`.
+/// - First asks Luma-T's unasked judgement (`propose(model, &scene)`): if it flags discordant
+///   swatches (`Scope::Aside` / `Scope::Palette`), repairs ONLY those.
+/// - If the palette already fits (`keep`), respects restraint and steps deterministically through
+///   `Asked { model, round }` ranked alternatives when explicitly requested.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn curate_board_swatches(
+    swatches: &[u32; 8],
+    anchor: u32,
+    presets: &[Pen],
+    library: &[Vec<neuron::lighting::Rgb>],
+    round: usize,
+) -> ([u32; 8], CurateKind) {
+    let model = luma_model();
     let to_rgb = |c: u32| {
         neuron::lighting::Rgb::new(
             ((c >> 16) & 0xFF) as u8,
@@ -265,45 +301,104 @@ fn roll_board_swatches(anchor: u32, seed: u64) -> [u32; 8] {
         (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b)
     };
     let anchor = anchor & 0x00FF_FFFF;
-    let neutral_anchor = anchor == SWATCH_WHITE || anchor == SWATCH_GRAPHITE;
-    let seed_col = if neutral_anchor { PALETTE[0] } else { anchor };
-    // Build 6 chromatic stops; hold stop 0 when anchoring on a chromatic pen.
-    let base_stops: Vec<neuron::spectrum::Stop> = (0..6usize)
-        .map(|i| neuron::spectrum::Stop {
+    let preset_cols: Vec<u32> = presets.iter().map(|p| p.color & 0x00FF_FFFF).collect();
+    let stops: Vec<neuron::spectrum::Stop> = CHROM_SLOTS
+        .iter()
+        .enumerate()
+        .map(|(i, &slot)| neuron::spectrum::Stop {
             at: i as f32 / 5.0,
-            col: if i == 0 {
-                to_rgb(seed_col)
-            } else {
-                to_rgb(PALETTE[2 + i])
-            },
+            col: to_rgb(swatches[slot]),
         })
         .collect();
-    let held = [!neutral_anchor, false, false, false, false, false];
-    let rolled = neuron::assist::roll::roll(
-        Some(model),
-        &neuron::assist::roll::Roll {
-            stops: &base_stops,
-            held: &held,
-            selected: 0,
-            library: &[],
-            mode: neuron::assist::roll::Mode::Around,
-            wild: neuron::assist::roll::Wild::Lively,
-            seed,
-        },
-    );
-    let mut out = PALETTE;
+    let pins: Vec<bool> = CHROM_SLOTS
+        .iter()
+        .map(|&slot| {
+            let c = swatches[slot] & 0x00FF_FFFF;
+            c == anchor || preset_cols.contains(&c)
+        })
+        .collect();
+    let selected = CHROM_SLOTS
+        .iter()
+        .position(|&slot| (swatches[slot] & 0x00FF_FFFF) == anchor)
+        .unwrap_or(0);
+    let scene = neuron::assist::Scene {
+        stops,
+        interp: neuron::spectrum::Interp::Oklab,
+        before: None,
+        selected,
+        pins,
+        open: false,
+        library: library.to_vec(),
+    };
+    let mut out = *swatches;
     out[1] = SWATCH_WHITE;
     out[2] = SWATCH_GRAPHITE;
-    let slots = [0usize, 3, 4, 5, 6, 7];
-    for (k, &slot) in slots.iter().enumerate() {
-        if let Some(stop) = rolled.get(k) {
-            out[slot] = to_u32(stop.col);
+
+    // Pass 1 (round == 0): unasked judgement — fix genuine discordance only.
+    if round == 0 {
+        let slate = neuron::assist::propose(model, &scene);
+        let mut changed = 0usize;
+        if let Some(pal_offer) = slate
+            .offers
+            .iter()
+            .find(|o| o.scope == neuron::assist::Scope::Palette)
+        {
+            for (i, &slot) in CHROM_SLOTS.iter().enumerate() {
+                if let Some(st) = pal_offer.stops.get(i) {
+                    let c = to_u32(st.col);
+                    if c != (out[slot] & 0x00FF_FFFF) {
+                        out[slot] = c;
+                        changed += 1;
+                    }
+                }
+            }
+        } else {
+            // Merge individual `Aside` doubts ("would sit better here").
+            for offer in slate
+                .offers
+                .iter()
+                .filter(|o| o.scope == neuron::assist::Scope::Aside)
+            {
+                for (i, &slot) in CHROM_SLOTS.iter().enumerate() {
+                    if let Some(st) = offer.stops.get(i) {
+                        let c = to_u32(st.col);
+                        if c != (swatches[slot] & 0x00FF_FFFF) && c != (out[slot] & 0x00FF_FFFF) {
+                            out[slot] = c;
+                            changed += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if changed > 0 {
+            return (out, CurateKind::Repaired(changed));
         }
     }
-    if !neutral_anchor {
-        out[0] = anchor;
+
+    // Pass 2: explicit deterministic `Asked` paging through Luma-T's ranked modes.
+    let asked = neuron::assist::learned::Asked { model, round };
+    let slate = neuron::assist::propose(&asked, &scene);
+    let chosen = slate
+        .offers
+        .iter()
+        .find(|o| o.scope == neuron::assist::Scope::Palette)
+        .or_else(|| slate.offers.first());
+    if let Some(offer) = chosen {
+        let mut changed = 0usize;
+        for (i, &slot) in CHROM_SLOTS.iter().enumerate() {
+            if let Some(st) = offer.stops.get(i) {
+                let c = to_u32(st.col);
+                if c != (out[slot] & 0x00FF_FFFF) {
+                    out[slot] = c;
+                    changed += 1;
+                }
+            }
+        }
+        if changed > 0 {
+            return (out, CurateKind::Variant(round + 1));
+        }
     }
-    out
+    (out, CurateKind::Unchanged)
 }
 
 enum Cmd {
@@ -315,12 +410,12 @@ enum Cmd {
     },
     Pt(f32, f32),
     End,
-    /// Live preview of a snapped shape (300ms dwell) or Shift straight line while still holding.
-    PreviewShape(neuron::shapes::Shape),
+    /// Live preview of a snapped shape (450ms dwell) or Shift straight line (`None` restores freehand).
+    PreviewShape(Option<neuron::shapes::Shape>),
     /// Commit the live stroke AS an exact analytical shape (screen coords).
     EndAsShape(neuron::shapes::Shape),
     /// Copy desktop + ink (auto-cropped to selection or all strokes + padding) to the clipboard.
-    CopyBoard(std::sync::mpsc::Sender<Result<(u32, u32), &'static str>>),
+    CopyBoard(std::sync::mpsc::Sender<Result<(), &'static str>>),
     /// Discard the live stroke entirely (a command-stroke's ghost trail must vanish unkept).
     DropLive,
     /// LIVE command feedback: underglow what the in-flight command stroke would act on —
@@ -359,7 +454,7 @@ enum Cmd {
     /// overlay so a presenter can point and react without leaving marks behind.
     ///   `LaserBegin` start a new trail RUN carrying the CURRENT pen — the trail renders in the same
     ///             material/size you're holding (no hardcoded laser look) and never bridges a lift
-    ///   `LaserPt`   extend the live laser trail to this screen point (a comet that lingers ~2.5s)
+    ///   `LaserPt`   extend the live laser trail to this screen point (a comet that lingers ~0.9s)
     ///   `LaserLift` the hold ended — stop extending; the tail fades on its own
     ///   `PingWheel`  show/move the reactionary-ping radial at the cursor, sector under the aim lit
     ///   Ping       drop a comms ping of this kind at a screen point (blooms, then fades)
@@ -941,6 +1036,36 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
         if neuron::glyph::control_down(vk) {
             let pressed = std::time::Instant::now();
             let start = cursor_pos();
+            // Spatial double-click coherence: a genuine double/triple-click happens in the same
+            // spot (<= 28 px of `last_tap`). If the user tapped to undo/ping and immediately moved
+            // elsewhere to draw a new stroke within `click_window`, flush the pending tap right now
+            // and start the new press cleanly at `taps = 0` so fast sketching is never hijacked
+            // into `command_stroke`.
+            if taps > 0 {
+                let dtx = i64::from(start.0) - i64::from(last_tap.0);
+                let dty = i64::from(start.1) - i64::from(last_tap.1);
+                if dtx * dtx + dty * dty > 28 * 28 {
+                    let laser = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).laser;
+                    match taps {
+                        1 if laser => {
+                            let pc = {
+                                let mut st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                st.veiled = false;
+                                st.pen.color
+                            };
+                            let _ = tx.send(Cmd::Ping(last_tap.0, last_tap.1, PingKind::Here, pc));
+                        }
+                        1 => {
+                            let _ = tx.send(Cmd::Undo);
+                        }
+                        2 => {
+                            let _ = tx.send(Cmd::Deselect);
+                        }
+                        _ => {}
+                    }
+                    taps = 0;
+                }
+            }
             loop {
                 if done() {
                     break 'session;
@@ -1078,9 +1203,9 @@ struct StrokeSmoother {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl StrokeSmoother {
-    const MIN_CUTOFF: f64 = 1.5;
-    const BETA: f64 = 0.012;
-    const D_CUTOFF: f64 = 1.0;
+    const MIN_CUTOFF: f64 = 2.5;
+    const BETA: f64 = 0.015;
+    const D_CUTOFF: f64 = 4.0;
 
     fn new(start: (f64, f64)) -> Self {
         Self {
@@ -1512,7 +1637,7 @@ fn anchor_arrow_to_shapes(
     b: (f32, f32),
     shapes: &[&neuron::shapes::Shape],
 ) -> ((f32, f32), (f32, f32)) {
-    const SNAP_RADIUS: f32 = 18.0;
+    const SNAP_RADIUS: f32 = 12.0;
     let snap_pt = |p: (f32, f32)| -> (f32, f32) {
         let mut best_d = SNAP_RADIUS;
         let mut out = p;
@@ -1633,14 +1758,19 @@ fn blend_water_glaze(under: u32, color: u32, a: u32) -> u32 {
     .to_linear();
     let t = (a as f32 / 150.0).clamp(0.0, 1.0) * 0.85;
     let k = (t * (1.35 - 0.35 * t)).clamp(0.0, 1.0);
-    let glaze = |d: f32, s: f32| d * (1.0 - k + k * s.max(0.04));
+    let af = a as f32 / 255.0;
+    let uaf = ua as f32 / 255.0;
+    // Where `under` is semi-transparent (AA edges), mix the Beer-Lambert glazed overlap (weight
+    // `uaf`) with pure source pigment (weight `1 - uaf`) so edges never lose their hue.
+    let glaze = |d: f32, s: f32| {
+        let g = d * (1.0 - k + k * s.max(0.04));
+        g * uaf + s * (1.0 - uaf)
+    };
     let glazed = neuron::lighting::Rgb::from_linear([
         glaze(u_lin[0], s_lin[0]),
         glaze(u_lin[1], s_lin[1]),
         glaze(u_lin[2], s_lin[2]),
     ]);
-    let af = a as f32 / 255.0;
-    let uaf = ua as f32 / 255.0;
     let oa = ((af + uaf * (1.0 - af)).min(1.0) * 255.0).round() as u32;
     let pr = u32::from(glazed.r) * oa / 255;
     let pg = u32::from(glazed.g) * oa / 255;
@@ -1749,10 +1879,13 @@ fn draw_stroke(
     let mut smoother = StrokeSmoother::new((f64::from(start.0), f64::from(start.1)));
     let mut curve = StrokeCurve::new(start_f);
     let mut emit: Vec<(f32, f32)> = Vec::new();
-    // Live shape-snap dwell state (4px tremor tolerance before lock, 8px breakout hysteresis)
-    // and Shift-hold 15-degree straight-line ruler state.
+    // Live shape-snap dwell state (450ms intentional hold, 4px tremor tolerance before lock,
+    // 8px breakout hysteresis). Shift-ruler is latched ONLY when VK_SHIFT is held at stroke start
+    // so an accidental mid-stroke Shift press never wipes freehand ink.
+    let shift_ruler = neuron::glyph::key_down(0x10);
     let mut dwell_anchor = start_f;
     let mut dwell_since = hold_start;
+    let mut last_raw = start_f;
     let mut preview_shape: Option<neuron::shapes::Shape> = None;
     let mut shift_line: Option<neuron::shapes::Shape> = None;
     let mut last_shift_end = start_f;
@@ -1762,10 +1895,12 @@ fn draw_stroke(
         last_tick = now;
         let p = cursor_pos();
         let pf = (p.0 as f32, p.1 as f32);
-        if neuron::glyph::key_down(0x10) {
-            // VK_SHIFT held: live 15-degree complex-phase straight-line ruler from stroke start.
+        if shift_ruler {
+            // Latched Shift ruler: live 15-degree complex-phase straight line from stroke start.
             let snapped_end = snap_line_phase(start_f, pf);
-            if shift_line.is_none() || (snapped_end.0 - last_shift_end.0).hypot(snapped_end.1 - last_shift_end.1) > 0.5 {
+            if shift_line.is_none()
+                || (snapped_end.0 - last_shift_end.0).hypot(snapped_end.1 - last_shift_end.1) > 1.0
+            {
                 let line = neuron::shapes::Shape::Line {
                     a: (f64::from(start_f.0), f64::from(start_f.1)),
                     b: (f64::from(snapped_end.0), f64::from(snapped_end.1)),
@@ -1773,13 +1908,13 @@ fn draw_stroke(
                 let _ = tx.send(Cmd::PreviewShape(Some(line.clone())));
                 shift_line = Some(line);
                 last_shift_end = snapped_end;
-                preview_shape = None;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
             continue;
-        } else if shift_line.is_some() {
-            shift_line = None;
-            let _ = tx.send(Cmd::PreviewShape(None));
+        }
+        if (pf.0 - last_raw.0).hypot(pf.1 - last_raw.1) > 2.0 {
+            last_raw = pf;
+            last_move = now;
         }
         let drift = (pf.0 - dwell_anchor.0).hypot(pf.1 - dwell_anchor.1);
         if preview_shape.is_some() {
@@ -1805,9 +1940,8 @@ fn draw_stroke(
                 let _ = tx.send(Cmd::Pt(ex, ey));
                 pts.push((ex, ey));
             }
-            last_move = now;
         }
-        if preview_shape.is_none() && dwell_since.elapsed().as_millis() >= 300 && pts.len() >= 8 {
+        if preview_shape.is_none() && dwell_since.elapsed().as_millis() >= 450 && pts.len() >= 8 {
             let body: Vec<neuron::glyph::C> = pts
                 .iter()
                 .map(|pt| neuron::glyph::C::new(f64::from(pt.0), f64::from(pt.1)))
@@ -1837,7 +1971,7 @@ fn draw_stroke(
     }
     // SHAPE INTENT — live dwell preview already locked, or a final beat-still dwell on release.
     let snapped = preview_shape.or_else(|| {
-        let setting = last_move.elapsed().as_millis() >= 300 && pts.len() >= 8;
+        let setting = last_move.elapsed().as_millis() >= 450 && pts.len() >= 8;
         setting
             .then(|| {
                 let body: Vec<neuron::glyph::C> = pts
@@ -1885,27 +2019,16 @@ fn laser_trail(
     });
     let _ = tx.send(Cmd::LaserPt(start_f.0, start_f.1));
     let hold_start = std::time::Instant::now();
-    let mut last_tick = hold_start;
-    let mut smoother = StrokeSmoother::new((f64::from(start.0), f64::from(start.1)));
-    let mut curve = StrokeCurve::new(start_f);
-    let mut emit: Vec<(f32, f32)> = Vec::new();
+    let mut last_sent = start_f;
     while hold_still_active(vk, start_release_seq) && !cancel() && hold_start.elapsed() < MAX_HOLD {
-        let now = std::time::Instant::now();
-        let dt_s = now.duration_since(last_tick).as_secs_f64();
-        last_tick = now;
         let p = cursor_pos();
-        let q = smoother.step((f64::from(p.0), f64::from(p.1)), dt_s);
-        emit.clear();
-        curve.push(q, &mut emit);
-        for &(ex, ey) in &emit {
-            let _ = tx.send(Cmd::LaserPt(ex, ey));
+        let pf = (p.0 as f32, p.1 as f32);
+        // Raw, zero-lag samples (skip <2px micro-jitter so frantic sweeps never hit the 512-pt cap).
+        if (pf.0 - last_sent.0).hypot(pf.1 - last_sent.1) >= 2.0 {
+            let _ = tx.send(Cmd::LaserPt(pf.0, pf.1));
+            last_sent = pf;
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    emit.clear();
-    curve.finish(&mut emit);
-    for &(ex, ey) in &emit {
-        let _ = tx.send(Cmd::LaserPt(ex, ey));
     }
     let _ = tx.send(Cmd::LaserLift); // stop extending; the tail melts away on its own
 }
@@ -2165,11 +2288,8 @@ fn classify_command(pts: &[(i32, i32)]) -> Command {
             leg_p = 0;
         }
     }
-    // Unmistakable multi-leg zig-zag wins immediately; a 3-reversal closed loop (e.g. a lasso
-    // with a slight overshoot tail) falls through to Lasso first so circling notes never deletes them.
-    if rev_dom >= 4 && arc / net.max(8.0) >= 2.2 {
-        return Command::Scribble;
-    }
+    // Closed loop (Lasso) wins before Scribble so circling notes with a slightly wobbly hand
+    // never accidentally deletes them.
     if net / diag <= 0.30 && diag >= 40.0 && arc >= 1.5 * diag {
         return Command::Lasso;
     }
@@ -2180,8 +2300,8 @@ fn classify_command(pts: &[(i32, i32)]) -> Command {
     if rev_perp >= 3 && rev_dom <= 1 && net >= 40.0 && arc / net <= 2.6 {
         return Command::Tidy;
     }
-    // straight: max perpendicular deviation from the chord stays small
-    if net >= 22.0 {
+    // straight: intentional slash (>= 48px so stray short ticks never delete ink)
+    if net >= 48.0 {
         let chord = net.max(1e-9);
         let max_dev = pts
             .iter()
@@ -2510,6 +2630,19 @@ mod imp {
                                 let reach = (s.width / 2.0).max(1.0) + 2.0;
                                 if let Some(mut sh) = opt_shape {
                                     super::translate_shape(&mut sh, -f64::from(vx), -f64::from(vy));
+                                    if let neuron::shapes::Shape::Arrow { a, b } = sh {
+                                        let targets: Vec<&neuron::shapes::Shape> =
+                                            strokes.iter().filter_map(|st| st.shape.as_ref()).collect();
+                                        let (na, nb) = super::anchor_arrow_to_shapes(
+                                            (a.0 as f32, a.1 as f32),
+                                            (b.0 as f32, b.1 as f32),
+                                            &targets,
+                                        );
+                                        sh = neuron::shapes::Shape::Arrow {
+                                            a: (f64::from(na.0), f64::from(na.1)),
+                                            b: (f64::from(nb.0), f64::from(nb.1)),
+                                        };
+                                    }
                                     let mut preview_s = s.clone();
                                     preview_s.shape = Some(sh.clone());
                                     if let Some(r) = carve_shape(
@@ -2620,13 +2753,21 @@ mod imp {
                             }
                         }
                         Cmd::CopyBoard(reply) => {
-                            if strokes.is_empty() {
+                            let target_strokes: Vec<&Stroke> = if !selected.is_empty() {
+                                selected
+                                    .iter()
+                                    .filter_map(|&i| strokes.get(i))
+                                    .collect()
+                            } else {
+                                strokes.iter().collect()
+                            };
+                            if target_strokes.is_empty() {
                                 let _ = reply.send(Err("nothing on the board to copy"));
                                 return;
                             }
                             let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
                             let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-                            for s in &strokes {
+                            for s in &target_strokes {
                                 let pad = (s.width * 0.5 + 24.0).ceil();
                                 if let Some(ref sh) = s.shape {
                                     let (bx0, by0, bx1, by1) = super::shape_bounds(sh);
@@ -2652,31 +2793,54 @@ mod imp {
                             let y0 = (min_y.floor() as i32).clamp(0, h - 1);
                             let x1 = (max_x.ceil() as i32).clamp(x0, w - 1);
                             let y1 = (max_y.ceil() as i32).clamp(y0, h - 1);
+                            let crop_w = (x1 - x0 + 1).max(1);
+                            let crop_h = (y1 - y0 + 1).max(1);
+                            let Some(crop_n) = usize::try_from(crop_w)
+                                .ok()
+                                .and_then(|cw| {
+                                    usize::try_from(crop_h)
+                                        .ok()
+                                        .and_then(|ch| cw.checked_mul(ch))
+                                })
+                                .filter(|&n| n > 0)
+                            else {
+                                let _ = reply.send(Err("invalid crop region"));
+                                return;
+                            };
                             let rect = neuron::screenshot::Rect {
                                 left: vx + x0,
                                 top: vy + y0,
                                 right: vx + x1 + 1,
                                 bottom: vy + y1 + 1,
                             };
-                            // Render clean committed strokes (no selection fringe) for export.
-                            let mut export_buf = vec![0u32; count];
-                            for s in &strokes {
-                                render_stroke(
-                                    pixbuf!(export_buf.as_mut_ptr()),
-                                    fieldbuf!(dmin.as_mut_ptr()),
-                                    fieldbuf!(smin.as_mut_ptr()),
-                                    s,
-                                );
+                            // Render clean committed strokes into a crop-sized scratch buffer
+                            // (never touches live `dmin`/`smin` or allocates full dual-4K canvas).
+                            let mut export_buf = vec![0u32; crop_n];
+                            let mut scratch_dmin = vec![f32::MAX; crop_n];
+                            let mut scratch_smin = vec![0.0f32; crop_n];
+                            let mut epx = PixelBuf::new(&mut export_buf, crop_w, crop_h);
+                            let mut ed = FieldBuf::new(&mut scratch_dmin, crop_w, crop_h);
+                            let mut es = FieldBuf::new(&mut scratch_smin, crop_w, crop_h);
+                            for s in &target_strokes {
+                                let mut shifted = (*s).clone();
+                                for p in &mut shifted.pts {
+                                    p.0 -= x0 as f32;
+                                    p.1 -= y0 as f32;
+                                }
+                                if let Some(sh) = shifted.shape.as_mut() {
+                                    super::translate_shape(sh, -f64::from(x0), -f64::from(y0));
+                                }
+                                render_stroke(&mut epx, &mut ed, &mut es, &shifted);
                             }
                             let res = neuron::screenshot::capture_visible_rect(rect).and_then(
                                 |(clipped, mut pixels)| {
                                     super::overlay_premultiplied_bgra(
                                         &mut pixels,
                                         &export_buf,
-                                        w,
-                                        h,
-                                        clipped.left - vx,
-                                        clipped.top - vy,
+                                        crop_w,
+                                        crop_h,
+                                        clipped.left - (vx + x0),
+                                        clipped.top - (vy + y0),
                                     );
                                     neuron::screenshot::copy_pixels_to_clipboard(&pixels)
                                 },
@@ -3599,9 +3763,10 @@ mod imp {
             } else {
                 None
             };
-            // Perceptual Oklab auto-contrast micro-halo for extreme-lightness inks (White /
-            // Graphite) so strokes remain legible on both bright whiteboards and dark IDEs.
-            let contrast_rim = if !s.ghost && s.brush != Brush::DirectedIntent {
+            // Perceptual Oklab auto-contrast micro-halo for solid `Marker` extreme-lightness
+            // inks (White / Graphite). Intentionally excluded from ragged Crayon/Chalk/Water so
+            // textured edges never get a hard outline.
+            let contrast_rim = if !s.ghost && s.brush == Brush::Marker {
                 super::auto_contrast_rim(s.color)
             } else {
                 None
@@ -3656,12 +3821,14 @@ mod imp {
                             } else {
                                 0
                             };
-                            // Capillary wet-edge darkening on Watercolour: pigment migrates and
-                            // concentrates at the drying meniscus (outer 22% of the stroke).
+                            // Capillary wet-edge darkening on Watercolour: uses the exact same
+                            // domain-warped distance `dw` as `brush_alpha` so pigment concentrates
+                            // cleanly along the wobbled drying meniscus (outer 22%).
                             let col = if s.brush == Brush::Water && !s.ghost && a > 0 {
-                                let dn = (d / rad).clamp(0.0, 1.0);
-                                if dn > 0.78 {
-                                    let t = ((dn - 0.78) / 0.22).clamp(0.0, 1.0);
+                                let dw = water_warp(sa, d, rad, s.seed);
+                                let dnw = (dw.max(0.0) / rad).clamp(0.0, 1.0);
+                                if dnw > 0.78 {
+                                    let t = ((dnw - 0.78) / 0.22).clamp(0.0, 1.0);
                                     let scale = 1.0 - 0.16 * t;
                                     let rr = ((((s.color >> 16) & 0xFF) as f32) * scale) as u32;
                                     let gg = ((((s.color >> 8) & 0xFF) as f32) * scale) as u32;
@@ -3801,6 +3968,13 @@ mod imp {
         }
     }
 
+    /// Shared domain-warped distance for `Brush::Water` (keeps alpha rim and capillary darkening
+    /// locked to the exact same wobbled meniscus).
+    #[inline]
+    fn water_warp(s: f32, d: f32, rad: f32, seed: u32) -> f32 {
+        d + (vnoise(s * 0.045, 3.7, seed) - 0.5) * rad * 0.42
+    }
+
     /// Smooth 2-D value noise in [0, 1) — bilinear smoothstep over the integer hash lattice.
     /// This is the media engine's texture unit: sampled in STROKE SPACE (s along, d across) a
     /// grain rides the stroke like Procreate's "moving" grain; sampled in SCREEN SPACE it's
@@ -3882,8 +4056,7 @@ mod imp {
             // noise in s — washes don't have ruler edges), pigment POOLS in soft patches along
             // the body, walks to the wobbled rim as it dries, and the paper mottles it.
             Brush::Water => {
-                let wob = (vnoise(s * 0.045, 3.7, seed) - 0.5) * rad * 0.42;
-                let dw = d + wob;
+                let dw = water_warp(s, d, rad, seed);
                 let covw = (rad + 0.5 - dw).clamp(0.0, 1.0);
                 if covw <= 0.0 {
                     return 0;
@@ -3946,8 +4119,10 @@ mod imp {
         material_core(d, rad, -slope * side, side, xx as f32, side * d, t, drift_phase, m)
     }
 
-    /// Carve an exact analytical [`neuron::shapes::Shape`] SDF into `(dmin, smin)` without
-    /// polyline chord approximation (eliminates faceted circles/ellipses at any zoom/radius).
+    /// Carve an exact analytical [`neuron::shapes::Shape`] SDF into `(dmin, smin)`.
+    /// Linear shapes (`Line`/`Arrow`/`Triangle`/`Diamond`) route through O(length * width) segment
+    /// carving so diagonal Shift-ruler drags never scan a million-pixel AABB; `Rect` and `Ellipse`
+    /// use exact per-pixel analytical SDFs with zero chord polygonization.
     fn carve_shape(
         dmin: &mut FieldBuf,
         smin: &mut FieldBuf,
@@ -3957,6 +4132,24 @@ mod imp {
         let (w, h) = (dmin.w(), dmin.h());
         if w <= 0 || h <= 0 || !reach.is_finite() {
             return None;
+        }
+        if !matches!(
+            shape,
+            neuron::shapes::Shape::Ellipse { .. } | neuron::shapes::Shape::Rect { .. }
+        ) {
+            let poly = neuron::shapes::polyline(shape);
+            let mut bb: Option<Region> = None;
+            let mut arc = 0.0f32;
+            for sw in poly.windows(2) {
+                let a = (sw[0].0 as f32, sw[0].1 as f32);
+                let b = (sw[1].0 as f32, sw[1].1 as f32);
+                let seg_len = (b.0 - a.0).hypot(b.1 - a.1);
+                bb = Some(union(bb, carve(dmin, smin, a, b, reach, arc, seg_len)));
+                if seg_len.is_finite() {
+                    arc += seg_len;
+                }
+            }
+            return bb;
         }
         let (bx0, by0, bx1, by1) = super::shape_bounds(shape);
         if !bx0.is_finite() || !by0.is_finite() || !bx1.is_finite() || !by1.is_finite() {
@@ -4029,50 +4222,91 @@ mod imp {
         (n & 0xFFFF) as f32 / 65536.0
     }
 
-    /// Static Y2K CRT chromatic aberration for selected ink: pure additive phosphor red (`-2.2px`)
-    /// and cyan (`+2.2px`) ghosts with subtle `7/8` alternating scanline modulation.
+    /// Static Y2K CRT chromatic aberration for selected ink: computes a unified min-distance
+    /// field per fringe (eliminating additive joint hotspots and honoring snapped analytical
+    /// shapes), then applies pure additive phosphor red (`-2px`) and cyan (`+2px`) with
+    /// subtle `7/8` alternating scanline modulation.
     fn stamp_crt_fringe(px: &mut PixelBuf, s: &Stroke) {
         let (w, h) = (px.w(), px.h());
-        if w <= 0 || h <= 0 || s.pts.is_empty() {
+        if w <= 0 || h <= 0 || (s.pts.is_empty() && s.shape.is_none()) {
             return;
         }
         let rad = ((s.width + 1.8) * 0.5).max(1.2);
         let pad = rad.ceil() + 4.0;
-        let fringes: [(f32, u32, u32); 2] = [(-2.2, 0xFF2A55, 138), (2.2, 0x18E8FF, 138)];
-        for (dx_off, col, base_a) in fringes {
-            let mut prev: Option<(f32, f32)> = None;
-            for &p in &s.pts {
-                let a = prev.unwrap_or(p);
-                prev = Some(p);
-                let fa = (a.0 + dx_off, a.1);
-                let fb = (p.0 + dx_off, p.1);
-                if !fa.0.is_finite() || !fa.1.is_finite() || !fb.0.is_finite() || !fb.1.is_finite() {
-                    continue;
+        let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+        let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        if let Some(ref sh) = s.shape {
+            let (bx0, by0, bx1, by1) = super::shape_bounds(sh);
+            min_x = bx0;
+            min_y = by0;
+            max_x = bx1;
+            max_y = by1;
+        } else {
+            for &(sx, sy) in &s.pts {
+                if sx.is_finite() && sy.is_finite() {
+                    min_x = min_x.min(sx);
+                    min_y = min_y.min(sy);
+                    max_x = max_x.max(sx);
+                    max_y = max_y.max(sy);
                 }
-                let x0 = (fa.0.min(fb.0) - pad).floor().clamp(0.0, (w - 1) as f32) as i32;
-                let x1 = (fa.0.max(fb.0) + pad).ceil().clamp(0.0, (w - 1) as f32) as i32;
-                let y0 = (fa.1.min(fb.1) - pad).floor().clamp(0.0, (h - 1) as f32) as i32;
-                let y1 = (fa.1.max(fb.1) + pad).ceil().clamp(0.0, (h - 1) as f32) as i32;
-                let (vx, vy) = (fb.0 - fa.0, fb.1 - fa.1);
-                let len2 = vx * vx + vy * vy;
-                for yy in y0..=y1 {
-                    let scan = if (yy & 1) == 0 { base_a } else { base_a * 7 / 8 };
-                    for xx in x0..=x1 {
-                        let t = if len2 <= 1e-6 {
-                            0.0
-                        } else {
-                            (((xx as f32 - fa.0) * vx + (yy as f32 - fa.1) * vy) / len2)
-                                .clamp(0.0, 1.0)
-                        };
-                        let d = (xx as f32 - (fa.0 + vx * t)).hypot(yy as f32 - (fa.1 + vy * t));
-                        let cov = (rad + 0.5 - d).clamp(0.0, 1.0);
-                        if cov > 0.0 {
+            }
+        }
+        if !min_x.is_finite() || !max_x.is_finite() {
+            return;
+        }
+        let x0 = (min_x - pad).floor().clamp(0.0, (w - 1) as f32) as i32;
+        let x1 = (max_x + pad).ceil().clamp(0.0, (w - 1) as f32) as i32;
+        let y0 = (min_y - pad).floor().clamp(0.0, (h - 1) as f32) as i32;
+        let y1 = (max_y + pad).ceil().clamp(0.0, (h - 1) as f32) as i32;
+        if x0 > x1 || y0 > y1 {
+            return;
+        }
+        let bw = x1 - x0 + 1;
+        let bh = y1 - y0 + 1;
+        let Some(bn) = usize::try_from(bw)
+            .ok()
+            .and_then(|u| usize::try_from(bh).ok().and_then(|v| u.checked_mul(v)))
+            .filter(|&n| n > 0)
+        else {
+            return;
+        };
+        let mut field = vec![f32::MAX; bn];
+        let mut dummy_s = vec![0.0f32; bn];
+        let mut fd = FieldBuf::new(&mut field, bw, bh);
+        let mut fs = FieldBuf::new(&mut dummy_s, bw, bh);
+        let reach = rad + 1.0;
+        if let Some(ref sh) = s.shape {
+            let mut local_sh = sh.clone();
+            super::translate_shape(&mut local_sh, -f64::from(x0), -f64::from(y0));
+            let _ = carve_shape(&mut fd, &mut fs, &local_sh, reach);
+        } else if s.pts.len() == 1 {
+            let p0 = (s.pts[0].0 - x0 as f32, s.pts[0].1 - y0 as f32);
+            let _ = carve(&mut fd, &mut fs, p0, p0, reach, 0.0, 0.0);
+        } else {
+            for sw in s.pts.windows(2) {
+                let a = (sw[0].0 - x0 as f32, sw[0].1 - y0 as f32);
+                let b = (sw[1].0 - x0 as f32, sw[1].1 - y0 as f32);
+                let _ = carve(&mut fd, &mut fs, a, b, reach, 0.0, 0.0);
+            }
+        }
+        // Stamp each phosphor channel ONCE per pixel by sampling the unified field shifted +-2px.
+        let fringes: [(i32, u32, u32); 2] = [(-2, 0xFF2A55, 138), (2, 0x18E8FF, 138)];
+        for (dx_off, col, base_a) in fringes {
+            for ly in 0..bh {
+                let yy = y0 + ly;
+                let scan = if (yy & 1) == 0 { base_a } else { base_a * 7 / 8 };
+                for lx in 0..bw {
+                    let d = unsafe { fd.as_view().get_unchecked(lx, ly) };
+                    let cov = (rad + 0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let tx = x0 + lx + dx_off;
+                        if tx >= 0 && tx < w {
                             let pa = (scan as f32 * cov).round() as u32;
                             if pa > 0 {
                                 unsafe {
-                                    let under = px.get_unchecked(xx, yy);
+                                    let under = px.get_unchecked(tx, yy);
                                     px.put_unchecked(
-                                        xx,
+                                        tx,
                                         yy,
                                         super::blend_phosphor_add(under, col, pa),
                                     );
@@ -4907,8 +5141,8 @@ mod imp {
 #[cfg(windows)]
 mod palette {
     use super::{
-        board_save, roll_board_swatches, unpack_pos, BoardState, Cmd, BRUSHES, PALETTE, PAL_PIN,
-        PAL_POS, SIZES, SWATCH_GRAPHITE,
+        board_save, curate_board_swatches, luma_model, unpack_pos, BoardState, Cmd, CurateKind,
+        BRUSHES, PALETTE, PAL_PIN, PAL_POS, SIZES, SWATCH_GRAPHITE,
     };
     use crate::ui::AppWindow;
     use std::sync::atomic::Ordering::SeqCst;
@@ -4986,7 +5220,7 @@ mod palette {
         /// auto-crop annotated board region to clipboard
         Copy,
         Quit,
-        /// roll 6 harmonious swatches via Luma-T (right-click resets to default)
+        /// curate swatches via Luma-T taste & library (right-click resets to default)
         Luma,
         /// keep the palette up while drawing (no fade, no click-outside dismiss)
         Pin,
@@ -5102,7 +5336,7 @@ mod palette {
             let mut closing = false;
             let mut frame_panics = 0u32; // per-frame repaint panic streak (contain_frame throttle)
             let mut last_state_sig: Option<(bool, bool, super::Pen, [u32; 8])> = None;
-            let mut luma_seed: u64 = 0x517C_C1B7_2722_0A95;
+            let mut luma_round: usize = 0;
 
             loop {
                 // hidden = block (zero idle cost); shown = poll
@@ -5249,6 +5483,7 @@ mod palette {
                         Some(Item::Luma) => {
                             // RIGHT-CLICK luma = restore the default 8 swatches.
                             last_use = std::time::Instant::now();
+                            luma_round = 0;
                             let (save_pen, save_presets, save_swatches) = {
                                 let mut st =
                                     state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5340,14 +5575,47 @@ mod palette {
                                     });
                                 }
                                 Item::Luma => {
-                                    luma_seed = luma_seed
-                                        .wrapping_mul(6364136223846793005)
-                                        .wrapping_add(1442695040888963407);
-                                    st.swatches = roll_board_swatches(st.pen.color, luma_seed);
-                                    save_snapshot = Some((st.pen, st.presets.clone(), st.swatches));
-                                    status_msg = Some(
-                                        "luma-t rolled 6 swatches (right-click to reset)".into(),
+                                    let library = crate::glue::colorsense::saved_palettes();
+                                    let (next, kind) = curate_board_swatches(
+                                        &st.swatches,
+                                        st.pen.color,
+                                        &st.presets,
+                                        &library,
+                                        luma_round,
                                     );
+                                    let taste_tag = if luma_model().knows_the_person() {
+                                        " (taste)"
+                                    } else {
+                                        ""
+                                    };
+                                    match kind {
+                                        CurateKind::Repaired(n) => {
+                                            st.swatches = next;
+                                            luma_round = 1;
+                                            save_snapshot =
+                                                Some((st.pen, st.presets.clone(), st.swatches));
+                                            status_msg = Some(format!(
+                                                "luma tuned {n} swatch{}{taste_tag} \u{2014} presets pinned",
+                                                if n == 1 { "" } else { "es" }
+                                            ));
+                                        }
+                                        CurateKind::Variant(v) => {
+                                            st.swatches = next;
+                                            luma_round = (luma_round + 1) % 3;
+                                            save_snapshot =
+                                                Some((st.pen, st.presets.clone(), st.swatches));
+                                            status_msg = Some(format!(
+                                                "luma \u{00b7} palette fits \u{2014} variant {v}/3{taste_tag}"
+                                            ));
+                                        }
+                                        CurateKind::Unchanged => {
+                                            luma_round = 0;
+                                            status_msg = Some(
+                                                "luma \u{00b7} palette already balanced (all active/preset inks pinned)"
+                                                    .into(),
+                                            );
+                                        }
+                                    }
                                 }
                                 Item::Copy => {
                                     drop(st);
@@ -5364,8 +5632,10 @@ mod palette {
                                 Item::Pin => {
                                     let pinned = !PAL_PIN.load(SeqCst);
                                     PAL_PIN.store(pinned, SeqCst);
-                                    // pinning HERE parks it here
-                                    PAL_POS.store(super::pack_pos(wr.left, wr.top), SeqCst);
+                                    if pinned {
+                                        // Only update parked coordinates when pinning (never on unpin).
+                                        PAL_POS.store(super::pack_pos(wr.left, wr.top), SeqCst);
+                                    }
                                     save_snapshot = Some((st.pen, st.presets.clone(), st.swatches));
                                     status_msg = Some(if pinned {
                                         "palette pinned \u{2014} it stays while you draw".into()
@@ -5866,7 +6136,14 @@ mod palette {
                                 _ if st.veiled => "unveil ink",
                                 _ => "veil ink",
                             };
-                            SelectObject(dc, font.cast());
+                            SelectObject(
+                                dc,
+                                if *it == Item::Veil {
+                                    font.cast()
+                                } else {
+                                    small.cast()
+                                },
+                            );
                             SetTextColor(
                                 dc,
                                 if is_quit && hovered {
@@ -6255,8 +6532,12 @@ mod wb_state_tests {
         }
         assert_eq!(classify_command(&loop_pts), Command::Lasso);
 
-        // Crisp 24px straight slash -> Slash
-        let slash: Vec<(i32, i32)> = (0..=8).map(|i| (i * 3, i)).collect();
+        // Short 24px accidental tick -> None (no longer triggers destructive Slash)
+        let short_tick: Vec<(i32, i32)> = (0..=8).map(|i| (i * 3, i)).collect();
+        assert_eq!(classify_command(&short_tick), Command::None);
+
+        // Intentional 60px straight slash -> Slash
+        let slash: Vec<(i32, i32)> = (0..=10).map(|i| (i * 6, i)).collect();
         assert_eq!(classify_command(&slash), Command::Slash);
 
         // Multi-leg zig-zag -> Scribble
@@ -6273,18 +6554,22 @@ mod wb_state_tests {
     }
 
     #[test]
-    fn luma_roll_swatches_pins_white_and_graphite_and_anchors_active_color() {
-        let anchor = 0x3898FF;
-        let rolled = roll_board_swatches(anchor, 42);
-        assert_eq!(rolled[0], anchor, "slot 0 anchors the active chromatic pen color");
-        assert_eq!(rolled[1], SWATCH_WHITE, "slot 1 stays pinned to White");
-        assert_eq!(rolled[2], SWATCH_GRAPHITE, "slot 2 stays pinned to Graphite");
-        let rolled2 = roll_board_swatches(anchor, 999);
-        assert_ne!(
-            &rolled[3..],
-            &rolled2[3..],
-            "distinct seeds should roll fresh Luma-T harmonies"
-        );
+    fn luma_curate_swatches_is_deterministic_and_pins_white_graphite_active_and_presets() {
+        let mut start = PALETTE;
+        start[0] = 0x3898FF;
+        let presets = vec![Pen {
+            brush: Brush::Marker,
+            color: start[3],
+            width: 3.6,
+        }];
+        let (a, kind_a) = curate_board_swatches(&start, start[0], &presets, &[], 0);
+        let (b, kind_b) = curate_board_swatches(&start, start[0], &presets, &[], 0);
+        assert_eq!(a, b, "Luma-T curation must be 100% deterministic (zero RNG)");
+        assert_eq!(kind_a, kind_b);
+        assert_eq!(a[0], start[0], "active pen color stays pinned");
+        assert_eq!(a[1], SWATCH_WHITE, "slot 1 stays pinned to White");
+        assert_eq!(a[2], SWATCH_GRAPHITE, "slot 2 stays pinned to Graphite");
+        assert_eq!(a[3], presets[0].color, "parked preset color stays pinned");
     }
 
     #[test]
@@ -6313,20 +6598,16 @@ mod wb_state_tests {
             }],
             swatches: custom_swatches.to_vec(),
         };
-        let toml_str = match toml::to_string(&doc) {
-            Ok(s) => s,
-            Err(e) => {
-                assert!(false, "serialize BoardDoc failed: {e}");
-                return;
-            }
+        let ser = toml::to_string(&doc);
+        assert!(ser.is_ok(), "serialize BoardDoc failed: {ser:?}");
+        let Ok(toml_str) = ser else {
+            return;
         };
         assert!(!toml_str.contains("veiled") && !toml_str.contains("laser"));
-        let parsed: BoardDoc = match toml::from_str(&toml_str) {
-            Ok(d) => d,
-            Err(e) => {
-                assert!(false, "parse BoardDoc failed: {e}");
-                return;
-            }
+        let de: Result<BoardDoc, _> = toml::from_str(&toml_str);
+        assert!(de.is_ok(), "parse BoardDoc failed: {:?}", de.as_ref().err());
+        let Ok(parsed) = de else {
+            return;
         };
         let (pen, presets, swatches) = board_load_doc(&parsed);
         assert_eq!(pen.brush, Brush::Water);

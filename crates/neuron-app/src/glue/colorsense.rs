@@ -255,7 +255,7 @@ fn library(sh: &SharedRt, home: Home) -> Vec<Vec<Rgb>> {
 }
 
 /// The palettes in the person's saved effects, read again only when the effects folder changes.
-fn saved_palettes() -> Vec<Vec<Rgb>> {
+pub(crate) fn saved_palettes() -> Vec<Vec<Rgb>> {
     thread_local! {
         static SAVED: RefCell<Option<(Option<std::time::SystemTime>, Vec<Vec<Rgb>>)>> = const { RefCell::new(None) };
     }
