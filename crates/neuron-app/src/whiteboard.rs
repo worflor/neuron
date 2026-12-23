@@ -232,11 +232,11 @@ enum Cmd {
         brush: Brush,
         ghost: bool,
     },
-    Pt(i32, i32),
+    Pt(f32, f32),
     End,
     /// Commit the live stroke AS this polyline instead of its raw points (screen coords) —
     /// the shape-snap replacement. Full redraw (the freehand ink it replaces must vanish).
-    EndAs(Vec<(i32, i32)>),
+    EndAs(Vec<(f32, f32)>),
     /// Discard the live stroke entirely (a command-stroke's ghost trail must vanish unkept).
     DropLive,
     /// LIVE command feedback: underglow what the in-flight command stroke would act on —
@@ -284,7 +284,7 @@ enum Cmd {
         width: f32,
         brush: Brush,
     },
-    LaserPt(i32, i32),
+    LaserPt(f32, f32),
     LaserLift,
     PingWheel(Option<(i32, i32, i32, u32)>),
     Ping(i32, i32, PingKind, u32),
@@ -340,7 +340,7 @@ enum Cull {
 /// must not shimmer when the canvas repaints); `ghost` = a command trail (flat translucent,
 /// never textured, never kept).
 struct Stroke {
-    pts: Vec<(i32, i32)>,
+    pts: Vec<(f32, f32)>,
     color: u32,
     width: f32,
     brush: Brush,
@@ -607,6 +607,10 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
             }
             taps = 0;
         }
+        // Snapshot the monotonic release counter BEFORE reading `control_down` so any release
+        // occurring after this point (even a fast release -> move -> re-press that completes
+        // between two polling ticks) is guaranteed to advance the counter and end the hold.
+        let press_release_seq = neuron::glyph::control_release_seq(vk);
         if neuron::glyph::control_down(vk) {
             let pressed = std::time::Instant::now();
             let start = cursor_pos();
@@ -618,9 +622,11 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
                     break;
                 }
                 let now = cursor_pos();
-                let moved = (now.0 - start.0).pow(2) + (now.1 - start.1).pow(2) >= 9;
+                let dx = i64::from(now.0) - i64::from(start.0);
+                let dy = i64::from(now.1) - i64::from(start.1);
+                let moved = dx * dx + dy * dy >= 9;
                 let held = pressed.elapsed().as_millis() as u64 >= feel.hold_ms;
-                if !neuron::glyph::control_down(vk) {
+                if !hold_still_active(vk, press_release_seq) {
                     // TAP-AND-HOLD IN PLACE = REDO (the mirror of tap = undo): a single press
                     // held past the hold beat, never moved, then released. Consumed here so it
                     // never matures into an undo tap. (Silent, like the undo tap.) In LASER mode
@@ -646,7 +652,15 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
                 // WHEEL — the redo gesture re-cast as direct comms (resolves by release direction).
                 if held && !moved && taps == 0 && state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).laser {
                     taps = 0;
-                    ping_wheel(weak, tx, vk, &done, start, state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pen.color);
+                    ping_wheel(
+                        weak,
+                        tx,
+                        vk,
+                        press_release_seq,
+                        &done,
+                        start,
+                        state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pen.color,
+                    );
                     break;
                 }
                 // a held-in-place FIRST press is a redo candidate (resolves on release above),
@@ -662,26 +676,31 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
                         0 => {
                             if state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).laser {
                                 let pen = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pen;
-                                laser_trail(tx, vk, &done, start, &pen);
+                                laser_trail(tx, vk, press_release_seq, &done, start, &pen);
                             } else if selection_hit(tx, start) {
-                                drag_selection(tx, vk, &done, start);
+                                drag_selection(tx, vk, press_release_seq, &done, start);
                             } else {
                                 let _ = tx.send(Cmd::Deselect);
                                 let pen = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pen;
-                                draw_stroke(weak, tx, vk, &done, start, &pen);
+                                draw_stroke(weak, tx, vk, press_release_seq, &done, start, &pen);
                             }
                         }
                         // ── double-click + hold: a COMMAND stroke ──
                         //    (`taps` counts completed releases, so t==1 here means
                         //     one full click *then* this held press — the second click
                         //     of "2×click+hold" is the one being held)
-                        1 => command_stroke(weak, tx, vk, &done, start),
+                        1 => command_stroke(weak, tx, vk, press_release_seq, &done, start),
                         // ── over-counted clicks ending in a hold: treat as palette intent ──
                         _ => palette::show(weak.clone(), state.clone()),
                     }
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(3));
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            // If a rapid consecutive press already began during the previous stroke's teardown,
+            // pick it up immediately on the next iteration instead of sleeping.
+            if neuron::glyph::control_down(vk) {
+                continue;
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(4));
@@ -700,49 +719,238 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
     );
 }
 
+/// Pure edge-aware hold check: a hold ends if the control is currently up OR if any release edge
+/// occurred since `start_release_seq` (catching fast release -> move -> re-press between polls).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn hold_active(down: bool, start_release_seq: u64, current_release_seq: u64) -> bool {
+    down && current_release_seq == start_release_seq
+}
+
+#[cfg(windows)]
+fn hold_still_active(vk: neuron::controls::ControlRef, start_release_seq: u64) -> bool {
+    hold_active(
+        neuron::glyph::control_down(vk),
+        start_release_seq,
+        neuron::glyph::control_release_seq(vk),
+    )
+}
+
+/// Time-normalized speed-adaptive EMA for cursor stabilization. Slow, deliberate strokes get
+/// tremor settling; fast strokes ride near-raw so the line never lags a flick — and normalizing
+/// by `dt` keeps the feel identical whether the poll wakes in 2 ms, 6 ms, or 15.6 ms.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct StrokeSmoother {
+    sx: f64,
+    sy: f64,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl StrokeSmoother {
+    fn new(start: (f64, f64)) -> Self {
+        Self {
+            sx: start.0,
+            sy: start.1,
+        }
+    }
+
+    fn step(&mut self, raw: (f64, f64), dt_s: f64) -> (f32, f32) {
+        let dt = dt_s.clamp(0.0005, 0.05);
+        let dx = raw.0 - self.sx;
+        let dy = raw.1 - self.sy;
+        let dist = dx.hypot(dy);
+        let equiv_6ms_speed = (dist / dt) * 0.006;
+        let alpha_ref = (0.30 + equiv_6ms_speed * 0.035).clamp(0.30, 0.95);
+        let alpha = 1.0 - (1.0 - alpha_ref).powf(dt / 0.006);
+        self.sx += dx * alpha;
+        self.sy += dy * alpha;
+        (self.sx as f32, self.sy as f32)
+    }
+}
+
+/// Evaluate one point on a centripetal Catmull-Rom span (alpha = 0.5, Barry-Goldman) for
+/// `t` in `[t1, t2]`. Centripetal parameterization guarantees zero cusps or self-intersections
+/// even when sample spacing varies sharply on fast curves.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn catmull_rom_eval(
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    t0: f32,
+    t1: f32,
+    t2: f32,
+    t3: f32,
+    t: f32,
+) -> (f32, f32) {
+    let lerp = |a: (f32, f32), b: (f32, f32), ta: f32, tb: f32| -> (f32, f32) {
+        let denom = tb - ta;
+        if denom.abs() <= 1e-6 {
+            return b;
+        }
+        let u = (t - ta) / denom;
+        (a.0 + (b.0 - a.0) * u, a.1 + (b.1 - a.1) * u)
+    };
+    let a1 = lerp(p0, p1, t0, t1);
+    let a2 = lerp(p1, p2, t1, t2);
+    let a3 = lerp(p2, p3, t2, t3);
+    let b1 = lerp(a1, a2, t0, t2);
+    let b2 = lerp(a2, a3, t1, t3);
+    lerp(b1, b2, t1, t2)
+}
+
+/// Adaptively subdivide the centripetal Catmull-Rom span `p1 -> p2` into subpixel segments so
+/// fast arcs/circles stay smooth (max sagitta <= 0.25 px, max step <= 4 px) while straight lines
+/// stay minimal (1 segment).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn emit_catmull_rom_span(
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    out: &mut Vec<(f32, f32)>,
+) {
+    let d01 = (p1.0 - p0.0).hypot(p1.1 - p0.1);
+    let d12 = (p2.0 - p1.0).hypot(p2.1 - p1.1);
+    let d23 = (p3.0 - p2.0).hypot(p3.1 - p2.1);
+    if !d12.is_finite() || d12 <= 1e-4 {
+        return;
+    }
+    let t0 = 0.0f32;
+    let t1 = t0 + d01.max(1e-3).sqrt();
+    let t2 = t1 + d12.sqrt();
+    let t3 = t2 + d23.max(1e-3).sqrt();
+    let mid_curve = catmull_rom_eval(p0, p1, p2, p3, t0, t1, t2, t3, 0.5 * (t1 + t2));
+    let mid_chord = (0.5 * (p1.0 + p2.0), 0.5 * (p1.1 + p2.1));
+    let sagitta = (mid_curve.0 - mid_chord.0).hypot(mid_curve.1 - mid_chord.1);
+    if !sagitta.is_finite() || sagitta < 0.15 || (sagitta < 0.25 && d12 <= 12.0) {
+        out.push(p2);
+        return;
+    }
+    let n_curv = (sagitta / 0.25).sqrt().ceil() as usize;
+    let n_len = (d12 / 4.0).ceil() as usize;
+    let steps = n_curv.max(n_len).clamp(2, 24);
+    for k in 1..steps {
+        let t = t1 + (t2 - t1) * (k as f32 / steps as f32);
+        let pt = catmull_rom_eval(p0, p1, p2, p3, t0, t1, t2, t3, t);
+        if pt.0.is_finite() && pt.1.is_finite() {
+            out.push(pt);
+        }
+    }
+    out.push(p2);
+}
+
+/// Streaming centripetal Catmull-Rom curve builder. Accepts smoothed subpixel cursor samples and
+/// emits adaptively subdivided smooth points with 1-sample lookahead, flushed cleanly on release.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct StrokeCurve {
+    ctrl: Vec<(f32, f32)>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl StrokeCurve {
+    /// Minimum spacing (px) between successive spline control points so micro-jitter does not
+    /// perturb curve tangents.
+    const MIN_CTRL_DIST_SQ: f32 = 1.5 * 1.5;
+
+    fn new(start: (f32, f32)) -> Self {
+        Self { ctrl: vec![start] }
+    }
+
+    fn push(&mut self, p: (f32, f32), out: &mut Vec<(f32, f32)>) {
+        if !p.0.is_finite() || !p.1.is_finite() {
+            return;
+        }
+        if let Some(&last) = self.ctrl.last() {
+            let dx = p.0 - last.0;
+            let dy = p.1 - last.1;
+            if dx * dx + dy * dy < Self::MIN_CTRL_DIST_SQ {
+                return;
+            }
+        }
+        self.ctrl.push(p);
+        let n = self.ctrl.len();
+        if n == 3 {
+            let p0 = self.ctrl[0];
+            let p1 = self.ctrl[1];
+            let p2 = self.ctrl[2];
+            let phantom_start = (2.0 * p0.0 - p1.0, 2.0 * p0.1 - p1.1);
+            emit_catmull_rom_span(phantom_start, p0, p1, p2, out);
+        } else if n >= 4 {
+            emit_catmull_rom_span(
+                self.ctrl[n - 4],
+                self.ctrl[n - 3],
+                self.ctrl[n - 2],
+                self.ctrl[n - 1],
+                out,
+            );
+        }
+    }
+
+    fn finish(&mut self, out: &mut Vec<(f32, f32)>) {
+        let n = self.ctrl.len();
+        if n == 2 {
+            out.push(self.ctrl[1]);
+        } else if n >= 3 {
+            let p0 = self.ctrl[n - 3];
+            let p1 = self.ctrl[n - 2];
+            let p2 = self.ctrl[n - 1];
+            let phantom_end = (2.0 * p2.0 - p1.0, 2.0 * p2.1 - p1.1);
+            emit_catmull_rom_span(p0, p1, p2, phantom_end, out);
+        }
+    }
+}
+
 /// Ink one stroke (the plain hold): live points to the canvas, end-dwell = shape-set.
 #[cfg(windows)]
 fn draw_stroke(
     weak: &slint::Weak<AppWindow>,
     tx: &Sender<Cmd>,
     vk: neuron::controls::ControlRef,
+    start_release_seq: u64,
     cancel: &(impl Fn() -> bool + ?Sized),
     start: (i32, i32),
     pen: &Pen,
 ) {
+    if !hold_still_active(vk, start_release_seq) {
+        return;
+    }
+    let start_f = (start.0 as f32, start.1 as f32);
     let _ = tx.send(Cmd::Begin {
         color: pen.color,
         width: pen.width,
         brush: pen.brush,
         ghost: false,
     });
-    let _ = tx.send(Cmd::Pt(start.0, start.1));
-    let mut pts: Vec<(i32, i32)> = vec![start];
+    let _ = tx.send(Cmd::Pt(start_f.0, start_f.1));
+    let mut pts: Vec<(f32, f32)> = vec![start_f];
     let mut last_move = std::time::Instant::now();
-    // INK STABILIZATION — speed-adaptive EMA on the cursor. Slow, deliberate strokes get the
-    // most settling (where hand tremor lives); fast strokes ride nearly raw so the line never
-    // lags a flick. Tuned to read like a gentle ~4% tablet smoothing — felt, not seen.
     let hold_start = std::time::Instant::now();
-    let mut sx = f64::from(start.0);
-    let mut sy = f64::from(start.1);
-    while neuron::glyph::control_down(vk) && !cancel() && hold_start.elapsed() < MAX_HOLD {
+    let mut last_tick = hold_start;
+    let mut smoother = StrokeSmoother::new((f64::from(start.0), f64::from(start.1)));
+    let mut curve = StrokeCurve::new(start_f);
+    let mut emit: Vec<(f32, f32)> = Vec::new();
+    while hold_still_active(vk, start_release_seq) && !cancel() && hold_start.elapsed() < MAX_HOLD {
+        let now = std::time::Instant::now();
+        let dt_s = now.duration_since(last_tick).as_secs_f64();
+        last_tick = now;
         let p = cursor_pos();
-        let dx = f64::from(p.0) - sx;
-        let dy = f64::from(p.1) - sy;
-        let speed = (dx * dx + dy * dy).sqrt(); // px per 6ms tick
-        let alpha = (0.30 + speed * 0.035).clamp(0.30, 0.95);
-        sx += dx * alpha;
-        sy += dy * alpha;
-        let q = (sx.round() as i32, sy.round() as i32);
-        let Some(&lp) = pts.last() else {
-            break;
-        };
-        if (q.0 - lp.0).pow(2) + (q.1 - lp.1).pow(2) > 4 {
-            let _ = tx.send(Cmd::Pt(q.0, q.1));
-            pts.push(q);
-            last_move = std::time::Instant::now();
+        let q = smoother.step((f64::from(p.0), f64::from(p.1)), dt_s);
+        emit.clear();
+        curve.push(q, &mut emit);
+        if !emit.is_empty() {
+            for &(ex, ey) in &emit {
+                let _ = tx.send(Cmd::Pt(ex, ey));
+                pts.push((ex, ey));
+            }
+            last_move = now;
         }
-        std::thread::sleep(std::time::Duration::from_millis(6));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    emit.clear();
+    curve.finish(&mut emit);
+    for &(ex, ey) in &emit {
+        let _ = tx.send(Cmd::Pt(ex, ey));
+        pts.push((ex, ey));
     }
     // SHAPE INTENT — the haptic dwell: held STILL at the stroke's end for a beat = "set this".
     // A clear template match replaces the ink; ambiguity (or any normal release) keeps every
@@ -759,9 +967,9 @@ fn draw_stroke(
         .flatten();
     match snapped {
         Some(shape) => {
-            let poly: Vec<(i32, i32)> = neuron::shapes::polyline(&shape)
+            let poly: Vec<(f32, f32)> = neuron::shapes::polyline(&shape)
                 .iter()
-                .map(|(x, y)| (x.round() as i32, y.round() as i32))
+                .map(|&(x, y)| (x as f32, y as f32))
                 .collect();
             let _ = tx.send(Cmd::EndAs(poly));
             post_status(
@@ -782,10 +990,15 @@ fn draw_stroke(
 fn laser_trail(
     tx: &Sender<Cmd>,
     vk: neuron::controls::ControlRef,
+    start_release_seq: u64,
     cancel: &(impl Fn() -> bool + ?Sized),
     start: (i32, i32),
     pen: &Pen,
 ) {
+    if !hold_still_active(vk, start_release_seq) {
+        return;
+    }
+    let start_f = (start.0 as f32, start.1 as f32);
     // a NEW run carrying the CURRENT pen — the trail renders in whatever material/size you hold (no
     // hardcoded laser look), and a run never bridges to the previous one across a lift.
     let _ = tx.send(Cmd::LaserBegin {
@@ -793,28 +1006,29 @@ fn laser_trail(
         width: pen.width,
         brush: pen.brush,
     });
-    let _ = tx.send(Cmd::LaserPt(start.0, start.1));
-    let mut last = start;
-    // the SAME speed-adaptive EMA the pen uses (draw_stroke): the laser followed the RAW cursor and
-    // so beaded at every jitter while the pen blends — smoothing the path makes the trail one clean
-    // ribbon, not a string of dots. Slow moves settle most (where tremor lives); flicks ride near-raw.
+    let _ = tx.send(Cmd::LaserPt(start_f.0, start_f.1));
     let hold_start = std::time::Instant::now();
-    let mut sx = f64::from(start.0);
-    let mut sy = f64::from(start.1);
-    while neuron::glyph::control_down(vk) && !cancel() && hold_start.elapsed() < MAX_HOLD {
+    let mut last_tick = hold_start;
+    let mut smoother = StrokeSmoother::new((f64::from(start.0), f64::from(start.1)));
+    let mut curve = StrokeCurve::new(start_f);
+    let mut emit: Vec<(f32, f32)> = Vec::new();
+    while hold_still_active(vk, start_release_seq) && !cancel() && hold_start.elapsed() < MAX_HOLD {
+        let now = std::time::Instant::now();
+        let dt_s = now.duration_since(last_tick).as_secs_f64();
+        last_tick = now;
         let p = cursor_pos();
-        let dx = f64::from(p.0) - sx;
-        let dy = f64::from(p.1) - sy;
-        let speed = (dx * dx + dy * dy).sqrt();
-        let alpha = (0.30 + speed * 0.035).clamp(0.30, 0.95);
-        sx += dx * alpha;
-        sy += dy * alpha;
-        let q = (sx.round() as i32, sy.round() as i32);
-        if (q.0 - last.0).pow(2) + (q.1 - last.1).pow(2) > 4 {
-            let _ = tx.send(Cmd::LaserPt(q.0, q.1));
-            last = q;
+        let q = smoother.step((f64::from(p.0), f64::from(p.1)), dt_s);
+        emit.clear();
+        curve.push(q, &mut emit);
+        for &(ex, ey) in &emit {
+            let _ = tx.send(Cmd::LaserPt(ex, ey));
         }
-        std::thread::sleep(std::time::Duration::from_millis(6));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    emit.clear();
+    curve.finish(&mut emit);
+    for &(ex, ey) in &emit {
+        let _ = tx.send(Cmd::LaserPt(ex, ey));
     }
     let _ = tx.send(Cmd::LaserLift); // stop extending; the tail melts away on its own
 }
@@ -827,6 +1041,7 @@ fn ping_wheel(
     weak: &slint::Weak<AppWindow>,
     tx: &Sender<Cmd>,
     vk: neuron::controls::ControlRef,
+    start_release_seq: u64,
     cancel: &(impl Fn() -> bool + ?Sized),
     origin: (i32, i32),
     color: u32,
@@ -848,7 +1063,7 @@ fn ping_wheel(
     };
     let hold_start = std::time::Instant::now();
     let mut sect = -1;
-    while neuron::glyph::control_down(vk) && !cancel() && hold_start.elapsed() < MAX_HOLD {
+    while hold_still_active(vk, start_release_seq) && !cancel() && hold_start.elapsed() < MAX_HOLD {
         let pick = aim(cursor_pos());
         let s = pick.unwrap_or(-1);
         if s != sect {
@@ -875,9 +1090,13 @@ fn command_stroke(
     weak: &slint::Weak<AppWindow>,
     tx: &Sender<Cmd>,
     vk: neuron::controls::ControlRef,
+    start_release_seq: u64,
     cancel: &(impl Fn() -> bool + ?Sized),
     start: (i32, i32),
 ) {
+    if !hold_still_active(vk, start_release_seq) {
+        return;
+    }
     // the ghost trail: thin, translucent, white — visibly a command, not ink.
     let _ = tx.send(Cmd::Begin {
         color: 0xFFFFFF,
@@ -885,18 +1104,20 @@ fn command_stroke(
         brush: Brush::Marker,
         ghost: true,
     });
-    let _ = tx.send(Cmd::Pt(start.0, start.1));
+    let _ = tx.send(Cmd::Pt(start.0 as f32, start.1 as f32));
     let mut pts: Vec<(i32, i32)> = vec![start];
     let hold_start = std::time::Instant::now();
     let mut marked = Command::None;
     let mut last_mark = std::time::Instant::now();
-    while neuron::glyph::control_down(vk) && !cancel() && hold_start.elapsed() < MAX_HOLD {
+    while hold_still_active(vk, start_release_seq) && !cancel() && hold_start.elapsed() < MAX_HOLD {
         let p = cursor_pos();
         let Some(&lp) = pts.last() else {
             break;
         };
-        if (p.0 - lp.0).pow(2) + (p.1 - lp.1).pow(2) > 4 {
-            let _ = tx.send(Cmd::Pt(p.0, p.1));
+        let dx = i64::from(p.0) - i64::from(lp.0);
+        let dy = i64::from(p.1) - i64::from(lp.1);
+        if dx * dx + dy * dy > 4 {
+            let _ = tx.send(Cmd::Pt(p.0 as f32, p.1 as f32));
             pts.push(p);
         }
         // LIVE intent: re-read the gesture as it grows; the canvas underglows the would-be
@@ -1100,12 +1321,13 @@ fn selection_hit(tx: &Sender<Cmd>, p: (i32, i32)) -> bool {
 fn drag_selection(
     tx: &Sender<Cmd>,
     vk: neuron::controls::ControlRef,
+    start_release_seq: u64,
     cancel: &(impl Fn() -> bool + ?Sized),
     start: (i32, i32),
 ) {
     let hold_start = std::time::Instant::now();
     let mut last = start;
-    while neuron::glyph::control_down(vk) && !cancel() && hold_start.elapsed() < MAX_HOLD {
+    while hold_still_active(vk, start_release_seq) && !cancel() && hold_start.elapsed() < MAX_HOLD {
         let p = cursor_pos();
         if p != last {
             let _ = tx.send(Cmd::NudgeSelection(p.0 - last.0, p.1 - last.1));
@@ -1317,6 +1539,11 @@ mod imp {
                             brush,
                             ghost,
                         } => {
+                            // Defensive cleanup: if a previous live stroke never sent End/DropLive
+                            // (e.g. panic containment), restore the distance-field invariant first.
+                            if let Some(r) = live_bbox.take() {
+                                reset_region(fieldbuf!(dmin.as_mut_ptr()), r);
+                            }
                             seed_counter = seed_counter.wrapping_add(0x9E3779B9);
                             // snapshot the canvas: the stroke composites over THIS substrate so
                             // every joint re-resolves correctly as the field deepens.
@@ -1337,16 +1564,20 @@ mod imp {
                             visible = true;
                         }
                         Cmd::Pt(x, y) => {
+                            if !x.is_finite() || !y.is_finite() {
+                                return;
+                            }
                             if let Some(s) = live.as_mut() {
-                                let p = (x - vx, y - vy);
-                                if s.pts.last() != Some(&p) {
+                                let p = (x - vx as f32, y - vy as f32);
+                                let is_dup = s.pts.last().is_some_and(|lp| {
+                                    (p.0 - lp.0).hypot(p.1 - lp.1) <= 1e-4
+                                });
+                                if !is_dup {
                                     // incremental: carve the fresh segment into the field, then
                                     // re-composite just its neighbourhood from TRUE distance.
                                     let from = s.pts.last().copied().unwrap_or(p);
                                     let reach = (s.width / 2.0).max(1.0) + 2.0;
-                                    let seg_len = (((p.0 - from.0).pow(2) + (p.1 - from.1).pow(2))
-                                        as f32)
-                                        .sqrt();
+                                    let seg_len = (p.0 - from.0).hypot(p.1 - from.1);
                                     let r = carve(
                                         fieldbuf!(dmin.as_mut_ptr()),
                                         fieldbuf!(smin.as_mut_ptr()),
@@ -1356,7 +1587,9 @@ mod imp {
                                         live_arc,
                                         seg_len,
                                     );
-                                    live_arc += seg_len;
+                                    if seg_len.is_finite() {
+                                        live_arc += seg_len;
+                                    }
                                     composite(
                                         pixbuf!(px),
                                         Some(pixview!(base.as_ptr())),
@@ -1391,7 +1624,7 @@ mod imp {
                                     restore_region(pixbuf!(px), pixview!(base.as_ptr()), r);
                                     reset_region(fieldbuf!(dmin.as_mut_ptr()), r);
                                 }
-                                s.pts = poly.iter().map(|(x, y)| (x - vx, y - vy)).collect();
+                                s.pts = poly.iter().filter(|&&(x, y)| x.is_finite() && y.is_finite()).map(|&(x, y)| (x - vx as f32, y - vy as f32)).collect();
                                 if !s.pts.is_empty() {
                                     render_stroke(
                                         pixbuf!(px),
@@ -1491,7 +1724,7 @@ mod imp {
                                         Some(shape) => {
                                             s.pts = neuron::shapes::polyline(&shape)
                                                 .iter()
-                                                .map(|(x, y)| (x.round() as i32, y.round() as i32))
+                                                .map(|&(x, y)| (x as f32, y as f32))
                                                 .collect();
                                         }
                                         None => smooth_stroke(s),
@@ -1520,8 +1753,8 @@ mod imp {
                                 for &i in &selected {
                                     if let Some(s) = strokes.get_mut(i) {
                                         for p in &mut s.pts {
-                                            p.0 += dx;
-                                            p.1 += dy;
+                                            p.0 += dx as f32;
+                                            p.1 += dy as f32;
                                         }
                                     }
                                 }
@@ -1682,7 +1915,9 @@ mod imp {
                             // and ages back along the tail. Cap one run so a long sweep can't grow
                             // unbounded (old points have faded to nothing well before this anyway).
                             if let Some(run) = laser.last_mut() {
-                                run.pts.push((x - vx, y - vy, Instant::now()));
+                                if x.is_finite() && y.is_finite() {
+                                    run.pts.push((x - vx as f32, y - vy as f32, Instant::now()));
+                                }
                                 if run.pts.len() > 512 {
                                     let drop = run.pts.len() - 512;
                                     run.pts.drain(0..drop);
@@ -1730,15 +1965,15 @@ mod imp {
                         if selected.contains(&i) {
                             let n = s.pts.len().max(2);
                             for (side, phase) in [(1.0f32, 0.0f32), (-1.0, 150.0)] {
-                                let mut prev: Option<(i32, i32)> = None;
+                                let mut prev: Option<(f32, f32)> = None;
                                 for (j, &p) in s.pts.iter().enumerate() {
                                     let from = prev.unwrap_or(p);
                                     // perpendicular offset = the aberration's mis-registration
-                                    let (dx, dy) = ((p.0 - from.0) as f32, (p.1 - from.1) as f32);
-                                    let len = (dx * dx + dy * dy).sqrt().max(1.0);
+                                    let (dx, dy) = (p.0 - from.0, p.1 - from.1);
+                                    let len = dx.hypot(dy).max(1.0);
                                     let (ox, oy) = (
-                                        (-dy / len * 1.6 * side).round() as i32,
-                                        (dx / len * 1.6 * side).round() as i32,
+                                        -dy / len * 1.6 * side,
+                                        dx / len * 1.6 * side,
                                     );
                                     let hue =
                                         (j as f32 / n as f32) * 300.0 + phase + (i as f32 * 47.0);
@@ -1755,7 +1990,7 @@ mod imp {
                                 }
                             }
                             // the white heart the spectrum diffuses out of
-                            let mut prev: Option<(i32, i32)> = None;
+                            let mut prev: Option<(f32, f32)> = None;
                             for &p in &s.pts {
                                 stamp_segment(
                                     pixbuf!(px),
@@ -1770,7 +2005,7 @@ mod imp {
                         }
                         // marked ink (a live command's would-be targets) glows its verdict color
                         if marked.contains(&i) {
-                            let mut prev: Option<(i32, i32)> = None;
+                            let mut prev: Option<(f32, f32)> = None;
                             for &p in &s.pts {
                                 stamp_segment(
                                     pixbuf!(px),
@@ -1811,10 +2046,7 @@ mod imp {
                                 ));
                             }
                             for sw in s.pts.windows(2) {
-                                let seg_len = (((sw[1].0 - sw[0].0).pow(2)
-                                    + (sw[1].1 - sw[0].1).pow(2))
-                                    as f32)
-                                    .sqrt();
+                                let seg_len = (sw[1].0 - sw[0].0).hypot(sw[1].1 - sw[0].1);
                                 bb = Some(union(
                                     bb,
                                     carve(
@@ -2063,12 +2295,12 @@ mod imp {
         }
         let src = s.pts.clone();
         for i in 2..src.len() - 2 {
-            let (mut ax, mut ay) = (0i64, 0i64);
+            let (mut ax, mut ay) = (0.0f64, 0.0f64);
             for p in &src[i - 2..=i + 2] {
-                ax += i64::from(p.0);
-                ay += i64::from(p.1);
+                ax += f64::from(p.0);
+                ay += f64::from(p.1);
             }
-            s.pts[i] = ((ax / 5) as i32, (ay / 5) as i32);
+            s.pts[i] = ((ax / 5.0) as f32, (ay / 5.0) as f32);
         }
     }
 
@@ -2166,9 +2398,9 @@ mod imp {
 
     /// Distance from a pixel to a segment plus the projection parameter t (0..1 along it) —
     /// the field's metric AND the stroke-local longitude.
-    fn seg_proj(p: (f32, f32), a: (i32, i32), b: (i32, i32)) -> (f32, f32) {
-        let (ax, ay) = (a.0 as f32, a.1 as f32);
-        let (vx, vy) = (b.0 as f32 - ax, b.1 as f32 - ay);
+    fn seg_proj(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+        let (ax, ay) = a;
+        let (vx, vy) = (b.0 - ax, b.1 - ay);
         let len2 = vx * vx + vy * vy;
         let t = if len2 <= 1e-9 {
             0.0
@@ -2182,7 +2414,7 @@ mod imp {
         )
     }
 
-    fn seg_dist_f(p: (f32, f32), a: (i32, i32), b: (i32, i32)) -> f32 {
+    fn seg_dist_f(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
         seg_proj(p, a, b).0
     }
 
@@ -2196,23 +2428,21 @@ mod imp {
     fn carve(
         dmin: &mut FieldBuf,
         smin: &mut FieldBuf,
-        a: (i32, i32),
-        b: (i32, i32),
+        a: (f32, f32),
+        b: (f32, f32),
         reach: f32,
         s0: f32,
         seg_len: f32,
     ) -> Region {
         let (w, h) = (dmin.w(), dmin.h());
-        if w <= 0 || h <= 0 {
+        if w <= 0 || h <= 0 || !a.0.is_finite() || !a.1.is_finite() || !b.0.is_finite() || !b.1.is_finite() {
             return (0, 0, -1, -1); // an empty region: every `r.1..=r.3`/`r.0..=r.2` iterates zero times
         }
-        let ri = reach.ceil() as i32 + 1;
-        // `saturating_*`: a pathological/off-screen coordinate (a stroke point near i32::MIN/MAX)
-        // must clip at the field edge, not wrap or panic on the subtract/add overflowing.
-        let x0 = (a.0.min(b.0).saturating_sub(ri)).clamp(0, w - 1);
-        let x1 = (a.0.max(b.0).saturating_add(ri)).clamp(0, w - 1);
-        let y0 = (a.1.min(b.1).saturating_sub(ri)).clamp(0, h - 1);
-        let y1 = (a.1.max(b.1).saturating_add(ri)).clamp(0, h - 1);
+        let pad = reach.ceil() + 1.0;
+        let x0 = (a.0.min(b.0) - pad).floor().clamp(0.0, (w - 1) as f32) as i32;
+        let x1 = (a.0.max(b.0) + pad).ceil().clamp(0.0, (w - 1) as f32) as i32;
+        let y0 = (a.1.min(b.1) - pad).floor().clamp(0.0, (h - 1) as f32) as i32;
+        let y1 = (a.1.max(b.1) + pad).ceil().clamp(0.0, (h - 1) as f32) as i32;
         for yy in y0..=y1 {
             for xx in x0..=x1 {
                 let (d, t) = seg_proj((xx as f32, yy as f32), a, b);
@@ -2590,10 +2820,12 @@ mod imp {
             // cast to f32 BEFORE subtracting/squaring — a pathological point pair (near
             // i32::MIN/MAX) would overflow the i32 `.pow(2)` this used to do; the field carve
             // itself is already float-space and handles any magnitude here without a panic.
-            let (dx, dy) = (sw[1].0 as f32 - sw[0].0 as f32, sw[1].1 as f32 - sw[0].1 as f32);
-            let seg_len = (dx * dx + dy * dy).sqrt();
+            let (dx, dy) = (sw[1].0 - sw[0].0, sw[1].1 - sw[0].1);
+            let seg_len = dx.hypot(dy);
             bb = Some(union(bb, carve(dmin, smin, sw[0], sw[1], reach, arc, seg_len)));
-            arc += seg_len;
+            if seg_len.is_finite() {
+                arc += seg_len;
+            }
         }
         if let Some(r) = bb {
             composite(px, None, dmin.as_view(), smin.as_view(), r, s);
@@ -2617,19 +2849,17 @@ mod imp {
     /// For a flat alpha, the max-blend union of capsules IS the polyline's distance field — so
     /// glows and ghosts read as smooth ribbons, never chains of discs.
     #[allow(clippy::too_many_arguments)] // a raster primitive's natural arity, not an API smell
-    fn stamp_segment(px: &mut PixelBuf, from: (i32, i32), to: (i32, i32), color: u32, width: f32, a: u32) {
+    fn stamp_segment(px: &mut PixelBuf, from: (f32, f32), to: (f32, f32), color: u32, width: f32, a: u32) {
         let (w, h) = (px.w(), px.h());
-        if w <= 0 || h <= 0 {
+        if w <= 0 || h <= 0 || !from.0.is_finite() || !from.1.is_finite() || !to.0.is_finite() || !to.1.is_finite() {
             return;
         }
         let rad = (width / 2.0).max(1.0);
-        let ri = rad.ceil() as i32 + 1;
-        // saturating: a pathological endpoint near i32::MIN/MAX clips at the buffer edge instead
-        // of overflowing the subtract/add.
-        let x0 = (from.0.min(to.0).saturating_sub(ri)).clamp(0, w - 1);
-        let x1 = (from.0.max(to.0).saturating_add(ri)).clamp(0, w - 1);
-        let y0 = (from.1.min(to.1).saturating_sub(ri)).clamp(0, h - 1);
-        let y1 = (from.1.max(to.1).saturating_add(ri)).clamp(0, h - 1);
+        let pad = rad.ceil() + 1.0;
+        let x0 = (from.0.min(to.0) - pad).floor().clamp(0.0, (w - 1) as f32) as i32;
+        let x1 = (from.0.max(to.0) + pad).ceil().clamp(0.0, (w - 1) as f32) as i32;
+        let y0 = (from.1.min(to.1) - pad).floor().clamp(0.0, (h - 1) as f32) as i32;
+        let y1 = (from.1.max(to.1) + pad).ceil().clamp(0.0, (h - 1) as f32) as i32;
         for yy in y0..=y1 {
             for xx in x0..=x1 {
                 let d = seg_dist_f((xx as f32, yy as f32), from, to);
@@ -2671,11 +2901,11 @@ mod imp {
                 for win in s.pts.windows(2) {
                     // cast to f32 before subtracting (see render_stroke's identical fix): a
                     // pathological point pair overflows the i32 `.pow(2)` this used to do.
-                    let (dx, dy) = (
-                        win[1].0 as f32 - win[0].0 as f32,
-                        win[1].1 as f32 - win[0].1 as f32,
-                    );
-                    cum += (dx * dx + dy * dy).sqrt();
+                    let (dx, dy) = (win[1].0 - win[0].0, win[1].1 - win[0].1);
+                    let step = dx.hypot(dy);
+                    if step.is_finite() {
+                        cum += step;
+                    }
                     acc.push(cum);
                 }
                 let total = cum.max(1.0);
@@ -2709,7 +2939,7 @@ mod imp {
     /// in the user's CURRENT material/size (never a hardcoded one) and never connects across a lift.
     struct LaserRun {
         pen: super::Pen,
-        pts: Vec<(i32, i32, Instant)>,
+        pts: Vec<(f32, f32, Instant)>,
     }
 
     /// THE LASER TRAIL — a presenter's pointer that IS the current pen, with one added MECHANIC: it
@@ -2752,7 +2982,7 @@ mod imp {
                     }
                     continue;
                 }
-                let mut prev: Option<(i32, i32, f32)> = None;
+                let mut prev: Option<(f32, f32, f32)> = None;
                 for &(x, y, born) in trail {
                     let life = life_of(born);
                     if let Some((px0, py0, pl)) = prev {
@@ -2779,24 +3009,22 @@ mod imp {
     #[allow(clippy::too_many_arguments)] // a fragment shader's natural arity (its varyings)
     fn laser_segment(
         px: &mut PixelBuf,
-        a: (i32, i32),
-        b: (i32, i32),
+        a: (f32, f32),
+        b: (f32, f32),
         rad: f32,
         amp: f32,
         pen: &super::Pen,
         material_mat: Option<&crate::weave::Material>,
     ) {
         let (w, h) = (px.w(), px.h());
-        if w <= 0 || h <= 0 {
+        if w <= 0 || h <= 0 || !a.0.is_finite() || !a.1.is_finite() || !b.0.is_finite() || !b.1.is_finite() {
             return;
         }
-        let r = (rad + 2.0).ceil() as i32 + 1;
-        // saturating: a pathological endpoint near i32::MIN/MAX clips at the buffer edge instead
-        // of overflowing the subtract/add.
-        let x0 = (a.0.min(b.0).saturating_sub(r)).clamp(0, w - 1);
-        let x1 = (a.0.max(b.0).saturating_add(r)).clamp(0, w - 1);
-        let y0 = (a.1.min(b.1).saturating_sub(r)).clamp(0, h - 1);
-        let y1 = (a.1.max(b.1).saturating_add(r)).clamp(0, h - 1);
+        let pad = (rad + 2.0).ceil() + 1.0;
+        let x0 = (a.0.min(b.0) - pad).floor().clamp(0.0, (w - 1) as f32) as i32;
+        let x1 = (a.0.max(b.0) + pad).ceil().clamp(0.0, (w - 1) as f32) as i32;
+        let y0 = (a.1.min(b.1) - pad).floor().clamp(0.0, (h - 1) as f32) as i32;
+        let y1 = (a.1.max(b.1) + pad).ceil().clamp(0.0, (h - 1) as f32) as i32;
         let mt = crate::weave::seconds();
         let drift_phase = crate::weave::drift_phase_at(mt);
         for yy in y0..=y1 {
@@ -2807,8 +3035,8 @@ mod imp {
                 }
                 let (col, al) = if let Some(m) = material_mat {
                     // analytic field gradient = the segment normal (so the rim/facets resolve)
-                    let (ax, ay) = (a.0 as f32, a.1 as f32);
-                    let (bx, by) = (b.0 as f32, b.1 as f32);
+                    let (ax, ay) = a;
+                    let (bx, by) = b;
                     let (cx, cy) = (ax + (bx - ax) * t, ay + (by - ay) * t);
                     let (mut gx, mut gy) = (xx as f32 - cx, yy as f32 - cy);
                     let gl = (gx * gx + gy * gy).sqrt().max(1e-3);
@@ -2838,7 +3066,7 @@ mod imp {
 
     /// A soft round bead (a degenerate point capsule) — the ping/head dots. A point→point
     /// `stamp_segment` IS a disc (distance-to-segment with a==b), AA'd + max-blended, no new code.
-    fn splat_soft(px: &mut PixelBuf, cx: i32, cy: i32, rad: f32, color: u32, peak: u32) {
+    fn splat_soft(px: &mut PixelBuf, cx: f32, cy: f32, rad: f32, color: u32, peak: u32) {
         stamp_segment(px, (cx, cy), (cx, cy), color, rad * 2.0, peak);
     }
 
@@ -2958,12 +3186,7 @@ mod imp {
                     None,
                 ),
             };
-            let pt = |fx: f32, fy: f32| {
-                (
-                    (cx as f32 + fx * sz).round() as i32,
-                    (cy as f32 + fy * sz).round() as i32,
-                )
-            };
+            let pt = |fx: f32, fy: f32| (cx as f32 + fx * sz, cy as f32 + fy * sz);
             let lens: Vec<f32> = segs
                 .iter()
                 .map(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1) * sz)
@@ -3174,8 +3397,8 @@ mod imp {
             let beat = 0.7 + 0.3 * (age_ms * 0.02).sin();
             splat_soft(
                 px,
-                cx,
-                cy,
+                cx as f32,
+                cy as f32,
                 2.2 * life.max(0.3),
                 0xFFFFFF,
                 (190.0 * life * beat) as u32,
@@ -3194,7 +3417,7 @@ mod imp {
         // the MENU wears the PEN's colour (it IS the stroke you're about to drop) — the six kinds
         // are told apart by their SYMBOL, not a hue; the aimed one goes white-hot to lead the eye.
         let phos = color;
-        splat_soft(px, cx, cy, 6.0, phos, (90.0 * breathe) as u32); // faint hub = "here"
+        splat_soft(px, cx as f32, cy as f32, 6.0, phos, (90.0 * breathe) as u32); // faint hub = "here"
         for (k, kind) in PingKind::WHEEL.iter().enumerate() {
             let a = k as f32 / n as f32 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2; // N, clockwise
             let (dx, dy) = (a.cos(), a.sin());
@@ -3205,8 +3428,8 @@ mod imp {
                 let (x, y) = (cx as f32 + dx * rr * f, cy as f32 + dy * rr * f);
                 stamp_segment(
                     px,
-                    (x as i32, y as i32),
-                    (x as i32, y as i32),
+                    (x, y),
+                    (x, y),
                     phos,
                     if lit { 2.6 } else { 1.8 },
                     (((if lit { 130.0 } else { 55.0 }) * f) as u32).max(1),
@@ -3215,7 +3438,7 @@ mod imp {
             // the option's SYMBOL at the rim — the aimed one bigger + white-hot over a soft halo
             let (ox, oy) = ((cx as f32 + dx * rr) as i32, (cy as f32 + dy * rr) as i32);
             if lit {
-                splat_soft(px, ox, oy, 13.0, phos, (60.0 * breathe) as u32);
+                splat_soft(px, ox as f32, oy as f32, 13.0, phos, (60.0 * breathe) as u32);
             }
             draw_ping_glyph(
                 px,
@@ -3277,7 +3500,7 @@ mod imp {
             }
         }
 
-        fn stroke(pts: Vec<(i32, i32)>, brush: Brush, width: f32) -> Stroke {
+        fn stroke(pts: Vec<(f32, f32)>, brush: Brush, width: f32) -> Stroke {
             Stroke {
                 pts,
                 color: 0xFF8040,
@@ -3288,23 +3511,25 @@ mod imp {
             }
         }
 
-        const EXTREME: [i32; 9] = [
-            i32::MIN,
-            i32::MIN + 1,
-            -1_000_000_000,
-            -1,
-            0,
-            1,
-            1_000_000_000,
-            i32::MAX - 1,
-            i32::MAX,
+        const EXTREME: [f32; 11] = [
+            f32::NEG_INFINITY,
+            i32::MIN as f32,
+            -1_000_000_000.0,
+            -1.0,
+            0.0,
+            1.0,
+            1_000_000_000.0,
+            i32::MAX as f32,
+            f32::INFINITY,
+            f32::NAN,
+            0.5,
         ];
 
         #[test]
         fn stamp_segment_zero_size_buffer_is_noop_not_panic() {
             let mut g = Guarded::new(0, 0);
             let mut pb = g.pixel_buf();
-            stamp_segment(&mut pb, (0, 0), (5, 5), 0xFFFFFF, 4.0, 200);
+            stamp_segment(&mut pb, (0.0, 0.0), (5.0, 5.0), 0xFFFFFF, 4.0, 200);
             drop(pb);
             g.assert_guard_intact();
         }
@@ -3315,7 +3540,7 @@ mod imp {
             let mut pb = g.pixel_buf();
             for &x in &EXTREME {
                 for &y in &EXTREME {
-                    stamp_segment(&mut pb, (x, y), (x.wrapping_add(3), y), 0xFF00FF, 6.0, 255);
+                    stamp_segment(&mut pb, (x, y), (x + 3.0, y), 0xFF00FF, 6.0, 255);
                 }
             }
             drop(pb);
@@ -3327,7 +3552,7 @@ mod imp {
             let mut g = Guarded::new(8, 8);
             let mut pb = g.pixel_buf();
             // a capsule whose radius dwarfs the whole buffer, crossing all four edges
-            stamp_segment(&mut pb, (-500, -500), (500, 500), 0xFFFFFF, 100_000.0, 255);
+            stamp_segment(&mut pb, (-500.0, -500.0), (500.0, 500.0), 0xFFFFFF, 100_000.0, 255);
             drop(pb);
             g.assert_guard_intact();
         }
@@ -3336,7 +3561,7 @@ mod imp {
         fn splat_soft_extreme_and_1x1_buffer() {
             let mut g = Guarded::new(1, 1);
             let mut pb = g.pixel_buf();
-            for &(x, y) in &[(0, 0), (i32::MIN, i32::MAX), (i32::MAX, i32::MIN), (-1, -1)] {
+            for &(x, y) in &[(0.0, 0.0), (i32::MIN as f32, i32::MAX as f32), (f32::NAN, f32::INFINITY), (-1.0, -1.0)] {
                 splat_soft(&mut pb, x, y, 9999.0, 0xABCDEF, 255);
             }
             drop(pb);
@@ -3349,7 +3574,7 @@ mod imp {
             let mut smin_data: Vec<f32> = Vec::new();
             let mut dmin = FieldBuf::new(&mut dmin_data, 0, 0);
             let mut smin = FieldBuf::new(&mut smin_data, 0, 0);
-            let r = carve(&mut dmin, &mut smin, (i32::MIN, i32::MIN), (i32::MAX, i32::MAX), 50.0, 0.0, 10.0);
+            let r = carve(&mut dmin, &mut smin, (i32::MIN as f32, i32::MIN as f32), (i32::MAX as f32, i32::MAX as f32), 50.0, 0.0, 10.0);
             reset_region(&mut dmin, r); // must not panic on the degenerate region carve() returns
         }
 
@@ -3360,7 +3585,7 @@ mod imp {
             let mut smin_data = vec![0.0f32; (w * h) as usize];
             let mut dmin = FieldBuf::new(&mut dmin_data, w, h);
             let mut smin = FieldBuf::new(&mut smin_data, w, h);
-            let r = carve(&mut dmin, &mut smin, (i32::MIN, i32::MIN), (i32::MAX, i32::MAX), 25.0, 0.0, 1e9);
+            let r = carve(&mut dmin, &mut smin, (i32::MIN as f32, i32::MIN as f32), (i32::MAX as f32, i32::MAX as f32), 25.0, 0.0, 1e9);
             // the returned region must itself be within the field's own bounds
             assert!(r.0 >= 0 && r.2 < w || r.0 > r.2);
             assert!(r.1 >= 0 && r.3 < h || r.1 > r.3);
@@ -3375,7 +3600,7 @@ mod imp {
             let mut px = PixelBuf::new(&mut px_data, 0, 0);
             let mut dmin = FieldBuf::new(&mut dmin_data, 0, 0);
             let mut smin = FieldBuf::new(&mut smin_data, 0, 0);
-            let s = stroke(vec![(i32::MIN, 0), (0, i32::MAX), (5, 5)], Brush::Marker, 6.0);
+            let s = stroke(vec![(i32::MIN as f32, 0.0), (0.0, i32::MAX as f32), (5.0, 5.0)], Brush::Marker, 6.0);
             render_stroke(&mut px, &mut dmin, &mut smin, &s); // must not panic
         }
 
@@ -3390,10 +3615,10 @@ mod imp {
             for &brush in &[Brush::Marker, Brush::Crayon, Brush::Water, Brush::Chalk, Brush::DirectedIntent] {
                 let s = stroke(
                     vec![
-                        (i32::MIN, i32::MIN),
-                        (i32::MAX, i32::MAX),
-                        (i32::MIN, i32::MAX),
-                        (7, 7),
+                        (i32::MIN as f32, i32::MIN as f32),
+                        (i32::MAX as f32, i32::MAX as f32),
+                        (f32::NAN, f32::INFINITY),
+                        (7.0, 7.0),
                     ],
                     brush,
                     12.0,
@@ -3422,7 +3647,7 @@ mod imp {
         fn selection_wave_and_draw_laser_with_extreme_geometry() {
             let mut g = Guarded::new(20, 20);
             let strokes = vec![stroke(
-                vec![(i32::MIN, 0), (0, 0), (i32::MAX, i32::MAX)],
+                vec![(i32::MIN as f32, 0.0), (0.0, 0.0), (i32::MAX as f32, i32::MAX as f32)],
                 Brush::Water,
                 8.0,
             )];
@@ -3436,9 +3661,9 @@ mod imp {
                     width: 5.0,
                 },
                 pts: vec![
-                    (i32::MIN, i32::MIN, Instant::now()),
-                    (i32::MAX, i32::MAX, Instant::now()),
-                    (10, 10, Instant::now()),
+                    (i32::MIN as f32, i32::MIN as f32, Instant::now()),
+                    (i32::MAX as f32, i32::MAX as f32, Instant::now()),
+                    (10.0, 10.0, Instant::now()),
                 ],
             }];
             draw_laser(&mut pb, &runs, Instant::now());
@@ -4464,5 +4689,137 @@ mod wb_state_tests {
         assert_eq!(s.load(SeqCst), WB_CLOSING);
         assert!(!wb_finish_transition(&s));
         assert_eq!(s.load(SeqCst), WB_IDLE);
+    }
+
+    #[test]
+    fn hold_active_ends_when_release_seq_advances_despite_rapid_repress() {
+        // Normal active hold
+        assert!(hold_active(true, 10, 10));
+        // Normal release
+        assert!(!hold_active(false, 10, 11));
+        // Rapid release -> move -> re-press between polling ticks: control is down again,
+        // but release_seq incremented, so the previous stroke MUST end instead of bridging.
+        assert!(!hold_active(true, 10, 11));
+        assert!(!hold_active(true, 10, 15));
+        // Fresh stroke snapshotting the new seq stays active
+        assert!(hold_active(true, 11, 11));
+    }
+
+    #[test]
+    fn stroke_smoother_is_dt_invariant_and_finite() {
+        // 3 ticks of 2 ms against a stationary target should match 1 tick of 6 ms
+        // at constant speed scaling.
+        let mut s_fast = StrokeSmoother::new((0.0, 0.0));
+        let mut s_ref = StrokeSmoother::new((0.0, 0.0));
+        // Zero-distance / extreme dt guards
+        let z = s_fast.step((0.0, 0.0), 0.0);
+        assert!(z.0.is_finite() && z.1.is_finite());
+        let big_dt = s_ref.step((10.0, 0.0), 10.0);
+        assert!(big_dt.0.is_finite() && big_dt.1.is_finite());
+
+        // Constant low-speed convergence check (alpha stays at 0.30 floor at tiny step)
+        let mut a = StrokeSmoother::new((0.0, 0.0));
+        let mut b = StrokeSmoother::new((0.0, 0.0));
+        let p_6ms = a.step((0.5, 0.0), 0.006);
+        let mut p_2ms = (0.0f32, 0.0f32);
+        for _ in 0..3 {
+            p_2ms = b.step((0.5, 0.0), 0.002);
+        }
+        assert!(
+            (p_6ms.0 - p_2ms.0).abs() < 0.05,
+            "3x2ms ({}) should closely track 1x6ms ({})",
+            p_2ms.0,
+            p_6ms.0
+        );
+    }
+
+    #[test]
+    fn stroke_curve_smooths_sparse_fast_circle_without_polygon_facets() {
+        // Simulate a fast circle of radius 100 px sampled at only 12 points (~15.6 ms ticks
+        // over a ~190 ms circle). Without spline subdivision, straight chords have ~3.4 px
+        // sagitta and ~51.8 px facets; with centripetal Catmull-Rom, radial error stays < 1 px.
+        let r = 100.0f32;
+        let n = 12usize;
+        let sample = |i: usize| -> (f32, f32) {
+            let th = (i as f32 / n as f32) * std::f32::consts::TAU;
+            (r * th.cos(), r * th.sin())
+        };
+        let start = sample(0);
+        let mut curve = StrokeCurve::new(start);
+        let mut pts = vec![start];
+        for i in 1..=n {
+            curve.push(sample(i), &mut pts);
+        }
+        curve.finish(&mut pts);
+
+        assert!(
+            pts.len() >= 80,
+            "sparse 12-point circle should subdivide densely, got {} points",
+            pts.len()
+        );
+        let mut max_radial_err = 0.0f32;
+        let mut max_step = 0.0f32;
+        for w in pts.windows(2) {
+            assert!(w[0].0.is_finite() && w[0].1.is_finite());
+            let step = (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+            max_step = max_step.max(step);
+        }
+        // Check interior spans (excluding first/last phantom-tangent half-spans)
+        for &p in &pts[10..pts.len() - 10] {
+            let err = (p.0.hypot(p.1) - r).abs();
+            max_radial_err = max_radial_err.max(err);
+        }
+        assert!(
+            max_radial_err < 1.0,
+            "subdivided circle max radial error {max_radial_err:.3} px exceeds 1.0 px"
+        );
+        assert!(
+            max_step <= 4.5,
+            "subdivided circle max segment length {max_step:.3} px exceeds 4.5 px"
+        );
+    }
+
+    #[test]
+    fn stroke_curve_keeps_straight_lines_minimal() {
+        let mut curve = StrokeCurve::new((0.0, 0.0));
+        let mut pts = vec![(0.0f32, 0.0f32)];
+        for i in 1..=10 {
+            curve.push((i as f32 * 40.0, i as f32 * 20.0), &mut pts);
+        }
+        curve.finish(&mut pts);
+        // Straight collinear samples should emit 1 segment per span (no unnecessary subdivision)
+        assert_eq!(pts.len(), 11);
+        assert_eq!(pts.last().copied(), Some((400.0, 200.0)));
+    }
+
+    #[test]
+    fn stroke_curve_handles_dots_flicks_corners_and_non_finite() {
+        // 1-point dot
+        let mut dot = StrokeCurve::new((5.0, 5.0));
+        let mut out = vec![(5.0f32, 5.0f32)];
+        dot.push((f32::NAN, 10.0), &mut out);
+        dot.push((5.2, 5.2), &mut out); // below MIN_CTRL_DIST_SQ
+        dot.finish(&mut out);
+        assert_eq!(out.len(), 1);
+
+        // 2-point flick
+        let mut flick = StrokeCurve::new((0.0, 0.0));
+        let mut fout = vec![(0.0f32, 0.0f32)];
+        flick.push((30.0, 40.0), &mut fout);
+        flick.finish(&mut fout);
+        assert_eq!(fout, vec![(0.0, 0.0), (30.0, 40.0)]);
+
+        // Sharp 90-degree corner: must stay finite and bounded (no wild overshoot)
+        let mut corner = StrokeCurve::new((0.0, 0.0));
+        let mut cout = vec![(0.0f32, 0.0f32)];
+        for p in [(50.0, 0.0), (100.0, 0.0), (100.0, 50.0), (100.0, 100.0)] {
+            corner.push(p, &mut cout);
+        }
+        corner.finish(&mut cout);
+        assert!(cout.iter().all(|p| p.0.is_finite() && p.1.is_finite()));
+        assert!(
+            cout.iter().all(|p| p.0 >= -10.0 && p.0 <= 115.0 && p.1 >= -10.0 && p.1 <= 115.0),
+            "centripetal Catmull-Rom must not wildly overshoot a 90-degree corner"
+        );
     }
 }

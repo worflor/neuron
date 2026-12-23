@@ -1180,6 +1180,12 @@ pub fn control_down(ctl: crate::controls::ControlRef) -> bool {
     }
 }
 
+/// Monotonic release sequence for `ctl` (paired with [`control_down`] so hold loops detect rapid
+/// release -> re-press transitions that complete between polling ticks).
+pub fn control_release_seq(ctl: crate::controls::ControlRef) -> u64 {
+    crate::controls::control_release_seq(ctl.page, ctl.usage, ctl.pid)
+}
+
 #[cfg(windows)]
 mod raw_input {
     use super::C;
