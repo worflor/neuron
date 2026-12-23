@@ -7,12 +7,12 @@
 //! A virtual-screen, click-through, topmost canvas that is HIDDEN (and costs nothing) until ink
 //! exists. Entering the session (the whiteboard slot's rhythm, or — later — any bound action)
 //! arms the grammar on the slot's own key:
-//!   * HOLD + move = ink at the cursor (pen / highlighter / eraser, per the current tool);
-//!   * TAP = undo the last stroke;
-//!   * TAP-TAP = the TOOL WHEEL (the radial, your muscle memory: pen · highlight · erase ·
-//!     colour · undo · clear · hide/show · done; colour opens a swatch wheel);
-//!   * ESC = leave the session — the ink STAYS on screen (that's the point: marks for the
-//!     meeting/screenshare survive until you clear or hide them).
+//!   * HOLD + move = ink (or drag a selection; end-dwell = shape-snap);
+//!   * TAP = undo (inside selection if active, else global — Clear/Delete/Tidy/Drag are all undoable);
+//!   * HOLD-IN-PLACE = redo (or ping wheel in laser mode);
+//!   * 2xCLICK + HOLD = command stroke (scribble/slash = delete, loop = select, ~ = tidy);
+//!   * 3xCLICK = floating palette at the cursor;
+//!   * ESC = leave the session — the ink STAYS on screen until you clear or veil it.
 //!
 //! Strokes are vectors (point lists in virtual-screen space) — the `.gwyph` persistence rides
 //! these directly once the codec port lands (the in-memory model already matches the format's
@@ -252,7 +252,7 @@ enum Cmd {
     /// else smooth its jitter in place. The opt-in, retroactive shape-set.
     TidyCrossed(Vec<(i32, i32)>, std::sync::mpsc::Sender<usize>),
     /// COMMAND: select every stroke mostly inside the polygon (the lasso, screen coords).
-    Select(Vec<(i32, i32)>),
+    Select(Vec<(i32, i32)>, std::sync::mpsc::Sender<usize>),
     /// Translate the current selection (screen-space delta).
     NudgeSelection(i32, i32),
     RecolorSelection(u32),
@@ -339,6 +339,7 @@ enum Cull {
 /// `seed` keys the brush texture so a stroke's grain is STABLE across redraws (a crayon line
 /// must not shimmer when the canvas repaints); `ghost` = a command trail (flat translucent,
 /// never textured, never kept).
+#[derive(Clone)]
 struct Stroke {
     pts: Vec<(f32, f32)>,
     color: u32,
@@ -346,6 +347,244 @@ struct Stroke {
     brush: Brush,
     ghost: bool,
     seed: u32,
+}
+
+/// Reversible board edits so Clear, DeleteCrossed, TidyCrossed, and selection edits are all
+/// truthfully undoable/redoable without modal confirmation dialogs.
+#[cfg_attr(not(windows), allow(dead_code))]
+enum UndoOp {
+    InsertAt(usize),
+    RemoveBatch(Vec<(usize, Stroke)>),
+    ReplaceBatch(Vec<(usize, Stroke)>),
+    Nudge {
+        indices: Vec<usize>,
+        dx: f32,
+        dy: f32,
+    },
+    Clear(Vec<Stroke>),
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+enum RedoOp {
+    Insert(usize, Stroke),
+    RemoveIndices(Vec<usize>),
+    ReplaceBatch(Vec<(usize, Stroke)>),
+    Nudge {
+        indices: Vec<usize>,
+        dx: f32,
+        dy: f32,
+    },
+    Clear,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+struct BoardHistory {
+    undo: Vec<UndoOp>,
+    redo: Vec<RedoOp>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl BoardHistory {
+    const MAX_DEPTH: usize = 64;
+
+    fn new() -> Self {
+        Self {
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, op: UndoOp) {
+        self.redo.clear();
+        if let UndoOp::Nudge { indices, dx, dy } = op {
+            if let Some(UndoOp::Nudge {
+                indices: prev_idx,
+                dx: pdx,
+                dy: pdy,
+            }) = self.undo.last_mut()
+            {
+                if *prev_idx == indices {
+                    *pdx += dx;
+                    *pdy += dy;
+                    return;
+                }
+            }
+            self.undo.push(UndoOp::Nudge { indices, dx, dy });
+        } else {
+            self.undo.push(op);
+        }
+        if self.undo.len() > Self::MAX_DEPTH {
+            let drop = self.undo.len() - Self::MAX_DEPTH;
+            self.undo.drain(0..drop);
+        }
+    }
+
+    fn undo(&mut self, strokes: &mut Vec<Stroke>, selected: &mut Vec<usize>) -> bool {
+        // Local undo while a selection exists: lift the newest stroke inside the selection.
+        if let Some(&last) = selected.iter().max() {
+            if last < strokes.len() {
+                let s = strokes.remove(last);
+                self.redo.push(RedoOp::Insert(last, s));
+                selected.retain(|&i| i != last);
+                for i in selected.iter_mut() {
+                    if *i > last {
+                        *i -= 1;
+                    }
+                }
+                return true;
+            }
+        }
+        let Some(op) = self.undo.pop() else {
+            return false;
+        };
+        match op {
+            UndoOp::InsertAt(at) => {
+                if at < strokes.len() {
+                    let s = strokes.remove(at);
+                    self.redo.push(RedoOp::Insert(at, s));
+                    selected.retain(|&i| i != at);
+                    for i in selected.iter_mut() {
+                        if *i > at {
+                            *i -= 1;
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            UndoOp::RemoveBatch(mut items) => {
+                items.sort_unstable_by_key(|(idx, _)| *idx);
+                let mut indices = Vec::with_capacity(items.len());
+                for (idx, s) in items {
+                    let at = idx.min(strokes.len());
+                    strokes.insert(at, s);
+                    indices.push(at);
+                }
+                selected.clear();
+                self.redo.push(RedoOp::RemoveIndices(indices));
+                true
+            }
+            UndoOp::ReplaceBatch(prev_items) => {
+                let mut after_items = Vec::with_capacity(prev_items.len());
+                for (idx, prev_s) in prev_items {
+                    if let Some(slot) = strokes.get_mut(idx) {
+                        let after_s = std::mem::replace(slot, prev_s);
+                        after_items.push((idx, after_s));
+                    }
+                }
+                if after_items.is_empty() {
+                    false
+                } else {
+                    self.redo.push(RedoOp::ReplaceBatch(after_items));
+                    true
+                }
+            }
+            UndoOp::Nudge { indices, dx, dy } => {
+                for &i in &indices {
+                    if let Some(s) = strokes.get_mut(i) {
+                        for p in &mut s.pts {
+                            p.0 -= dx;
+                            p.1 -= dy;
+                        }
+                    }
+                }
+                self.redo.push(RedoOp::Nudge { indices, dx, dy });
+                true
+            }
+            UndoOp::Clear(prev_strokes) => {
+                *strokes = prev_strokes;
+                selected.clear();
+                self.redo.push(RedoOp::Clear);
+                true
+            }
+        }
+    }
+
+    fn redo(&mut self, strokes: &mut Vec<Stroke>, selected: &mut Vec<usize>) -> bool {
+        let Some(op) = self.redo.pop() else {
+            return false;
+        };
+        match op {
+            RedoOp::Insert(at, s) => {
+                let at = at.min(strokes.len());
+                strokes.insert(at, s);
+                for i in selected.iter_mut() {
+                    if *i >= at {
+                        *i += 1;
+                    }
+                }
+                self.undo.push(UndoOp::InsertAt(at));
+                true
+            }
+            RedoOp::RemoveIndices(mut indices) => {
+                indices.sort_unstable();
+                indices.dedup();
+                let mut removed = Vec::with_capacity(indices.len());
+                for &idx in indices.iter().rev() {
+                    if idx < strokes.len() {
+                        removed.push((idx, strokes.remove(idx)));
+                    }
+                }
+                removed.reverse();
+                selected.clear();
+                if removed.is_empty() {
+                    false
+                } else {
+                    self.undo.push(UndoOp::RemoveBatch(removed));
+                    true
+                }
+            }
+            RedoOp::ReplaceBatch(after_items) => {
+                let mut before_items = Vec::with_capacity(after_items.len());
+                for (idx, after_s) in after_items {
+                    if let Some(slot) = strokes.get_mut(idx) {
+                        let before_s = std::mem::replace(slot, after_s);
+                        before_items.push((idx, before_s));
+                    }
+                }
+                if before_items.is_empty() {
+                    false
+                } else {
+                    self.undo.push(UndoOp::ReplaceBatch(before_items));
+                    true
+                }
+            }
+            RedoOp::Nudge { indices, dx, dy } => {
+                for &i in &indices {
+                    if let Some(s) = strokes.get_mut(i) {
+                        for p in &mut s.pts {
+                            p.0 += dx;
+                            p.1 += dy;
+                        }
+                    }
+                }
+                self.undo.push(UndoOp::Nudge { indices, dx, dy });
+                true
+            }
+            RedoOp::Clear => {
+                let prev = std::mem::take(strokes);
+                selected.clear();
+                self.undo.push(UndoOp::Clear(prev));
+                true
+            }
+        }
+    }
+}
+
+/// Map a pen width to a distinct visual dot radius in palette preset cells (matching `Item::Size`'s
+/// `[2, 3, 5, 8]` stops so fine `2.6` and medium `3.6` pens remain visually distinct).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn preset_dot_radius(width: f32) -> i32 {
+    if width <= 3.0 {
+        2
+    } else if width <= 5.0 {
+        3
+    } else if width <= 10.0 {
+        5
+    } else {
+        8
+    }
 }
 
 // `service_sender` caches the send-end only once the worker spawned, so a refused spawn retries
@@ -526,15 +765,10 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
     // worker died mid-session sends here silently drop (as before) — the self-heal is the NEXT
     // `canvas()` (next open), which is why we must not stash this handle beyond the session.
     let tx = &tx;
-    // the board REMEMBERS — and a fresh session always opens holding PRESET 1 (your default
-    // pen: right-click slot 1 in the palette to change what "default" means).
-    let (_, presets) = board_load();
+    // the board REMEMBERS — restore the last pen you drew with (persisted in board.toml).
+    let (pen, presets) = board_load();
     let state = std::sync::Arc::new(std::sync::Mutex::new(BoardState {
-        pen: presets.first().copied().unwrap_or(Pen {
-            brush: Brush::Marker,
-            color: PALETTE[0],
-            width: 3.6,
-        }),
+        pen,
         presets,
         veiled: false,
         laser: false,
@@ -624,7 +858,9 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
                 let now = cursor_pos();
                 let dx = i64::from(now.0) - i64::from(start.0);
                 let dy = i64::from(now.1) - i64::from(start.1);
-                let moved = dx * dx + dy * dy >= 9;
+                // 5px deadzone so high-DPI hand drift during hold-in-place Redo doesn't accidentally
+                // commit a stray ink dot, while real drawing motion still engages immediately.
+                let moved = dx * dx + dy * dy >= 25;
                 let held = pressed.elapsed().as_millis() as u64 >= feel.hold_ms;
                 if !hold_still_active(vk, press_release_seq) {
                     // TAP-AND-HOLD IN PLACE = REDO (the mirror of tap = undo): a single press
@@ -1164,11 +1400,21 @@ fn command_stroke(
             );
         }
         Command::Lasso => {
-            let _ = tx.send(Cmd::Select(pts));
+            let (rtx, rrx) = channel();
+            let _ = tx.send(Cmd::Select(pts, rtx));
+            let n = rrx
+                .recv_timeout(std::time::Duration::from_millis(150))
+                .unwrap_or(0);
             post_status(
                 weak,
-                "selected \u{00b7} hold it to drag \u{00b7} scribble it to delete \u{00b7} tap = undo here \u{00b7} 2\u{00d7}click = unselect"
-                    .into(),
+                if n == 0 {
+                    "nothing inside loop".into()
+                } else {
+                    format!(
+                        "selected {n} stroke{} \u{00b7} hold to drag \u{00b7} scribble to delete \u{00b7} tap = undo here \u{00b7} 2\u{00d7}click = unselect",
+                        if n == 1 { "" } else { "s" }
+                    )
+                },
             );
         }
         Command::None => {
@@ -1178,7 +1424,7 @@ fn command_stroke(
             let (rtx, rrx) = channel();
             let _ = tx.send(Cmd::DeselectAsk(rtx));
             let dropped = rrx
-                .recv_timeout(std::time::Duration::from_millis(60))
+                .recv_timeout(std::time::Duration::from_millis(150))
                 .unwrap_or(false);
             post_status(
                 weak,
@@ -1196,7 +1442,7 @@ fn command_stroke(
 /// "unselected" / "nothing there").
 #[cfg(windows)]
 fn cull_status(rrx: &std::sync::mpsc::Receiver<Cull>, verb: &str) -> String {
-    match rrx.recv_timeout(std::time::Duration::from_millis(60)) {
+    match rrx.recv_timeout(std::time::Duration::from_millis(150)) {
         Ok(Cull::Deleted(n)) => format!(
             "{verb} \u{00b7} {n} stroke{}",
             if n == 1 { "" } else { "s" }
@@ -1278,18 +1524,23 @@ fn classify_command(pts: &[(i32, i32)]) -> Command {
             leg_p = 0;
         }
     }
-    if rev_dom >= 3 && arc / net.max(8.0) >= 2.2 {
+    // Unmistakable multi-leg zig-zag wins immediately; a 3-reversal closed loop (e.g. a lasso
+    // with a slight overshoot tail) falls through to Lasso first so circling notes never deletes them.
+    if rev_dom >= 4 && arc / net.max(8.0) >= 2.2 {
         return Command::Scribble;
     }
     if net / diag <= 0.30 && diag >= 40.0 && arc >= 1.5 * diag {
         return Command::Lasso;
+    }
+    if rev_dom >= 3 && arc / net.max(8.0) >= 2.2 {
+        return Command::Scribble;
     }
     // wave: travels along its dominant axis while oscillating across it
     if rev_perp >= 3 && rev_dom <= 1 && net >= 40.0 && arc / net <= 2.6 {
         return Command::Tidy;
     }
     // straight: max perpendicular deviation from the chord stays small
-    if net >= 30.0 {
+    if net >= 22.0 {
         let chord = net.max(1e-9);
         let max_dev = pts
             .iter()
@@ -1312,7 +1563,7 @@ fn classify_command(pts: &[(i32, i32)]) -> Command {
 fn selection_hit(tx: &Sender<Cmd>, p: (i32, i32)) -> bool {
     let (rtx, rrx) = channel();
     let _ = tx.send(Cmd::HitSelection(p.0, p.1, rtx));
-    rrx.recv_timeout(std::time::Duration::from_millis(60))
+    rrx.recv_timeout(std::time::Duration::from_millis(150))
         .unwrap_or(false)
 }
 
@@ -1378,10 +1629,10 @@ mod imp {
     /// How close (px) the eraser must pass to a stroke's polyline to take it.
     const ERASE_REACH: f64 = 12.0;
 
-    /// Laser-trail lifetime (ms): a head point lingers this long, then it's gone.
-    const LASER_MS: u128 = 2500;
-    /// Ping-bloom lifetime (ms): the ring expands and fades over this window.
-    const PING_MS: u128 = 1800;
+    /// Laser-trail lifetime (ms): brisk enough to guide eyes without cluttering slides.
+    const LASER_MS: u128 = 900;
+    /// Ping-bloom lifetime (ms): crisp radial cue that clears cleanly.
+    const PING_MS: u128 = 1100;
 
     pub fn canvas_thread(rx: Receiver<Cmd>) {
         unsafe {
@@ -1465,10 +1716,9 @@ mod imp {
             let mut live_bbox: Option<Region> = None;
             let mut live_arc: f32 = 0.0; // cumulative arc length of the live stroke
             let mut selected: Vec<usize> = Vec::new();
-            // the REDO stack: strokes lifted by undo, with the index to put each back at (so a
-            // local selection-undo redoes in place). Any FRESH edit (new ink, delete, tidy,
-            // nudge, recolor, clear) invalidates it — standard undo/redo.
-            let mut redo: Vec<(usize, Stroke)> = Vec::new();
+            // Full undo/redo history covering new ink, Clear, DeleteCrossed, TidyCrossed, and
+            // selection edits (with local selection-undo preserved).
+            let mut history = super::BoardHistory::new();
             // the LIVE command marks: what the in-flight gesture would act on, and in what color
             let mut marked: Vec<usize> = Vec::new();
             let mut mark_color: u32 = 0;
@@ -1506,11 +1756,10 @@ mod imp {
                 // ping-wheel) we wake on a ~30fps timeout to advance it; otherwise we BLOCK on the
                 // channel (the documented zero-idle-cost rest). A timeout = an empty batch (pure
                 // frame advance); a delivered command = the usual batch + redraw.
-                let overlay_alive = !selected.is_empty()
-                    || laser_live
-                    || !laser.is_empty()
-                    || !pings.is_empty()
-                    || ping_wheel.is_some();
+                // Selection uses a calm static halo baked into `clean`, so selecting strokes
+                // costs 0% idle CPU; only time-fading presentation overlays tick the 30fps clock.
+                let overlay_alive =
+                    laser_live || !laser.is_empty() || !pings.is_empty() || ping_wheel.is_some();
                 let mut batch: Vec<Cmd> = Vec::new();
                 if overlay_alive {
                     match rx.recv_timeout(std::time::Duration::from_millis(33)) {
@@ -1607,8 +1856,9 @@ mod imp {
                         Cmd::End => {
                             if let Some(s) = live.take() {
                                 if !s.pts.is_empty() {
+                                    let idx = strokes.len();
                                     strokes.push(s);
-                                    redo.clear(); // a fresh stroke ends the redo line
+                                    history.push(super::UndoOp::InsertAt(idx));
                                     clean_valid = false; // the overlay substrate must re-snapshot
                                 }
                             }
@@ -1632,8 +1882,9 @@ mod imp {
                                         fieldbuf!(smin.as_mut_ptr()),
                                         &s,
                                     );
+                                    let idx = strokes.len();
                                     strokes.push(s);
-                                    redo.clear(); // a fresh stroke ends the redo line
+                                    history.push(super::UndoOp::InsertAt(idx));
                                 }
                                 clean_valid = false; // strokes changed without a full repaint
                                 dirty = true;
@@ -1681,18 +1932,23 @@ mod imp {
                                 .iter()
                                 .map(|(x, y)| (f64::from(x - vx), f64::from(y - vy)))
                                 .collect();
-                            let doomed = crossed_set(&strokes, &local, &selected);
+                            let mut doomed = crossed_set(&strokes, &local, &selected);
                             if !doomed.is_empty() {
+                                doomed.sort_unstable();
+                                doomed.dedup();
                                 let n = doomed.len();
-                                let mut idx = 0usize;
-                                strokes.retain(|_| {
-                                    let dead = doomed.contains(&idx);
-                                    idx += 1;
-                                    !dead
-                                });
+                                let mut removed = Vec::with_capacity(n);
+                                for &idx in doomed.iter().rev() {
+                                    if idx < strokes.len() {
+                                        removed.push((idx, strokes.remove(idx)));
+                                    }
+                                }
+                                removed.reverse();
+                                if !removed.is_empty() {
+                                    history.push(super::UndoOp::RemoveBatch(removed));
+                                }
                                 selected.clear();
                                 marked.clear();
-                                redo.clear(); // a delete ends the redo line
                                 full = true;
                                 let _ = reply.send(Cull::Deleted(n));
                             } else if !selected.is_empty() {
@@ -1713,8 +1969,10 @@ mod imp {
                                 .map(|(x, y)| (f64::from(x - vx), f64::from(y - vy)))
                                 .collect();
                             let targets = crossed_set(&strokes, &local, &[]);
+                            let mut prev_batch = Vec::with_capacity(targets.len());
                             for &i in &targets {
                                 if let Some(s) = strokes.get_mut(i) {
+                                    prev_batch.push((i, s.clone()));
                                     let body: Vec<neuron::glyph::C> = s
                                         .pts
                                         .iter()
@@ -1732,69 +1990,81 @@ mod imp {
                                 }
                             }
                             let _ = reply.send(targets.len());
-                            if !targets.is_empty() {
+                            if !prev_batch.is_empty() {
+                                history.push(super::UndoOp::ReplaceBatch(prev_batch));
                                 marked.clear();
-                                redo.clear(); // a tidy ends the redo line
                                 full = true;
                             }
                         }
-                        Cmd::Select(poly) => {
+                        Cmd::Select(poly, reply) => {
                             // the LASSO: a stroke is taken when most of it lives inside the loop.
                             let local: Vec<(f64, f64)> = poly
                                 .iter()
                                 .map(|(x, y)| (f64::from(x - vx), f64::from(y - vy)))
                                 .collect();
                             selected = lasso_set(&strokes, &local);
+                            let _ = reply.send(selected.len());
                             marked.clear();
                             full = true;
                         }
                         Cmd::NudgeSelection(dx, dy) => {
                             if !selected.is_empty() && (dx != 0 || dy != 0) {
+                                let (fdx, fdy) = (dx as f32, dy as f32);
                                 for &i in &selected {
                                     if let Some(s) = strokes.get_mut(i) {
                                         for p in &mut s.pts {
-                                            p.0 += dx as f32;
-                                            p.1 += dy as f32;
+                                            p.0 += fdx;
+                                            p.1 += fdy;
                                         }
                                     }
                                 }
-                                redo.clear(); // moving the selection is a fresh edit
+                                history.push(super::UndoOp::Nudge {
+                                    indices: selected.clone(),
+                                    dx: fdx,
+                                    dy: fdy,
+                                });
                                 visible = true;
                                 full = true;
                             }
                         }
                         Cmd::RecolorSelection(c) => {
+                            let mut prev_batch = Vec::with_capacity(selected.len());
                             for &i in &selected {
                                 if let Some(s) = strokes.get_mut(i) {
+                                    prev_batch.push((i, s.clone()));
                                     s.color = c;
                                 }
                             }
-                            if !selected.is_empty() {
-                                redo.clear();
+                            if !prev_batch.is_empty() {
+                                history.push(super::UndoOp::ReplaceBatch(prev_batch));
                                 full = true;
                             }
                         }
                         Cmd::RebrushSelection(brush) => {
                             // the palette changed the pen's BRUSH while ink is selected — every
                             // selected stroke takes the new medium in place, seamlessly.
+                            let mut prev_batch = Vec::with_capacity(selected.len());
                             for &i in &selected {
                                 if let Some(s) = strokes.get_mut(i) {
+                                    prev_batch.push((i, s.clone()));
                                     s.brush = brush;
                                 }
                             }
-                            if !selected.is_empty() {
-                                redo.clear();
+                            if !prev_batch.is_empty() {
+                                history.push(super::UndoOp::ReplaceBatch(prev_batch));
                                 full = true;
                             }
                         }
                         Cmd::ResizeSelection(width) => {
+                            let mut prev_batch = Vec::with_capacity(selected.len());
                             for &i in &selected {
                                 if let Some(s) = strokes.get_mut(i) {
+                                    prev_batch.push((i, s.clone()));
                                     s.width = width;
                                 }
                             }
-                            if !selected.is_empty() {
-                                redo.clear();
+                            if !prev_batch.is_empty() {
+                                history.push(super::UndoOp::ReplaceBatch(prev_batch));
                                 full = true;
                             }
                         }
@@ -1814,71 +2084,46 @@ mod imp {
                         }
                         Cmd::HitSelection(x, y, reply) => {
                             let p = (f64::from(x - vx), f64::from(y - vy));
+                            // Tight 16px grab halo so annotating near a selected stroke inks
+                            // instead of accidentally hijacking the selection.
                             let hit = selected.iter().any(|&i| {
                                 strokes
                                     .get(i)
-                                    .is_some_and(|s| stroke_hit_wide(s, p, 28.0))
+                                    .is_some_and(|s| stroke_hit_wide(s, p, 16.0))
                             });
                             let _ = reply.send(hit);
                         }
                         Cmd::Undo => {
-                            // LOCAL undo while a selection exists: the most recent stroke IN the
-                            // locale goes, the selection (minus it) stays. Global undo otherwise.
-                            // Either way the lifted stroke + its index ride the redo stack.
-                            if let Some(&last) = selected.iter().max() {
-                                let s = strokes.remove(last);
-                                redo.push((last, s));
-                                selected.retain(|&i| i != last);
-                                // indices above the removed slot shift down by one
-                                for i in &mut selected {
-                                    if *i > last {
-                                        *i -= 1;
-                                    }
-                                }
-                                full = true;
-                            } else if let Some(s) = strokes.pop() {
-                                redo.push((strokes.len(), s));
+                            if history.undo(&mut strokes, &mut selected) {
                                 full = true;
                             }
                         }
                         Cmd::Redo => {
-                            // put the last undone stroke back where it was; selection indices at or
-                            // past it shift up so a held selection stays consistent.
-                            if let Some((at, s)) = redo.pop() {
-                                let at = at.min(strokes.len());
-                                strokes.insert(at, s);
-                                for i in &mut selected {
-                                    if *i >= at {
-                                        *i += 1;
-                                    }
-                                }
+                            if history.redo(&mut strokes, &mut selected) {
                                 full = true;
                             }
                         }
                         Cmd::Clear => {
                             // a clear also sweeps the laser layer (the presenter's "reset the
-                            // stage") — pings + trail + wheel go with the ink.
+                            // stage") — pings + trail + wheel go with the ink. Previous strokes
+                            // go onto the undo stack so a stray click on Clear is 100% recoverable.
                             let had_overlay = !laser.is_empty() || !pings.is_empty();
                             laser.clear();
                             pings.clear();
                             ping_wheel = None;
                             laser_live = false;
                             if !strokes.is_empty() || live.is_some() || had_overlay {
-                                strokes.clear();
+                                if !strokes.is_empty() {
+                                    let prev = std::mem::take(&mut strokes);
+                                    history.push(super::UndoOp::Clear(prev));
+                                }
                                 selected.clear();
                                 marked.clear();
                                 mark_color = 0;
-                                redo.clear();
                                 live = None;
-                                // ITEM 7 — reset the RIBBON FIELD too. The fresh stroke after a
-                                // clear composites from `dmin`/`live_bbox`; leaving stale carved
-                                // distances (or a dangling live region) made the old ink FLASH on
-                                // first touch. Restore the field invariant (f32::MAX everywhere)
-                                // so the next stroke reads only its own distances.
                                 if let Some(r) = live_bbox.take() {
                                     reset_region(fieldbuf!(dmin.as_mut_ptr()), r);
                                 }
-                                dmin.fill(f32::MAX);
                                 full = true;
                             }
                         }
@@ -1958,38 +2203,21 @@ mod imp {
                         reset_region(fieldbuf!(dmin.as_mut_ptr()), r);
                     }
                     for (i, s) in strokes.iter().enumerate() {
-                        // selected ink wears the PRISM — white diffusing into a spectral fringe,
-                        // mis-registered like chromatic aberration: two hue passes offset to
-                        // opposite sides of the stroke, a white heart on top. Subtle, not loud —
-                        // the ink itself is untouched.
+                        // Selected ink wears a calm, crisp instrument halo — a soft accent outer
+                        // rim and clean white inner hairline, completely static (0% idle CPU).
                         if selected.contains(&i) {
-                            let n = s.pts.len().max(2);
-                            for (side, phase) in [(1.0f32, 0.0f32), (-1.0, 150.0)] {
-                                let mut prev: Option<(f32, f32)> = None;
-                                for (j, &p) in s.pts.iter().enumerate() {
-                                    let from = prev.unwrap_or(p);
-                                    // perpendicular offset = the aberration's mis-registration
-                                    let (dx, dy) = (p.0 - from.0, p.1 - from.1);
-                                    let len = dx.hypot(dy).max(1.0);
-                                    let (ox, oy) = (
-                                        -dy / len * 1.6 * side,
-                                        dx / len * 1.6 * side,
-                                    );
-                                    let hue =
-                                        (j as f32 / n as f32) * 300.0 + phase + (i as f32 * 47.0);
-                                    let c = hsv(hue, 0.72, 1.0);
-                                    stamp_segment(
-                                        pixbuf!(px),
-                                        (from.0 + ox, from.1 + oy),
-                                        (p.0 + ox, p.1 + oy),
-                                        c,
-                                        s.width + 3.5,
-                                        A_GLOW,
-                                    );
-                                    prev = Some(p);
-                                }
+                            let mut prev: Option<(f32, f32)> = None;
+                            for &p in &s.pts {
+                                stamp_segment(
+                                    pixbuf!(px),
+                                    prev.unwrap_or(p),
+                                    p,
+                                    0x4AF2B0,
+                                    s.width + 4.5,
+                                    72,
+                                );
+                                prev = Some(p);
                             }
-                            // the white heart the spectrum diffuses out of
                             let mut prev: Option<(f32, f32)> = None;
                             for &p in &s.pts {
                                 stamp_segment(
@@ -1997,8 +2225,8 @@ mod imp {
                                     prev.unwrap_or(p),
                                     p,
                                     0xFFFFFF,
-                                    s.width + 1.5,
-                                    A_GLOW + 1,
+                                    s.width + 1.6,
+                                    110,
                                 );
                                 prev = Some(p);
                             }
@@ -2096,15 +2324,13 @@ mod imp {
                     pings.retain(|&(_, _, _, _, born)| {
                         now.duration_since(born).as_millis() < PING_MS
                     });
-                    let overlay_now = !selected.is_empty()
-                        || laser_live
-                        || !laser.is_empty()
-                        || !pings.is_empty()
-                        || ping_wheel.is_some();
-                    // NEVER restore-from-clean while a stroke is live (clean lacks the in-progress
-                    // ink — stamping over it would erase what's being drawn). The overlay resumes
-                    // the moment the stroke commits (a full repaint refreshes clean first).
-                    if (overlay_now || overlay_was) && live.is_none() {
+                    let overlay_now = visible
+                        && (laser_live
+                            || !laser.is_empty()
+                            || !pings.is_empty()
+                            || ping_wheel.is_some());
+                    // NEVER restore-from-clean while a stroke is live or veiled.
+                    if (overlay_now || overlay_was) && live.is_none() && visible {
                         // need a clean substrate to stamp onto; a full pass above made one, else
                         // build it now (overlay appeared on a tick with no stroke change). The
                         // selection PRISM is only ever absent here when there is no selection —
@@ -2130,9 +2356,6 @@ mod imp {
                             clean_valid = true;
                         }
                         frame = frame.wrapping_add(1);
-                        if !selected.is_empty() {
-                            selection_wave(pixbuf!(px), &strokes, &selected, frame);
-                        }
                         draw_laser(pixbuf!(px), &laser, now);
                         for &(x, y, kind, color, born) in &pings {
                             draw_ping(
@@ -2304,7 +2527,8 @@ mod imp {
         }
     }
 
-    /// HSV → 0xRRGGBB (the prism's little rainbow; s,v in 0..=1, h in degrees).
+    /// HSV → 0xRRGGBB (retained for test helpers).
+    #[cfg(test)]
     fn hsv(h: f32, s: f32, v: f32) -> u32 {
         let h = h.rem_euclid(360.0) / 60.0;
         let c = v * s;
@@ -2715,7 +2939,7 @@ mod imp {
                 let edge = if dn < 0.82 {
                     1.0
                 } else {
-                    ((1.0 - dn) / 0.18).clamp(0.2, 1.0)
+                    ((1.0 - dn) / 0.18).clamp(0.0, 1.0)
                 };
                 (255.0 * edge * cov) as u32
             }
@@ -2885,6 +3109,7 @@ mod imp {
     /// light TRAVELS along the selected ink. The hard prism edge (baked in `clean`) is untouched;
     /// this adds a moving wave: a bright spectral crest sweeping along each stroke by arc-fraction,
     /// broken by per-point noise so it shimmers like the material rather than marching as a dot.
+    #[cfg(test)]
     fn selection_wave(px: &mut PixelBuf, strokes: &[Stroke], selected: &[usize], frame: u32) {
         {
             let facets = crate::weave::live_material().facets.max(1) as f32;
@@ -2987,7 +3212,7 @@ mod imp {
                     let life = life_of(born);
                     if let Some((px0, py0, pl)) = prev {
                         // the segment's fade tracks its two endpoints' lives (head bright → tail gone)
-                        let amp = life.max(pl).powi(2);
+                        let amp = life.max(pl).powi(3);
                         laser_segment(px, (px0, py0), (x, y), rad, amp, pen, material_mat.as_ref());
                     }
                     prev = Some((x, y, life));
@@ -3079,7 +3304,8 @@ mod imp {
         let t = t.clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     }
-    /// back-ease-out: overshoots past 1, then settles — the emphatic "pop".
+    /// back-ease-out: retained for easing helpers.
+    #[allow(dead_code)]
     fn ease_back(t: f32) -> f32 {
         let t = t.clamp(0.0, 1.0) - 1.0;
         let s = 1.70158;
@@ -3144,7 +3370,7 @@ mod imp {
             if alpha == 0 || sz < 1.0 {
                 return;
             }
-            let sr = (sz * 0.16).max(1.6);
+            let sr = (sz * 0.12).max(1.4);
             // each symbol = an ORDERED segment list (glyph-local −1..1) + an optional trailing dot, so
             // `reveal` can draw it on progressively; the dot lands once the strokes are ~complete.
             let (segs, dot): (Vec<((f32, f32), (f32, f32))>, Option<(f32, f32)>) = match kind {
@@ -3154,13 +3380,16 @@ mod imp {
                 ),
                 PingKind::Ask => (
                     vec![
-                        ((-0.42, -0.28), (-0.18, -0.55)),
-                        ((-0.18, -0.55), (0.2, -0.5)),
-                        ((0.2, -0.5), (0.4, -0.18)),
-                        ((0.4, -0.18), (0.12, 0.08)),
-                        ((0.12, 0.08), (0.0, 0.32)),
+                        ((-0.38, -0.28), (-0.28, -0.48)),
+                        ((-0.28, -0.48), (-0.06, -0.58)),
+                        ((-0.06, -0.58), (0.18, -0.54)),
+                        ((0.18, -0.54), (0.34, -0.36)),
+                        ((0.34, -0.36), (0.34, -0.16)),
+                        ((0.34, -0.16), (0.18, 0.02)),
+                        ((0.18, 0.02), (0.04, 0.14)),
+                        ((0.04, 0.14), (0.0, 0.32)),
                     ],
-                    Some((0.0, 0.74)),
+                    Some((0.0, 0.72)),
                 ),
                 PingKind::Bang => (vec![((0.0, -0.66), (0.0, 0.26))], Some((0.0, 0.7))),
                 PingKind::Yes => (
@@ -3262,125 +3491,71 @@ mod imp {
                     );
                     draw_ping_glyph(px, cx, cy, big * smooth(ent), kind, color, amask, 1.0);
                 }
-                // EMPHASIS: a fast shockwave, the ! pops with overshoot + a quick vertical shake.
+                // EMPHASIS: one crisp expanding ripple and clean eased scale-in of `!`.
                 PingKind::Bang => {
                     let sw = ease_out((age_ms / 240.0).clamp(0.0, 1.0));
                     ping_ring(
                         px,
                         cx,
                         cy,
-                        6.0 + sw * 42.0,
-                        3.2,
+                        6.0 + sw * 38.0,
+                        2.6,
                         (1.0 - sw) * life,
                         &m,
                     );
-                    // a decaying vertical jolt on NORMALISED time (reads as a shake at 30fps, not aliased
-                    // buzz): 2.5 cycles over 300ms, envelope fading to nothing, starts dead-centre.
-                    let sk = (age_ms / 300.0).clamp(0.0, 1.0);
-                    let shake = (sk * std::f32::consts::TAU * 2.5).sin() * 3.0 * (1.0 - sk);
-                    draw_ping_glyph(
-                        px,
-                        cx,
-                        (cy as f32 + shake) as i32,
-                        big * ease_back(ent),
-                        kind,
-                        color,
-                        amask,
-                        1.0,
-                    );
+                    draw_ping_glyph(px, cx, cy, big * smooth(ent), kind, color, amask, 1.0);
                 }
-                // CURIOSITY: a soft slow pulse; the ? scales + bobs gently the whole time.
+                // CURIOSITY: calm ripple + smooth draw-on of `?`.
                 PingKind::Ask => {
                     ping_ring(
                         px,
                         cx,
                         cy,
-                        7.0 + (1.0 - life) * 26.0,
-                        3.0,
-                        (life * 0.8).min(1.0),
+                        7.0 + (1.0 - life) * 24.0,
+                        2.6,
+                        (life * 0.75).min(1.0),
                         &m,
                     );
-                    let bob = (age_ms * 0.006).sin() * 2.2 * life;
-                    draw_ping_glyph(
-                        px,
-                        cx,
-                        (cy as f32 + bob) as i32,
-                        big * smooth(ent),
-                        kind,
-                        color,
-                        amask,
-                        smooth(ent),
-                    );
+                    draw_ping_glyph(px, cx, cy, big * smooth(ent), kind, color, amask, ease_out(ent));
                 }
-                // AFFIRM: the ✓ DRAWS ON over the entrance, on a soft expanding ripple.
+                // AFFIRM: the ✓ draws on cleanly over a soft expanding ripple.
                 PingKind::Yes => {
                     ping_ring(
                         px,
                         cx,
                         cy,
-                        7.0 + (1.0 - life) * 28.0,
-                        3.0,
-                        (life * 0.85).min(1.0),
+                        7.0 + (1.0 - life) * 26.0,
+                        2.6,
+                        (life * 0.8).min(1.0),
                         &m,
                     );
                     draw_ping_glyph(px, cx, cy, big, kind, color, amask, ease_out(ent));
                 }
-                // NEGATE: the ✗ slashes in (both diagonals draw on) + a quick horizontal shake.
+                // NEGATE: the ✗ draws on cleanly over a soft expanding ripple.
                 PingKind::No => {
                     ping_ring(
                         px,
                         cx,
                         cy,
-                        7.0 + (1.0 - life) * 28.0,
-                        3.0,
-                        (life * 0.85).min(1.0),
+                        7.0 + (1.0 - life) * 26.0,
+                        2.6,
+                        (life * 0.8).min(1.0),
                         &m,
                     );
-                    let sk = (age_ms / 300.0).clamp(0.0, 1.0);
-                    let shake = (sk * std::f32::consts::TAU * 2.5).sin() * 2.8 * (1.0 - sk);
-                    draw_ping_glyph(
-                        px,
-                        (cx as f32 + shake) as i32,
-                        cy,
-                        big,
-                        kind,
-                        color,
-                        amask,
-                        ease_out(ent),
-                    );
+                    draw_ping_glyph(px, cx, cy, big, kind, color, amask, ease_out(ent));
                 }
-                // DIRECTION: the → thrusts forward (slides in from behind) trailing two fading ghosts.
+                // DIRECTION: the → slides cleanly into place over one subtle ripple.
                 PingKind::Arrow => {
                     ping_ring(
                         px,
                         cx,
                         cy,
-                        7.0 + (1.0 - life) * 26.0,
-                        3.0,
-                        (life * 0.8).min(1.0),
+                        7.0 + (1.0 - life) * 24.0,
+                        2.6,
+                        (life * 0.75).min(1.0),
                         &m,
                     );
-                    let push = (1.0 - ease_out(ent)) * big * 1.4; // slides in from behind to land at cx
-                    draw_ping_glyph(
-                        px,
-                        (cx as f32 - push * 2.8) as i32,
-                        cy,
-                        big,
-                        kind,
-                        color,
-                        (amask as f32 * 0.16) as u32,
-                        1.0,
-                    );
-                    draw_ping_glyph(
-                        px,
-                        (cx as f32 - push * 1.8) as i32,
-                        cy,
-                        big,
-                        kind,
-                        color,
-                        (amask as f32 * 0.36) as u32,
-                        1.0,
-                    );
+                    let push = (1.0 - ease_out(ent)) * big * 0.75;
                     draw_ping_glyph(
                         px,
                         (cx as f32 - push) as i32,
@@ -3393,15 +3568,14 @@ mod imp {
                     );
                 }
             }
-            // a small white-hot heart anchors the exact spot (steady, a gentle beat)
-            let beat = 0.7 + 0.3 * (age_ms * 0.02).sin();
+            // Subtle steady center anchor dot.
             splat_soft(
                 px,
                 cx as f32,
                 cy as f32,
-                2.2 * life.max(0.3),
+                1.8 * life.max(0.3),
                 0xFFFFFF,
-                (190.0 * life * beat) as u32,
+                (140.0 * life) as u32,
             );
         }
     }
@@ -3417,28 +3591,26 @@ mod imp {
         // the MENU wears the PEN's colour (it IS the stroke you're about to drop) — the six kinds
         // are told apart by their SYMBOL, not a hue; the aimed one goes white-hot to lead the eye.
         let phos = color;
-        splat_soft(px, cx as f32, cy as f32, 6.0, phos, (90.0 * breathe) as u32); // faint hub = "here"
+        // Subtle dark translucent backing disc so wheel glyphs stay legible over light slides/docs.
+        splat_soft(px, cx as f32, cy as f32, rr + 22.0, 0x0C0D10, 140);
+        splat_soft(px, cx as f32, cy as f32, 4.5, phos, (95.0 * breathe) as u32);
         for (k, kind) in PingKind::WHEEL.iter().enumerate() {
             let a = k as f32 / n as f32 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2; // N, clockwise
             let (dx, dy) = (a.cos(), a.sin());
             let lit = k as i32 == sect;
-            // a faint spoke out to the option, brightening when aimed
-            for t in 1..=10 {
-                let f = t as f32 / 10.0;
-                let (x, y) = (cx as f32 + dx * rr * f, cy as f32 + dy * rr * f);
-                stamp_segment(
-                    px,
-                    (x, y),
-                    (x, y),
-                    phos,
-                    if lit { 2.6 } else { 1.8 },
-                    (((if lit { 130.0 } else { 55.0 }) * f) as u32).max(1),
-                );
-            }
-            // the option's SYMBOL at the rim — the aimed one bigger + white-hot over a soft halo
+            // One clean continuous radial spoke from hub to rim (replaces 10 disconnected dots).
+            stamp_segment(
+                px,
+                (cx as f32 + dx * 12.0, cy as f32 + dy * 12.0),
+                (cx as f32 + dx * (rr - 16.0), cy as f32 + dy * (rr - 16.0)),
+                if lit { 0xFFFFFF } else { phos },
+                if lit { 2.0 } else { 1.2 },
+                if lit { 140 } else { 55 },
+            );
+            // the option's SYMBOL at the rim — the aimed one bigger + crisp over a soft halo
             let (ox, oy) = ((cx as f32 + dx * rr) as i32, (cy as f32 + dy * rr) as i32);
             if lit {
-                splat_soft(px, ox as f32, oy as f32, 13.0, phos, (60.0 * breathe) as u32);
+                splat_soft(px, ox as f32, oy as f32, 15.0, phos, (75.0 * breathe) as u32);
             }
             draw_ping_glyph(
                 px,
@@ -3807,25 +3979,26 @@ mod palette {
             bottom: b,
         };
         let mut v = vec![
-            (r(W - 46, 5, W - 28, 21), Item::Pin),
-            (r(W - 24, 5, W - 8, 21), Item::Close),
-            // the TRI-BUTTON: undo · redo · clear, three adjacent zones (no air between) under one
-            // shared frame so they read as a single control — the painter draws the frame once.
-            (r(BX + 4, 106, BX + 74, 132), Item::Undo),
-            (r(BX + 74, 106, BX + 144, 132), Item::Redo),
-            (r(BX + 144, 106, BX + 216, 132), Item::Clear),
-            // beneath the tri-button: the two state toggles, then end-session full-width below.
-            (r(BX + 4, 140, BX + 106, 164), Item::Veil),
-            (r(BX + 112, 140, BX + 216, 164), Item::Laser),
-            (r(BX + 4, 170, BX + 216, 194), Item::Quit),
+            (r(W - 56, 4, W - 30, 22), Item::Pin),
+            (r(W - 26, 4, W - 8, 22), Item::Close),
+            // the TRI-BUTTON: undo · redo · clear on a strict 8px grid (204px total: 68 + 68 + 68).
+            (r(BX + 8, 106, BX + 76, 132), Item::Undo),
+            (r(BX + 76, 106, BX + 144, 132), Item::Redo),
+            (r(BX + 144, 106, BX + 212, 132), Item::Clear),
+            // beneath the tri-button: two equal 99px state toggles (6px gap), then full-width quit.
+            (r(BX + 8, 140, BX + 107, 164), Item::Veil),
+            (r(BX + 113, 140, BX + 212, 164), Item::Laser),
+            (r(BX + 8, 170, BX + 212, 194), Item::Quit),
         ];
+        // 8 swatches: 22px wide + 4px gap = 204px exact (BX + 8 .. BX + 212).
         for i in 0..PALETTE.len() {
-            let x = BX + 4 + i as i32 * 27;
-            v.push((r(x, 34, x + 24, 58), Item::Swatch(i)));
+            let x = BX + 8 + i as i32 * 26;
+            v.push((r(x, 34, x + 22, 56), Item::Swatch(i)));
         }
+        // 4 presets: 48px wide + 4px gap = 204px exact (BX + 8 .. BX + 212).
         for i in 0..4usize {
-            let x = BX + 4 + i as i32 * 53;
-            v.push((r(x, 66, x + 50, 98), Item::Preset(i)));
+            let x = BX + 8 + i as i32 * 52;
+            v.push((r(x, 64, x + 48, 96), Item::Preset(i)));
         }
         // the DOCK: media cells (5 now — marker/crayon/water/chalk/ichor), tighter pitch so the
         // fifth still clears the hairline before the size dots, then the size dots beneath it.
@@ -3861,7 +4034,7 @@ mod palette {
                 if GetWindowRect(hwnd, &raw mut r) != 0 {
                     let x = i32::from((lparam & 0xFFFF) as i16) - r.left;
                     let y = i32::from(((lparam >> 16) & 0xFFFF) as i16) - r.top;
-                    let in_controls = (5..=21).contains(&y) && x >= W - 46;
+                    let in_controls = (4..=22).contains(&y) && x >= W - 56;
                     if x >= BX && y < TITLE_H && !in_controls {
                         return HTCAPTION;
                     }
@@ -3904,6 +4077,7 @@ mod palette {
             let mut pop_in = false;
             let mut closing = false;
             let mut frame_panics = 0u32; // per-frame repaint panic streak (contain_frame throttle)
+            let mut last_state_sig: Option<(bool, bool, super::Pen)> = None;
 
             loop {
                 // hidden = block (zero idle cost); shown = poll
@@ -3971,17 +4145,20 @@ mod palette {
                     TranslateMessage(&raw const msg);
                     DispatchMessageW(&raw const msg);
                 }
-                // a finished drag parks the palette (remembered, pinned or not)
+                // a finished drag parks the palette (only persisted to board.toml while pinned
+                // so dragging an ephemeral unpinned popup never clobbers your parked pinned spot).
                 let mut wr: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
                 windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &raw mut wr);
                 if (wr.left, wr.top) != expected && !neuron::glyph::key_down(0x01) {
                     expected = (wr.left, wr.top);
-                    PAL_POS.store(super::pack_pos(wr.left, wr.top), SeqCst);
-                    let (save_pen, save_presets) = {
-                        let st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        (st.pen, st.presets.clone())
-                    };
-                    board_save(&save_pen, &save_presets);
+                    if PAL_PIN.load(SeqCst) {
+                        PAL_POS.store(super::pack_pos(wr.left, wr.top), SeqCst);
+                        let (save_pen, save_presets) = {
+                            let st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            (st.pen, st.presets.clone())
+                        };
+                        board_save(&save_pen, &save_presets);
+                    }
                     last_use = std::time::Instant::now();
                 }
 
@@ -3997,13 +4174,22 @@ mod palette {
                 } else {
                     None
                 };
+                let mut repaint = now_hover != hover;
                 if over && !closing {
                     last_use = std::time::Instant::now();
                     if sca < 255 && !pop_in {
-                        sca = 255; // a returning hand un-fades instantly (but lets a pop-in finish)
+                        sca = (sca + 36).min(255); // smooth ease back in instead of jarring snap
+                        repaint = true;
                     }
                 }
-                let mut repaint = now_hover != hover;
+                {
+                    let st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let sig = (st.veiled, st.laser, st.pen);
+                    if last_state_sig != Some(sig) {
+                        last_state_sig = Some(sig);
+                        repaint = true;
+                    }
+                }
                 hover = now_hover;
 
                 let lmb = neuron::glyph::key_down(0x01);
@@ -4243,9 +4429,9 @@ mod palette {
             use windows_sys::Win32::Foundation::SIZE;
             use windows_sys::Win32::Graphics::Gdi::{
                 CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, FillRect,
-                FrameRect, SelectObject, SetBkMode, SetTextColor, TextOutW, CLEARTYPE_QUALITY,
-                DEFAULT_CHARSET, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_BOLD,
-                TRANSPARENT,
+                FrameRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+                DEFAULT_CHARSET, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+                FW_SEMIBOLD, TRANSPARENT,
             };
             unsafe {
                 let dc = self.mem;
@@ -4290,13 +4476,13 @@ mod palette {
                 };
                 FillRect(dc, &raw const sep, line);
 
-                let face: Vec<u16> = "Consolas\0".encode_utf16().collect();
+                let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
                 let font = CreateFontW(
                     -12,
                     0,
                     0,
                     0,
-                    FW_BOLD as i32,
+                    FW_SEMIBOLD as i32,
                     0,
                     0,
                     0,
@@ -4308,7 +4494,7 @@ mod palette {
                     face.as_ptr(),
                 );
                 let small = CreateFontW(
-                    -10,
+                    -11,
                     0,
                     0,
                     0,
@@ -4335,29 +4521,48 @@ mod palette {
                 FillRect(dc, &raw const tick, accent);
                 SetTextColor(dc, rgb(0xd7dde6));
                 let title: Vec<u16> = "BOARD".encode_utf16().collect();
-                TextOutW(dc, BX + 17, 6, title.as_ptr(), title.len() as i32);
-                // footer hints — in LASER mode the gestures re-skin, so the hint follows suit.
+                let mut title_rc = RECT {
+                    left: BX + 17,
+                    top: 0,
+                    right: W - 60,
+                    bottom: TITLE_H - 1,
+                };
+                DrawTextW(
+                    dc,
+                    title.as_ptr(),
+                    title.len() as i32,
+                    &raw mut title_rc,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                );
+                // footer hints — concise so they never clip inside 204px, WCAG-AA legible.
                 SelectObject(dc, small.cast());
-                SetTextColor(dc, rgb(0x5b6470));
+                SetTextColor(dc, rgb(0x8590a0));
                 let hints: [&str; 2] = if st.laser {
                     [
-                        "LASER \u{00b7} hold = point \u{00b7} tap = ping \u{00b7} hold-in-place = ping wheel",
-                        "no ink kept \u{2014} toggle laser off to draw again",
+                        "hold point \u{00b7} tap ping \u{00b7} hold wheel",
+                        "laser mode \u{2014} no ink kept",
                     ]
                 } else {
                     [
-                        "hold ink \u{00b7} 2\u{00d7}hold command \u{00b7} tap undo \u{00b7} hold redo",
-                        "right-click a preset = park your pen there",
+                        "hold ink \u{00b7} 2\u{00d7}hold cmd \u{00b7} tap undo",
+                        "right-click preset to save pen",
                     ]
                 };
                 for (row, hint) in hints.iter().enumerate() {
                     let wide: Vec<u16> = hint.encode_utf16().collect();
-                    TextOutW(
+                    let top = 200 + row as i32 * 14;
+                    let mut hrc = RECT {
+                        left: BX + 8,
+                        top,
+                        right: W - 8,
+                        bottom: top + 14,
+                    };
+                    DrawTextW(
                         dc,
-                        BX + 8,
-                        200 + row as i32 * 14,
                         wide.as_ptr(),
                         wide.len() as i32,
+                        &raw mut hrc,
+                        DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
                     );
                 }
 
@@ -4408,7 +4613,7 @@ mod palette {
                         Item::Preset(i) => {
                             FrameRect(dc, r, if active { accent } else { line });
                             if let Some(p) = st.presets.get(*i) {
-                                let rad = ((p.width / 2.0).clamp(2.5, 9.0)) as i32;
+                                let rad = super::preset_dot_radius(p.width);
                                 let (cx, cy) = (r.left + 13, i32::midpoint(r.top, r.bottom));
                                 let dot = CreateSolidBrush(rgb(p.color));
                                 let old = SelectObject(dc, dot.cast());
@@ -4449,11 +4654,18 @@ mod palette {
                                 } else if hover == Some(*it) {
                                     rgb(0xd7dde6)
                                 } else {
-                                    rgb(0x5b6470)
+                                    rgb(0x8590a0)
                                 },
                             );
                             let t: Vec<u16> = "pin".encode_utf16().collect();
-                            TextOutW(dc, r.left + 1, r.top + 2, t.as_ptr(), t.len() as i32);
+                            let mut rc = *r;
+                            DrawTextW(
+                                dc,
+                                t.as_ptr(),
+                                t.len() as i32,
+                                &raw mut rc,
+                                DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+                            );
                         }
                         Item::Close => {
                             SelectObject(dc, font.cast());
@@ -4462,24 +4674,31 @@ mod palette {
                                 if hover == Some(*it) {
                                     rgb(0xd7dde6)
                                 } else {
-                                    rgb(0x5b6470)
+                                    rgb(0x8590a0)
                                 },
                             );
                             let x: Vec<u16> = "\u{00d7}".encode_utf16().collect();
-                            TextOutW(dc, r.left + 4, r.top + 1, x.as_ptr(), x.len() as i32);
+                            let mut rc = *r;
+                            DrawTextW(
+                                dc,
+                                x.as_ptr(),
+                                x.len() as i32,
+                                &raw mut rc,
+                                DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+                            );
                         }
                         // ── the TRI-BUTTON: undo · redo · clear, one frame, two dividers, centered
-                        // labels. The frame + both dividers are re-asserted on every zone
-                        // (idempotent) so a hover fill in one zone never eats a neighbour's border. ──
+                        // labels. Clear reveals danger tint on hover so it reads distinctly from
+                        // undo/redo while staying calm at rest. ──
                         Item::Undo | Item::Redo | Item::Clear => {
                             let outer = RECT {
-                                left: BX + 4,
+                                left: BX + 8,
                                 top: 106,
-                                right: BX + 216,
+                                right: BX + 212,
                                 bottom: 132,
                             };
                             FrameRect(dc, &raw const outer, line);
-                            for dx in [BX + 74, BX + 144] {
+                            for dx in [BX + 76, BX + 144] {
                                 let div = RECT {
                                     left: dx - 1,
                                     top: 110,
@@ -4497,20 +4716,23 @@ mod palette {
                             SetTextColor(
                                 dc,
                                 if hover == Some(*it) {
-                                    rgb(0xd7dde6)
+                                    if *it == Item::Clear {
+                                        rgb(0xf25a6b)
+                                    } else {
+                                        rgb(0xd7dde6)
+                                    }
                                 } else {
                                     rgb(0x9aa1ac)
                                 },
                             );
                             let wide: Vec<u16> = label.encode_utf16().collect();
-                            // centre the label in the zone (small font ≈ 6px/char)
-                            let tw = wide.len() as i32 * 6;
-                            TextOutW(
+                            let mut rc = *r;
+                            DrawTextW(
                                 dc,
-                                r.left + ((r.right - r.left - tw) / 2).max(2),
-                                r.top + 6,
                                 wide.as_ptr(),
                                 wide.len() as i32,
+                                &raw mut rc,
+                                DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
                             );
                         }
                         // LASER toggle — a state cell, phosphor when armed (like Pin), so its
@@ -4519,39 +4741,57 @@ mod palette {
                             let on = st.laser;
                             FrameRect(dc, r, if on { accent } else { line });
                             SelectObject(dc, font.cast());
-                            SetTextColor(dc, if on { rgb(0x4af2b0) } else { rgb(0x9aa1ac) });
-                            let wide: Vec<u16> = "laser".encode_utf16().collect();
-                            TextOutW(
+                            SetTextColor(
                                 dc,
-                                r.left + 10,
-                                r.top + (r.bottom - r.top - 14) / 2,
+                                if on {
+                                    rgb(0x4af2b0)
+                                } else if hover == Some(*it) {
+                                    rgb(0xd7dde6)
+                                } else {
+                                    rgb(0x9aa1ac)
+                                },
+                            );
+                            let wide: Vec<u16> = "laser".encode_utf16().collect();
+                            let mut rc = *r;
+                            DrawTextW(
+                                dc,
                                 wide.as_ptr(),
                                 wide.len() as i32,
+                                &raw mut rc,
+                                DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
                             );
                         }
                         Item::Veil | Item::Quit => {
-                            FrameRect(dc, r, if *it == Item::Quit { danger } else { line });
-                            let label = if *it == Item::Veil {
-                                if st.veiled { "unveil ink" } else { "veil ink" }
-                            } else {
+                            let is_quit = *it == Item::Quit;
+                            let hovered = hover == Some(*it);
+                            // Calm at rest: end-session reveals danger red only on hover.
+                            FrameRect(dc, r, if is_quit && hovered { danger } else { line });
+                            let label = if is_quit {
                                 "end session"
+                            } else if st.veiled {
+                                "unveil ink"
+                            } else {
+                                "veil ink"
                             };
                             SelectObject(dc, font.cast());
                             SetTextColor(
                                 dc,
-                                if *it == Item::Quit {
+                                if is_quit && hovered {
                                     rgb(0xf25a6b)
+                                } else if hovered {
+                                    rgb(0xd7dde6)
                                 } else {
                                     rgb(0x9aa1ac)
                                 },
                             );
                             let wide: Vec<u16> = label.encode_utf16().collect();
-                            TextOutW(
+                            let mut rc = *r;
+                            DrawTextW(
                                 dc,
-                                r.left + 10,
-                                r.top + (r.bottom - r.top - 14) / 2,
                                 wide.as_ptr(),
                                 wide.len() as i32,
+                                &raw mut rc,
+                                DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
                             );
                         }
                     }
@@ -4821,5 +5061,120 @@ mod wb_state_tests {
             cout.iter().all(|p| p.0 >= -10.0 && p.0 <= 115.0 && p.1 >= -10.0 && p.1 <= 115.0),
             "centripetal Catmull-Rom must not wildly overshoot a 90-degree corner"
         );
+    }
+
+    fn mk_stroke(x: f32, color: u32) -> Stroke {
+        Stroke {
+            pts: vec![(x, 0.0), (x + 20.0, 10.0)],
+            color,
+            width: 3.6,
+            brush: Brush::Marker,
+            ghost: false,
+            seed: 1,
+        }
+    }
+
+    #[test]
+    fn board_history_undoes_and_redoes_clear_delete_tidy_nudge_and_local_selection() {
+        let mut strokes: Vec<Stroke> = Vec::new();
+        let mut selected: Vec<usize> = Vec::new();
+        let mut h = BoardHistory::new();
+
+        // Add 3 strokes
+        for i in 0..3 {
+            let idx = strokes.len();
+            strokes.push(mk_stroke(i as f32 * 50.0, 0x111111 * (i as u32 + 1)));
+            h.push(UndoOp::InsertAt(idx));
+        }
+        assert_eq!(strokes.len(), 3);
+
+        // Coalesced Nudge on stroke 1: two 5px drags undo in a single step
+        selected.push(1);
+        for _ in 0..2 {
+            for p in &mut strokes[1].pts {
+                p.0 += 5.0;
+                p.1 += 2.0;
+            }
+            h.push(UndoOp::Nudge {
+                indices: vec![1],
+                dx: 5.0,
+                dy: 2.0,
+            });
+        }
+        assert_eq!(strokes[1].pts[0], (60.0, 4.0));
+        selected.clear();
+        assert!(h.undo(&mut strokes, &mut selected));
+        assert_eq!(strokes[1].pts[0], (50.0, 0.0), "coalesced nudge reverses in one undo");
+        assert!(h.redo(&mut strokes, &mut selected));
+        assert_eq!(strokes[1].pts[0], (60.0, 4.0));
+
+        // ReplaceBatch (Recolor / Tidy)
+        let prev = strokes[0].clone();
+        strokes[0].color = 0xFF0000;
+        h.push(UndoOp::ReplaceBatch(vec![(0, prev)]));
+        assert!(h.undo(&mut strokes, &mut selected));
+        assert_eq!(strokes[0].color, 0x111111);
+        assert!(h.redo(&mut strokes, &mut selected));
+        assert_eq!(strokes[0].color, 0xFF0000);
+
+        // RemoveBatch (DeleteCrossed removing strokes 0 and 2)
+        let r2 = strokes.remove(2);
+        let r0 = strokes.remove(0);
+        h.push(UndoOp::RemoveBatch(vec![(0, r0), (2, r2)]));
+        assert_eq!(strokes.len(), 1);
+        assert!(h.undo(&mut strokes, &mut selected));
+        assert_eq!(strokes.len(), 3);
+        assert_eq!(strokes[0].color, 0xFF0000);
+        assert_eq!(strokes[2].color, 0x333333);
+        assert!(h.redo(&mut strokes, &mut selected));
+        assert_eq!(strokes.len(), 1);
+        assert!(h.undo(&mut strokes, &mut selected));
+        assert_eq!(strokes.len(), 3);
+
+        // Clear is 100% undoable and redoable
+        let all = std::mem::take(&mut strokes);
+        h.push(UndoOp::Clear(all));
+        assert!(strokes.is_empty());
+        assert!(h.undo(&mut strokes, &mut selected));
+        assert_eq!(strokes.len(), 3);
+        assert!(h.redo(&mut strokes, &mut selected));
+        assert!(strokes.is_empty());
+        assert!(h.undo(&mut strokes, &mut selected));
+        assert_eq!(strokes.len(), 3);
+
+        // Local selection-undo lifts the newest selected stroke and redoes it in place
+        selected = vec![0, 1];
+        assert!(h.undo(&mut strokes, &mut selected));
+        assert_eq!(strokes.len(), 2);
+        assert_eq!(selected, vec![0]);
+        assert!(h.redo(&mut strokes, &mut selected));
+        assert_eq!(strokes.len(), 3);
+    }
+
+    #[test]
+    fn classify_command_separates_lasso_from_scribble_and_accepts_crisp_slash() {
+        // Closed circle -> Lasso, not Scribble
+        let mut loop_pts = Vec::new();
+        for i in 0..=24 {
+            let th = (i as f32 / 24.0) * std::f32::consts::TAU;
+            loop_pts.push(((60.0 * th.cos()).round() as i32, (60.0 * th.sin()).round() as i32));
+        }
+        assert_eq!(classify_command(&loop_pts), Command::Lasso);
+
+        // Crisp 24px straight slash -> Slash
+        let slash: Vec<(i32, i32)> = (0..=8).map(|i| (i * 3, i)).collect();
+        assert_eq!(classify_command(&slash), Command::Slash);
+
+        // Multi-leg zig-zag -> Scribble
+        let scrib = vec![
+            (0, 0), (40, 2), (5, 8), (45, 10), (2, 16), (42, 18), (4, 24), (44, 26),
+        ];
+        assert_eq!(classify_command(&scrib), Command::Scribble);
+    }
+
+    #[test]
+    fn preset_dot_radius_distinguishes_all_four_pen_sizes() {
+        let radii: Vec<i32> = SIZES.iter().map(|&w| preset_dot_radius(w)).collect();
+        assert_eq!(radii, vec![2, 3, 5, 8]);
     }
 }
