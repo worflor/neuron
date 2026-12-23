@@ -191,7 +191,11 @@ fn board_load_doc(doc: &BoardDoc) -> (Pen, Vec<Pen>, [u32; 8]) {
         .map(|p| Pen {
             brush: Brush::parse(&p.brush),
             color: p.color & 0x00FF_FFFF,
-            width: p.width.clamp(1.0, 24.0),
+            width: if p.width.is_finite() {
+                p.width.clamp(1.0, 24.0)
+            } else {
+                3.6
+            },
         })
         .collect();
     let defaults = default_presets();
@@ -266,9 +270,20 @@ enum CurateKind {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn luma_model() -> &'static neuron::assist::learned::Learned {
     static LUMA: std::sync::OnceLock<neuron::assist::learned::Learned> = std::sync::OnceLock::new();
-    LUMA.get_or_init(|| {
+    static SYNCED_TASTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let model = LUMA.get_or_init(|| {
+        SYNCED_TASTE.store(
+            crate::glue::colorsense::taste_generation(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         neuron::assist::learned::Learned::open(&neuron::runroot::run_root().join("models"))
-    })
+    });
+    let live_gen = crate::glue::colorsense::taste_generation();
+    if SYNCED_TASTE.load(std::sync::atomic::Ordering::Relaxed) != live_gen {
+        let _ = model.relearn(&neuron::runroot::run_root().join("models"));
+        SYNCED_TASTE.store(live_gen, std::sync::atomic::Ordering::Relaxed);
+    }
+    model
 }
 
 /// Invisible Luma-T backend color fanning: given ONE picked ink color, Luma-T derives a
@@ -360,8 +375,9 @@ fn compute_ink_triad(base: u32, library: &[Vec<neuron::lighting::Rgb>]) -> InkTr
         .or_else(|| cands.first().copied())
         .map_or(base, to_u32);
 
-    // 2. Deep companion: highest-ranked Luma-T candidate darker than `base` in OKLab; if all
-    //    5 modes came back lighter, query a 3-stop shadow slot anchored on `base` + `accent`.
+    // 2. Deep companion: highest-ranked Luma-T candidate strictly darker than `base` in OKLab;
+    //    if all 5 modes came back lighter, query a 3-stop shadow slot anchored on `base` + `accent`
+    //    and still enforce `L < l0 - 0.04` so dark inks never get inverted/lightened.
     let raw_deep = cands
         .iter()
         .copied()
@@ -370,7 +386,7 @@ fn compute_ink_triad(base: u32, library: &[Vec<neuron::lighting::Rgb>]) -> InkTr
             d >= 0.06 && l < l0 - 0.05
         })
         .or_else(|| {
-            let shadow_seed = to_rgb(lerp_linear_u32(base, 0x0C0D10, 0.55));
+            let shadow_seed = to_rgb(lerp_linear_u32(base, 0x000000, 0.55));
             let triad_stops = [
                 neuron::spectrum::Stop { at: 0.0, col: shadow_seed },
                 neuron::spectrum::Stop { at: 0.5, col: base_rgb },
@@ -379,21 +395,35 @@ fn compute_ink_triad(base: u32, library: &[Vec<neuron::lighting::Rgb>]) -> InkTr
             let dark_cands = model.fill(&triad_stops, 0, library);
             dark_cands
                 .into_iter()
+                .filter(|&x| neuron::spectrum::rgb_to_oklab(x).0 < l0 - 0.04)
                 .min_by(|&x, &y| {
                     let lx = neuron::spectrum::rgb_to_oklab(x).0;
                     let ly = neuron::spectrum::rgb_to_oklab(y).0;
                     lx.total_cmp(&ly)
                 })
         })
-        .map_or_else(|| lerp_linear_u32(base, 0x10141C, 0.35), to_u32);
+        .map_or_else(|| lerp_linear_u32(base, 0x000000, 0.35), to_u32);
 
-    // Restrained neutral handling: White & Graphite stay crisp studio neutrals with only a subtle
-    // whisper of Luma-T's learned studio companion instead of turning rainbow.
+    // Restrained neutral handling: White & Graphite stay crisp studio neutrals with an explicit
+    // OKLab chroma ceiling (`C <= 0.035`) so even neon learned companions can't tint them loudly.
     if chroma0 < 0.035 {
+        let cap_neutral = |cand: u32, max_t: f32| -> u32 {
+            let mut t = max_t;
+            let mut out = lerp_linear_u32(base, cand, t);
+            for _ in 0..4 {
+                let (_, a, b) = neuron::spectrum::rgb_to_oklab(to_rgb(out));
+                if a.hypot(b) <= 0.035 {
+                    break;
+                }
+                t *= 0.5;
+                out = lerp_linear_u32(base, cand, t);
+            }
+            out
+        };
         return InkTriad {
             base,
-            deep: lerp_linear_u32(base, raw_deep, 0.24),
-            accent: lerp_linear_u32(base, raw_accent, 0.22),
+            deep: cap_neutral(raw_deep, 0.24),
+            accent: cap_neutral(raw_accent, 0.22),
         };
     }
 
@@ -404,32 +434,104 @@ fn compute_ink_triad(base: u32, library: &[Vec<neuron::lighting::Rgb>]) -> InkTr
     }
 }
 
-/// Cached O(1) lookup for a pen color's Luma-T `InkTriad` (bounded at 256 entries, zero per-pixel
-/// inference cost).
+/// Bounded (256-entry FIFO) context-keyed `InkTriad` cache. Context key mixes Neuron's saved
+/// palette generation and Luma-T taste generation so updated palettes/taste invalidate stale
+/// recipes automatically.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn triad_cache() -> &'static std::sync::Mutex<TriadCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<TriadCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(TriadCache::default()))
+}
+
+#[derive(Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct TriadCache {
+    context_gen: u64,
+    entries: std::collections::HashMap<u32, InkTriad>,
+    order: std::collections::VecDeque<u32>,
+    in_flight: std::collections::HashSet<u32>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl TriadCache {
+    const CAP: usize = 256;
+
+    fn sync_context(&mut self, ctx: u64) {
+        if self.context_gen != ctx {
+            self.context_gen = ctx;
+            self.entries.clear();
+            self.order.clear();
+            self.in_flight.clear();
+        }
+    }
+
+    fn insert(&mut self, key: u32, triad: InkTriad) {
+        self.in_flight.remove(&key);
+        if self.entries.insert(key, triad).is_none() {
+            self.order.push_back(key);
+            while self.order.len() > Self::CAP {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                }
+            }
+        }
+    }
+}
+
+/// Pre-warm `InkTriad` recipes for a batch of colors off-thread so `canvas_thread` hits cache
+/// on the very first stroke/laser/ping without ever blocking for inference.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn warm_ink_triads(colors: Vec<u32>) {
+    let _ = crate::worker::spawn_detached("neuron-wb-luma", move || {
+        let (pal_gen, library) = crate::glue::colorsense::saved_palettes_stamped();
+        let taste_gen = crate::glue::colorsense::taste_generation();
+        let ctx = (pal_gen << 32) ^ taste_gen;
+        for raw in colors {
+            let key = raw & 0x00FF_FFFF;
+            {
+                let mut guard = triad_cache()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.sync_context(ctx);
+                if guard.entries.contains_key(&key) {
+                    continue;
+                }
+            }
+            let triad = compute_ink_triad(key, &library);
+            let mut guard = triad_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.context_gen == ctx {
+                guard.insert(key, triad);
+            }
+        }
+    });
+}
+
+/// Strictly non-blocking O(1) `InkTriad` lookup for `canvas_thread`:
+/// - Cache hit -> returns the learned triad immediately (~15 ns).
+/// - Cache miss -> returns a clean instant fallback and schedules off-thread warming so the
+///   render thread NEVER stalls on Luma-T inference or disk I/O.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn ink_triad(base: u32) -> InkTriad {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<u32, InkTriad>>> = OnceLock::new();
     let key = base & 0x00FF_FFFF;
-    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(&hit) = map
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&key)
-    {
-        return hit;
+    let should_warm = {
+        let mut guard = triad_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&hit) = guard.entries.get(&key) {
+            return hit;
+        }
+        guard.in_flight.len() < 32 && guard.in_flight.insert(key)
+    };
+    if should_warm {
+        warm_ink_triads(vec![key]);
     }
-    let library = crate::glue::colorsense::saved_palettes();
-    let triad = compute_ink_triad(key, &library);
-    let mut guard = map
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.len() >= 256 {
-        guard.clear();
+    InkTriad {
+        base: key,
+        deep: lerp_linear_u32(key, 0x000000, 0.25),
+        accent: key,
     }
-    guard.insert(key, triad);
-    triad
 }
 
 /// Curate the 6 chromatic whiteboard swatches deterministically through Luma-T's learned model
@@ -760,21 +862,57 @@ impl BoardHistory {
         }
     }
 
-    fn undo(&mut self, strokes: &mut Vec<Stroke>, selected: &mut Vec<usize>) -> bool {
-        // Local undo while a selection exists: lift the newest stroke inside the selection.
-        if let Some(&last) = selected.iter().max() {
-            if last < strokes.len() {
-                let s = strokes.remove(last);
-                self.redo.push(RedoOp::Insert(last, s));
-                selected.retain(|&i| i != last);
-                for i in selected.iter_mut() {
-                    if *i > last {
-                        *i -= 1;
+    fn push_undo_bounded(&mut self, op: UndoOp) {
+        self.undo.push(op);
+        if self.undo.len() > Self::MAX_DEPTH {
+            let drop = self.undo.len() - Self::MAX_DEPTH;
+            self.undo.drain(0..drop);
+        }
+    }
+
+    /// Translate every archived stroke snapshot when virtual-desktop origin shifts on
+    /// multi-monitor reconfiguration, so subsequent Undos/Redos restore at the right coordinates.
+    fn translate(&mut self, dx: f32, dy: f32) {
+        let shift_stroke = |s: &mut Stroke| {
+            for p in &mut s.pts {
+                p.0 += dx;
+                p.1 += dy;
+            }
+            if let Some(sh) = s.shape.as_mut() {
+                translate_shape(sh, f64::from(dx), f64::from(dy));
+            }
+        };
+        for op in &mut self.undo {
+            match op {
+                UndoOp::RemoveBatch(items) | UndoOp::ReplaceBatch(items) => {
+                    for (_, s) in items {
+                        shift_stroke(s);
                     }
                 }
-                return true;
+                UndoOp::Clear(prev) => {
+                    for s in prev {
+                        shift_stroke(s);
+                    }
+                }
+                UndoOp::InsertAt(_) | UndoOp::Nudge { .. } => {}
             }
         }
+        for op in &mut self.redo {
+            match op {
+                RedoOp::Insert(_, s) => shift_stroke(s),
+                RedoOp::ReplaceBatch(items) => {
+                    for (_, s) in items {
+                        shift_stroke(s);
+                    }
+                }
+                RedoOp::RemoveIndices(_) | RedoOp::Nudge { .. } | RedoOp::Clear => {}
+            }
+        }
+    }
+
+    fn undo(&mut self, strokes: &mut Vec<Stroke>, selected: &mut Vec<usize>) -> bool {
+        // Strict LIFO undo: popping out-of-band from the middle of `strokes` would shift indices
+        // stored in earlier `InsertAt`/`RemoveBatch`/`ReplaceBatch`/`Nudge` entries.
         let Some(op) = self.undo.pop() else {
             return false;
         };
@@ -858,7 +996,7 @@ impl BoardHistory {
                         *i += 1;
                     }
                 }
-                self.undo.push(UndoOp::InsertAt(at));
+                self.push_undo_bounded(UndoOp::InsertAt(at));
                 true
             }
             RedoOp::RemoveIndices(mut indices) => {
@@ -875,7 +1013,7 @@ impl BoardHistory {
                 if removed.is_empty() {
                     false
                 } else {
-                    self.undo.push(UndoOp::RemoveBatch(removed));
+                    self.push_undo_bounded(UndoOp::RemoveBatch(removed));
                     true
                 }
             }
@@ -890,7 +1028,7 @@ impl BoardHistory {
                 if before_items.is_empty() {
                     false
                 } else {
-                    self.undo.push(UndoOp::ReplaceBatch(before_items));
+                    self.push_undo_bounded(UndoOp::ReplaceBatch(before_items));
                     true
                 }
             }
@@ -906,13 +1044,13 @@ impl BoardHistory {
                         }
                     }
                 }
-                self.undo.push(UndoOp::Nudge { indices, dx, dy });
+                self.push_undo_bounded(UndoOp::Nudge { indices, dx, dy });
                 true
             }
             RedoOp::Clear => {
                 let prev = std::mem::take(strokes);
                 selected.clear();
-                self.undo.push(UndoOp::Clear(prev));
+                self.push_undo_bounded(UndoOp::Clear(prev));
                 true
             }
         }
@@ -1115,12 +1253,17 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
     let tx = &tx;
     // the board REMEMBERS — restore the last pen, presets, and Luma-T swatches (board.toml).
     let (pen, presets, swatches) = board_load();
-    // Pre-warm Luma-T backend color triad for the active pen off-thread so the very first stroke
-    // hits the O(1) cache with 0ms latency.
-    let warm_color = pen.color;
-    let _ = crate::worker::spawn_detached("neuron-wb-luma", move || {
-        let _ = ink_triad(warm_color);
-    });
+    // Pre-warm Luma-T backend color triads for active pen, all 8 swatches, and parked presets
+    // off-thread so `canvas_thread` hits cache on every swatch with 0ms latency.
+    {
+        let mut to_warm = Vec::with_capacity(1 + swatches.len() + presets.len());
+        to_warm.push(pen.color);
+        to_warm.extend_from_slice(&swatches);
+        for p in &presets {
+            to_warm.push(p.color);
+        }
+        warm_ink_triads(to_warm);
+    }
     let state = std::sync::Arc::new(std::sync::Mutex::new(BoardState {
         pen,
         presets,
@@ -1170,6 +1313,7 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
         // the trigger is on loan: while the editor records or a beacon presents, the session
         // PAUSES (it doesn't die — your board is exactly where you left it when they finish).
         if crate::beacon::editor_weave_active() || crate::beacon::beacon_presenting() {
+            taps = 0; // discard stale pre-pause taps so they never mature into phantom undo/ping
             std::thread::sleep(std::time::Duration::from_millis(30));
             continue;
         }
@@ -1570,8 +1714,13 @@ impl StrokeCurve {
             let p0 = self.ctrl[n - 3];
             let p1 = self.ctrl[n - 2];
             let p2 = self.ctrl[n - 1];
+            let c0 = if complex_turn_angle(p0, p1, p2) > 0.90 {
+                (2.0 * p1.0 - p2.0, 2.0 * p1.1 - p2.1)
+            } else {
+                p0
+            };
             let phantom_end = (2.0 * p2.0 - p1.0, 2.0 * p2.1 - p1.1);
-            emit_catmull_rom_span(p0, p1, p2, phantom_end, out);
+            emit_catmull_rom_span(c0, p1, p2, phantom_end, out);
         }
     }
 }
@@ -1637,7 +1786,7 @@ fn analytical_shape_sdf(p: (f32, f32), shape: &neuron::shapes::Shape) -> (f32, f
             let dx = b.0 - a.0;
             let dy = b.1 - a.1;
             let back = dy.atan2(dx) + std::f32::consts::PI;
-            let barb = (len * 0.16).clamp(14.0, 28.0);
+            let barb = (len * 0.18).clamp(14.0, 64.0);
             for off in [0.49f32, -0.49f32] {
                 let ang = back + off;
                 let tip = (b.0 + barb * ang.cos(), b.1 + barb * ang.sin());
@@ -1770,12 +1919,15 @@ fn analytical_shape_sdf(p: (f32, f32), shape: &neuron::shapes::Shape) -> (f32, f
 #[cfg_attr(not(windows), allow(dead_code))]
 fn shape_bounds(shape: &neuron::shapes::Shape) -> (f32, f32, f32, f32) {
     match *shape {
-        neuron::shapes::Shape::Ellipse { cx, cy, rx, ry } => (
-            (cx - rx) as f32,
-            (cy - ry) as f32,
-            (cx + rx) as f32,
-            (cy + ry) as f32,
-        ),
+        neuron::shapes::Shape::Ellipse { cx, cy, rx, ry } => {
+            let (rx, ry) = (rx.abs(), ry.abs());
+            (
+                (cx - rx) as f32,
+                (cy - ry) as f32,
+                (cx + rx) as f32,
+                (cy + ry) as f32,
+            )
+        }
         neuron::shapes::Shape::Rect { x0, y0, x1, y1 } => (
             x0.min(x1) as f32,
             y0.min(y1) as f32,
@@ -1846,7 +1998,13 @@ fn blend_phosphor_add(under: u32, color: u32, a: u32) -> u32 {
     let out_r = (ur + sr).min(255);
     let out_g = (ug + sg).min(255);
     let out_b = (ub + sb).min(255);
-    let out_a = (ua + a * (255 - ua) / 255).min(255);
+    // Enforce Windows DWM `AC_SRC_ALPHA` premultiplied invariant (`R, G, B <= A`) even when
+    // overlapping CRT selection fringes accumulate additively.
+    let out_a = (ua + a * (255 - ua) / 255)
+        .max(out_r)
+        .max(out_g)
+        .max(out_b)
+        .min(255);
     (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b
 }
 
@@ -1923,22 +2081,28 @@ fn blend_water_glaze(under: u32, color: u32, a: u32) -> u32 {
         (color & 0xFF) as u8,
     )
     .to_linear();
-    let t = (a as f32 / 150.0).clamp(0.0, 1.0) * 0.85;
-    let k = (t * (1.35 - 0.35 * t)).clamp(0.0, 1.0);
     let af = a as f32 / 255.0;
     let uaf = ua as f32 / 255.0;
-    // Where `under` is semi-transparent (AA edges), mix the Beer-Lambert glazed overlap (weight
-    // `uaf`) with pure source pigment (weight `1 - uaf`) so edges never lose their hue.
-    let glaze = |d: f32, s: f32| {
-        let g = d * (1.0 - k + k * s.max(0.04));
-        g * uaf + s * (1.0 - uaf)
+    let oaf = (af + uaf * (1.0 - af)).clamp(1e-5, 1.0);
+    // Exact 3-region Porter-Duff + Beer-Lambert optical glaze:
+    // - `w_u = uaf * (1 - af)`: uncovered substrate (`u_lin`)
+    // - `w_s = af * (1 - uaf)`: uncovered source wash (`s_lin`)
+    // - `w_o = uaf * af`: Beer-Lambert subtractive overlap (`u_lin * (1 - k + k * s_lin)`)
+    // Smoothly approaches `u_lin` as `af -> 0` (zero AA seam) and mixes yellow+blue -> emerald.
+    let k = 0.90f32;
+    let w_u = uaf * (1.0 - af);
+    let w_s = af * (1.0 - uaf);
+    let w_o = uaf * af;
+    let mix_ch = |d: f32, s: f32| {
+        let overlap = d * (1.0 - k + k * s.max(0.04));
+        (w_u * d + w_s * s + w_o * overlap) / oaf
     };
     let glazed = neuron::lighting::Rgb::from_linear([
-        glaze(u_lin[0], s_lin[0]),
-        glaze(u_lin[1], s_lin[1]),
-        glaze(u_lin[2], s_lin[2]),
+        mix_ch(u_lin[0], s_lin[0]),
+        mix_ch(u_lin[1], s_lin[1]),
+        mix_ch(u_lin[2], s_lin[2]),
     ]);
-    let oa = ((af + uaf * (1.0 - af)).min(1.0) * 255.0).round() as u32;
+    let oa = (oaf * 255.0).round() as u32;
     let pr = u32::from(glazed.r) * oa / 255;
     let pg = u32::from(glazed.g) * oa / 255;
     let pb = u32::from(glazed.b) * oa / 255;
@@ -2228,6 +2392,9 @@ fn ping_wheel(
         }
         Some(((rel / TAU * n as f32).round() as i32).rem_euclid(n))
     };
+    if !hold_still_active(vk, start_release_seq) || cancel() {
+        return;
+    }
     let hold_start = std::time::Instant::now();
     let mut sect = -1;
     while hold_still_active(vk, start_release_seq) && !cancel() && hold_start.elapsed() < MAX_HOLD {
@@ -2240,6 +2407,9 @@ fn ping_wheel(
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
     let _ = tx.send(Cmd::PingWheel(None)); // the wheel closes
+    if cancel() {
+        return;
+    }
     if let Some(k) = aim(cursor_pos()).and_then(|s| PingKind::WHEEL.get(s as usize).copied()) {
         let _ = tx.send(Cmd::Ping(origin.0, origin.1, k, color));
         post_status(weak, format!("ping \u{00b7} {}", k.label()));
@@ -2952,8 +3122,20 @@ mod imp {
                                     }
                                 }
                             }
-                            if !min_x.is_finite() || !max_x.is_finite() {
+                            if !min_x.is_finite()
+                                || !min_y.is_finite()
+                                || !max_x.is_finite()
+                                || !max_y.is_finite()
+                            {
                                 let _ = reply.send(Err("nothing on the board to copy"));
+                                return;
+                            }
+                            if max_x < 0.0
+                                || min_x >= w as f32
+                                || max_y < 0.0
+                                || min_y >= h as f32
+                            {
+                                let _ = reply.send(Err("nothing visible on the board to copy"));
                                 return;
                             }
                             let x0 = (min_x.floor() as i32).clamp(0, w - 1);
@@ -3303,8 +3485,8 @@ mod imp {
                                     None
                                 };
                                 if let Some((new_count, new_surf)) = resized {
-                                    let dx = (vx - nvx) as f32;
-                                    let dy = (vy - nvy) as f32;
+                                    let dx = (i64::from(vx) - i64::from(nvx)) as f32;
+                                    let dy = (i64::from(vy) - i64::from(nvy)) as f32;
                                     for s in &mut strokes {
                                         for p in &mut s.pts {
                                             p.0 += dx;
@@ -3318,6 +3500,7 @@ mod imp {
                                             );
                                         }
                                     }
+                                    history.translate(dx, dy);
                                     surf = new_surf;
                                     hwnd = surf.hwnd();
                                     px = surf.bits();
@@ -4735,7 +4918,9 @@ mod imp {
                     let gl = (gx * gx + gy * gy).sqrt().max(1e-3);
                     gx /= gl;
                     gy /= gl;
-                    material_core(d, rad, gx, gy, xx as f32, yy as f32, mt, drift_phase, m)
+                    let (mc, ma) =
+                        material_core(d, rad, gx, gy, xx as f32, yy as f32, mt, drift_phase, m);
+                    (super::lerp_linear_u32(mc, seg_col, 0.35), ma)
                 } else {
                     // the pen's OWN brush — the laser is the same media, just fading. (arc = 0:
                     // the along-stroke streak doesn't vary on a transient pointer; the across/
@@ -5676,7 +5861,7 @@ mod palette {
 
                 let lmb = neuron::glyph::key_down(0x01);
                 let rmb = neuron::glyph::key_down(0x02);
-                if rmb && !rmb_was {
+                if rmb && !rmb_was && !closing {
                     match now_hover {
                         Some(Item::Preset(i)) => {
                             // RIGHT-CLICK a preset = park your current pen in it. Slot 1 is also
@@ -5798,11 +5983,16 @@ mod palette {
                                     });
                                 }
                                 Item::Luma => {
+                                    // Snapshot state and release mutex BEFORE running Luma-T so
+                                    // `session_loop` never contends on `state.lock()`.
+                                    let (cur_swatches, cur_color, cur_presets) =
+                                        (st.swatches, st.pen.color, st.presets.clone());
+                                    drop(st);
                                     let library = crate::glue::colorsense::saved_palettes();
                                     let (next, kind) = curate_board_swatches(
-                                        &st.swatches,
-                                        st.pen.color,
-                                        &st.presets,
+                                        &cur_swatches,
+                                        cur_color,
+                                        &cur_presets,
                                         &library,
                                         luma_round,
                                     );
@@ -5811,12 +6001,16 @@ mod palette {
                                     } else {
                                         ""
                                     };
+                                    let mut st = state
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     match kind {
                                         CurateKind::Repaired(n) => {
                                             st.swatches = next;
                                             luma_round = 1;
                                             save_snapshot =
                                                 Some((st.pen, st.presets.clone(), st.swatches));
+                                            super::warm_ink_triads(next.to_vec());
                                             status_msg = Some(format!(
                                                 "luma tuned {n} swatch{}{taste_tag} \u{2014} presets pinned",
                                                 if n == 1 { "" } else { "es" }
@@ -5827,6 +6021,7 @@ mod palette {
                                             luma_round = (luma_round + 1) % 3;
                                             save_snapshot =
                                                 Some((st.pen, st.presets.clone(), st.swatches));
+                                            super::warm_ink_triads(next.to_vec());
                                             status_msg = Some(format!(
                                                 "luma \u{00b7} palette fits \u{2014} variant {v}/3{taste_tag}"
                                             ));
@@ -6736,13 +6931,22 @@ mod wb_state_tests {
         assert!(h.undo(&mut strokes, &mut selected));
         assert_eq!(strokes.len(), 3);
 
-        // Local selection-undo lifts the newest selected stroke and redoes it in place
+        // Strict LIFO undo keeps indices coherent even while strokes are selected (never
+        // removes out-of-band from the middle of `strokes` and corrupts earlier history ops)
         selected = vec![0, 1];
         assert!(h.undo(&mut strokes, &mut selected));
-        assert_eq!(strokes.len(), 2);
-        assert_eq!(selected, vec![0]);
+        assert_eq!(strokes.len(), 3);
         assert!(h.redo(&mut strokes, &mut selected));
         assert_eq!(strokes.len(), 3);
+
+        // Multi-monitor BoardHistory::translate shifts archived Clear snapshots accurately
+        let snap = std::mem::take(&mut strokes);
+        let orig_x0 = snap[0].pts[0].0;
+        h.push(UndoOp::Clear(snap));
+        h.translate(1920.0, -100.0);
+        assert!(h.undo(&mut strokes, &mut selected));
+        assert!((strokes[0].pts[0].0 - (orig_x0 + 1920.0)).abs() < 1e-3);
+        assert!((strokes[0].pts[0].1 - (-100.0)).abs() < 1e-3);
     }
 
     #[test]
@@ -6813,7 +7017,11 @@ mod wb_state_tests {
             (w.accent & 0xFF) as u8,
         ));
         assert!(wl > 0.75, "White triad accent must stay light/restrained, got L={wl}");
-        assert!(wa.hypot(wb) < 0.12, "White triad accent must stay low-chroma, got C={}", wa.hypot(wb));
+        assert!(wa.hypot(wb) <= 0.036, "White triad accent must satisfy strict chroma cap, got C={}", wa.hypot(wb));
+
+        // Pure black must never be lightened by the deep companion fallback.
+        let blk = compute_ink_triad(0x000000, &[]);
+        assert_eq!(blk.deep, 0x000000, "pure black deep companion must stay black");
     }
 
     #[test]
@@ -6927,12 +7135,22 @@ mod wb_state_tests {
             "yellow glaze over blue should lean green, got RGB=({gr}, {gg}, {gb})"
         );
 
-        // Additive CRT phosphor: red + cyan overlaps cleanly toward white.
+        // Additive CRT phosphor: red + cyan overlaps cleanly AND overlapping same-channel
+        // fringes strictly preserve Windows DWM AC_SRC_ALPHA premultiplied invariant (R,G,B <= A).
         let r_only = blend_phosphor_add(0, 0xFF0000, 200);
         let rc = blend_phosphor_add(r_only, 0x00FFFF, 200);
         assert_eq!((rc >> 16) & 0xFF, 200);
         assert_eq!((rc >> 8) & 0xFF, 200);
         assert_eq!(rc & 0xFF, 200);
+        assert!((rc >> 24) >= 200);
+
+        let r1 = blend_phosphor_add(0, 0xFF2A55, 138);
+        let r2 = blend_phosphor_add(r1, 0xFF2A55, 138);
+        let a2 = r2 >> 24;
+        assert!(
+            ((r2 >> 16) & 0xFF) <= a2 && ((r2 >> 8) & 0xFF) <= a2 && (r2 & 0xFF) <= a2,
+            "blend_phosphor_add must satisfy R,G,B <= A for DWM AC_SRC_ALPHA (got {r2:#010X})"
+        );
     }
 
     #[test]
