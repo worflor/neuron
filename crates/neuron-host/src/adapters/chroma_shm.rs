@@ -1353,6 +1353,7 @@ pub mod server {
         /// The WYVRN `SetEventName` ring buffer write counter (`u32` at offset 0 of
         /// `Global\{280F4D44-6AC8-4B21-9F33-EFD0548D76B4}`). Atomic Acquire load of 4 bytes.
         #[must_use]
+        #[allow(clippy::cast_ptr_alignment)]
         pub fn wyvrn_event_head(&self) -> Option<u32> {
             use crate::adapters::wyvrn::WYVRN_EVENT_RING_GUID;
             let s = self.sections.iter().find(|s| s.guid == WYVRN_EVENT_RING_GUID)?;
@@ -1371,6 +1372,7 @@ pub mod server {
         /// Poll new UTF-16LE records from the WYVRN `SetEventName` ring buffer without copying the
         /// full 3.28 MB section. Uses wrap-safe `ring_distance`, atomic `u16` loads + Acquire
         /// fence, strict null-termination & UTF-16 validation, and bounded torn-read deferral.
+        #[allow(clippy::cast_ptr_alignment)]
         pub fn poll_wyvrn_events(
             &self,
             reader: &mut crate::adapters::wyvrn::EventRingReader,
@@ -1469,6 +1471,7 @@ pub mod server {
         /// committed frame, so a changed value is the cheap "new frame" signal: 4 bytes read
         /// instead of a whole-section snapshot. `None` if the section isn't mapped.
         #[must_use]
+        #[allow(clippy::cast_ptr_alignment)]
         pub fn frame_head(&self, device_type: u8) -> Option<u32> {
             let guid = device_section(device_type)?;
             let s = self.sections.iter().find(|s| s.guid == guid)?;
@@ -1917,6 +1920,7 @@ pub mod server {
     ///
     /// # Safety
     /// `(ptr, size)` must be either `(0, _)` or a live mapped `APP_REGISTRY` view of at least 4 bytes.
+    #[allow(clippy::cast_ptr_alignment)]
     unsafe fn clear_app_registry(appreg: (usize, usize)) {
         let (ap, ap_size) = appreg;
         if ap != 0 && ap_size >= 4 {
@@ -1936,6 +1940,9 @@ pub mod server {
         write_grants(appreg, sessinfo, &[(pid, sess)]);
     }
 
+    /// # Safety
+    /// Each `(ptr, size)` must be either `(0, _)` or a live mapped view of the named section.
+    #[allow(clippy::cast_ptr_alignment)]
     unsafe fn write_grants(appreg: (usize, usize), sessinfo: (usize, usize), grants: &[(u32, u32)]) {
         let (ap, ap_size) = appreg;
         if ap != 0 && ap_size >= 4 {
@@ -2449,7 +2456,7 @@ pub mod server {
                 let fresh = self.server.device_frame(class);
                 if head.is_none() || fresh.is_some() {
                     self.last_head = head;
-                    self.last_frame = fresh.clone();
+                    self.last_frame.clone_from(&fresh);
                 }
                 fresh
             });

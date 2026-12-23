@@ -701,7 +701,7 @@ pub fn apply_protocol_prefs() {
                 s.handle.release_owner(shm.src);
                 #[cfg(windows)]
                 {
-                    if let Some(ref pump) = shm._wyvrn {
+                    if let Some(ref pump) = shm.wyvrn {
                         pump.stop.store(true, Ordering::Release);
                     }
                     let wyvrn_id = shm.wyvrn_owner.load(Ordering::Acquire);
@@ -1041,7 +1041,7 @@ struct ChromaShm {
     /// The WYVRN SetEventName ring-buffer pump (Chroma + Sensa haptics + bus events); stopped and
     /// joined cleanly on drop before `_host` tears down.
     #[cfg(windows)]
-    _wyvrn: Option<WyvrnPump>,
+    wyvrn: Option<WyvrnPump>,
     #[cfg(windows)]
     wyvrn_active: Arc<AtomicBool>,
     #[cfg(windows)]
@@ -1404,7 +1404,7 @@ fn spawn_chroma_shm(
             policy,
             last_shm_game_pid: None,
             _lab: lab,
-            _wyvrn: wyvrn,
+            wyvrn,
             wyvrn_active,
             wyvrn_owner,
         }),
@@ -2449,12 +2449,14 @@ pub fn any_lighting() -> bool {
 pub fn heartbeat() {
     // Try-lock SHM_LIFECYCLE before HOST so a retry tick skips cleanly when an OFF teardown is
     // in flight, without ever blocking the UI heartbeat or inverting lock order.
-    let _shm_lifecycle = SHM_LIFECYCLE.try_lock().ok();
+    let shm_lifecycle = SHM_LIFECYCLE.try_lock().ok();
+    #[cfg(not(windows))]
+    let _ = &shm_lifecycle;
     let mut g = guard();
     let Some(s) = g.as_mut() else { return };
     let now = Instant::now();
     #[cfg(windows)]
-    if _shm_lifecycle.is_some()
+    if shm_lifecycle.is_some()
         && crate::prefs::host_chroma()
         && s.chroma_shm.is_none()
         && now >= s.chroma_native_retry_at
