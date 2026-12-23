@@ -2797,11 +2797,25 @@ struct ActiveHotkey {
 /// per-device claims always win deterministically over projected fallbacks.
 const WYVRN_PROJECTION_PRIORITY: i32 = band::SESSION - 1;
 
+/// Lightweight fingerprint of the last frame written to a `SurfaceClaim`.
+/// When unchanged on a 30 Hz tick (e.g. static/idle or <30 FPS animation between frames),
+/// `paint_all_surfaces` skips resampling, allocations, and locking `cells`, only refreshing the lease.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RenderKey {
+    source_stem: String,
+    frame_idx: usize,
+    is_projected: bool,
+    crossfade_active: bool,
+    hotkey_gen: u64,
+    has_hotkeys: bool,
+}
+
 /// Claimed PolicyLayer handle + shared pixel buffer per surface.
 struct SurfaceClaim {
     id: LayerId,
     leds: usize,
     priority: i32,
+    last_key: Option<RenderKey>,
     cells: Arc<Mutex<Vec<Option<Rgb>>>>,
 }
 
@@ -2817,6 +2831,9 @@ pub struct WyvrnAdapter {
     layers: HashMap<String, SurfaceClaim>,
     categories: HashMap<ChromaCategory, CategoryState>,
     hotkeys: HashMap<(usize, usize), ActiveHotkey>,
+    hotkey_gen: u64,
+    scratch_rgb: Vec<Rgb>,
+    scratch_from: Vec<Rgb>,
     cooldown_accum_secs: f32,
     pub haptics: HapticMixer,
     last_tick: Option<Instant>,
@@ -2844,6 +2861,9 @@ impl WyvrnAdapter {
             layers: HashMap::new(),
             categories: HashMap::new(),
             hotkeys: HashMap::new(),
+            hotkey_gen: 0,
+            scratch_rgb: Vec::new(),
+            scratch_from: Vec::new(),
             cooldown_accum_secs: 0.0,
             haptics: HapticMixer::new(),
             last_tick: None,
@@ -3006,6 +3026,7 @@ impl WyvrnAdapter {
         self.layers.clear();
         self.categories.clear();
         self.hotkeys.clear();
+        self.hotkey_gen = self.hotkey_gen.wrapping_add(1);
         self.cooldown_accum_secs = 0.0;
         self.last_tick = None;
         self.haptics.stop_all();
@@ -3040,6 +3061,7 @@ impl WyvrnAdapter {
         }
         if parsed.clear_hotkeys {
             self.hotkeys.clear();
+        self.hotkey_gen = self.hotkey_gen.wrapping_add(1);
             self.paint_all_surfaces(host, now);
             return;
         }
@@ -3203,6 +3225,7 @@ impl WyvrnAdapter {
     ) {
         if ce.clear_hotkeys_all {
             self.hotkeys.clear();
+        self.hotkey_gen = self.hotkey_gen.wrapping_add(1);
         }
         if ce.stop_all {
             for st in self.categories.values_mut() {
@@ -3251,6 +3274,7 @@ impl WyvrnAdapter {
                         self.hotkeys.remove(&coord);
                     }
                     Some(n) => {
+                        self.hotkey_gen = self.hotkey_gen.wrapping_add(1);
                         self.hotkeys.insert(
                             coord,
                             ActiveHotkey {
@@ -3260,6 +3284,7 @@ impl WyvrnAdapter {
                         );
                     }
                     None => {
+                        self.hotkey_gen = self.hotkey_gen.wrapping_add(1);
                         self.hotkeys.insert(
                             coord,
                             ActiveHotkey {
@@ -3468,6 +3493,7 @@ impl WyvrnAdapter {
             0
         };
         if kb_advanced_frames > 0 {
+            let before_hk = self.hotkeys.len();
             self.hotkeys.retain(|_, hk| match &mut hk.remaining_frames {
                 None => true,
                 Some(rem) => {
@@ -3479,6 +3505,9 @@ impl WyvrnAdapter {
                     }
                 }
             });
+            if self.hotkeys.len() != before_hk {
+                self.hotkey_gen = self.hotkey_gen.wrapping_add(1);
+            }
         }
 
         let origin = *self.origin.get_or_insert(now);
@@ -3534,6 +3563,30 @@ impl WyvrnAdapter {
         });
         for surface in &surfaces {
             let cat = surface_kind_to_category(surface.kind);
+            let Some((render_key, is_projected)) = self.render_key_for_surface(cat) else {
+                if let Some(claim) = self.layers.remove(&surface.key) {
+                    host.release(claim.id);
+                }
+                continue;
+            };
+            let target_priority = if is_projected {
+                WYVRN_PROJECTION_PRIORITY
+            } else {
+                band::SESSION
+            };
+            // Fast path: when source animation, frame index, crossfade state, hotkey generation,
+            // LED count, and priority are all unchanged, skip pixel resampling and mutex locking
+            // entirely — just refresh the arbiter lease.
+            if let Some(claim) = self.layers.get(&surface.key) {
+                if claim.leds == surface.leds
+                    && claim.priority == target_priority
+                    && !render_key.crossfade_active
+                    && claim.last_key.as_ref() == Some(&render_key)
+                    && host.refresh(claim.id, now)
+                {
+                    continue;
+                }
+            }
             let Some((cells, is_projected)) = self.render_surface(cat, surface) else {
                 if let Some(claim) = self.layers.remove(&surface.key) {
                     host.release(claim.id);
@@ -3546,13 +3599,14 @@ impl WyvrnAdapter {
                 band::SESSION
             };
             let mut priority_only_transition = false;
-            if let Some(claim) = self.layers.get(&surface.key) {
+            if let Some(claim) = self.layers.get_mut(&surface.key) {
                 if claim.leds == surface.leds && claim.priority == target_priority {
                     claim
                         .cells
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone_from(&cells);
+                    claim.last_key = Some(render_key.clone());
                     if host.refresh(claim.id, now) {
                         continue;
                     }
@@ -3592,6 +3646,7 @@ impl WyvrnAdapter {
                         id,
                         leds: surface.leds,
                         priority: target_priority,
+                        last_key: Some(render_key),
                         cells: buf,
                     },
                 );
@@ -3599,19 +3654,11 @@ impl WyvrnAdapter {
         }
     }
 
-    fn render_surface(
-        &self,
-        cat: ChromaCategory,
-        surface: &SurfaceInfo,
-    ) -> Option<(Vec<Option<Rgb>>, bool)> {
+    fn resolve_surface_source(&self, cat: ChromaCategory) -> (Option<&CategoryState>, Option<&PlayingAnim>, bool, bool) {
         let mut st = self.categories.get(&cat);
         let has_hotkeys = cat == ChromaCategory::Keyboard && !self.hotkeys.is_empty();
         let mut current = st.and_then(|s| s.active.as_ref().or(s.idle.as_ref()));
         let mut is_projected = false;
-        // Beyond-Synapse cross-surface projection: when a surface has no native animation for its
-        // category (e.g., OpenRGB desk strip, mouse, headset, keypad, or mousepad), project an
-        // active animation from a deterministic fallback priority chain using topology-aware
-        // resampling (`Area2D`, `ColumnEnergy1D`, or `DominantAccent`).
         if current.is_none() && !has_hotkeys && self.project_unmatched {
             let fallbacks: &[ChromaCategory] = match cat {
                 ChromaCategory::ChromaLink => &[
@@ -3649,6 +3696,31 @@ impl WyvrnAdapter {
                 }
             }
         }
+        (st, current, has_hotkeys, is_projected)
+    }
+
+    fn render_key_for_surface(&self, cat: ChromaCategory) -> Option<(RenderKey, bool)> {
+        let (st, current, has_hotkeys, is_projected) = self.resolve_surface_source(cat);
+        if current.is_none() && !has_hotkeys {
+            return None;
+        }
+        let key = RenderKey {
+            source_stem: current.map_or_else(String::new, |p| p.effect_stem.clone()),
+            frame_idx: current.map_or(0, |p| p.last_frame_idx),
+            is_projected,
+            crossfade_active: st.is_some_and(|s| s.crossfade.is_some()),
+            hotkey_gen: if has_hotkeys { self.hotkey_gen } else { 0 },
+            has_hotkeys,
+        };
+        Some((key, is_projected))
+    }
+
+    fn render_surface(
+        &mut self,
+        cat: ChromaCategory,
+        surface: &SurfaceInfo,
+    ) -> Option<(Vec<Option<Rgb>>, bool)> {
+        let (_, current, has_hotkeys, is_projected) = self.resolve_surface_source(cat);
         if current.is_none() && !has_hotkeys {
             return None;
         }
@@ -3660,33 +3732,47 @@ impl WyvrnAdapter {
 
         // When only hotkeys are active (no base animation), keep non-hotkey keys transparent
         // (`None`) so Neuron's user lighting shines through underneath.
-        let mut grid: Vec<Option<Rgb>> = if let Some(playing) = current {
-            let mut sampled = Vec::with_capacity(total_cells);
-            playing.anim.sample_projected_into(
-                playing.elapsed_secs,
-                playing.looping,
-                dst_rows,
-                dst_cols,
-                &mut sampled,
-            );
-            if let Some(cf) = st.and_then(|s| s.crossfade.as_ref()) {
-                let mut from = Vec::with_capacity(total_cells);
-                crate::adapters::wyvrn_chroma::project_grid_into(
-                    &cf.from_frame,
-                    cf.from_rows,
-                    cf.from_cols,
+        let mut grid: Vec<Option<Rgb>> = if current.is_some() {
+            let mut scratch_rgb = std::mem::take(&mut self.scratch_rgb);
+            let mut scratch_from = std::mem::take(&mut self.scratch_from);
+            let (st, current, has_hotkeys, _) = self.resolve_surface_source(cat);
+            let out_grid = if let Some(playing) = current {
+                playing.anim.sample_projected_into(
+                    playing.elapsed_secs,
+                    playing.looping,
                     dst_rows,
                     dst_cols,
-                    &mut from,
+                    &mut scratch_rgb,
                 );
-                let progress = if cf.total_secs > 0.0 {
-                    (cf.elapsed_secs / cf.total_secs).clamp(0.0, 1.0)
+                let out: Vec<Option<Rgb>> = if let Some(cf) = st.and_then(|s| s.crossfade.as_ref()) {
+                    crate::adapters::wyvrn_chroma::project_grid_into(
+                        &cf.from_frame,
+                        cf.from_rows,
+                        cf.from_cols,
+                        dst_rows,
+                        dst_cols,
+                        &mut scratch_from,
+                    );
+                    let progress = if cf.total_secs > 0.0 {
+                        (cf.elapsed_secs / cf.total_secs).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    blend_frames(&scratch_from, &scratch_rgb, progress)
+                        .into_iter()
+                        .map(Some)
+                        .collect()
                 } else {
-                    1.0
+                    scratch_rgb.iter().copied().map(Some).collect()
                 };
-                sampled = blend_frames(&from, &sampled, progress);
-            }
-            sampled.into_iter().map(Some).collect()
+                let _ = (playing, has_hotkeys);
+                out
+            } else {
+                vec![None; total_cells]
+            };
+            self.scratch_rgb = scratch_rgb;
+            self.scratch_from = scratch_from;
+            out_grid
         } else {
             vec![None; total_cells]
         };
