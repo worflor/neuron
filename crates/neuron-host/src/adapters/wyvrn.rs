@@ -2152,10 +2152,18 @@ fn normalize_asset_stem(stem: &str) -> String {
 }
 
 /// Collection of per-game folders plus the `GenericEvent` library.
+///
+/// Supports both eager loading ([`Self::load_from_dir`]) and zero-idle-RAM lazy per-game
+/// indexing ([`Self::index_from_dir_cancellable`]), where only the active game's `WYVRN.config`,
+/// `.chroma`, and `.haps` assets are read into memory on `load_game` and evicted on `unload_game`.
 #[derive(Clone, Debug, Default)]
 pub struct HapticCatalog {
-    /// Lowercase game name -> entry.
+    /// Lowercase game name -> entry (eagerly inserted or currently active lazy-loaded game).
     pub games: HashMap<String, GameCatalogEntry>,
+    /// Lowercase game name -> on-disk folder path for lazy per-game loading.
+    pub game_dirs: HashMap<String, (String, PathBuf)>,
+    /// Keys in `games` that were loaded lazily from `game_dirs` (safe to evict on unload).
+    lazy_loaded: HashSet<String>,
     pub generic: Option<GameCatalogEntry>,
 }
 
@@ -2169,13 +2177,95 @@ impl HapticCatalog {
         if entry.name.eq_ignore_ascii_case("GenericEvent") {
             self.generic = Some(entry);
         } else {
-            self.games.insert(entry.name.to_ascii_lowercase(), entry);
+            let key = entry.name.to_ascii_lowercase();
+            self.lazy_loaded.remove(&key);
+            self.games.insert(key, entry);
         }
     }
 
     /// Lookup a game entry case-insensitively.
     pub fn game(&self, name: &str) -> Option<&GameCatalogEntry> {
         self.games.get(&name.to_ascii_lowercase())
+    }
+
+    /// Number of indexed games available (eager + lazy directories).
+    pub fn available_game_count(&self) -> usize {
+        let mut count = self.games.len();
+        for k in self.game_dirs.keys() {
+            if !self.games.contains_key(k) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Index game folder paths under `root` without eagerly reading `.chroma`/`.haps` assets into
+    /// memory. Supports full vendor catalogs (261+ games, 23,000+ files, 350+ MiB) with minimal
+    /// startup latency and near-zero idle RAM.
+    pub fn index_from_dir_cancellable(
+        root: &Path,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> std::io::Result<Self> {
+        let mut catalog = Self::new();
+        let mut indexed: usize = 0;
+        for dir_entry in std::fs::read_dir(root)? {
+            if indexed >= MAX_CATALOG_GAMES
+                || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                break;
+            }
+            let dir_entry = dir_entry?;
+            let Ok(ft) = dir_entry.file_type() else { continue };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let path = dir_entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let key = name.to_ascii_lowercase();
+            if key == "genericevent" {
+                let mut total_bytes: u64 = 0;
+                if let Ok(Some(entry)) = load_game_folder(&path, name, &mut total_bytes, cancel) {
+                    catalog.generic = Some(entry);
+                }
+            } else {
+                catalog.game_dirs.insert(key, (name.to_string(), path));
+            }
+            indexed += 1;
+        }
+        Ok(catalog)
+    }
+
+    /// Ensure `name` is loaded if it exists in `game_dirs` (no-op if already loaded eagerly).
+    pub fn ensure_game_loaded(
+        &mut self,
+        name: &str,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> bool {
+        let key = name.to_ascii_lowercase();
+        if self.games.contains_key(&key) {
+            return true;
+        }
+        let Some((orig_name, dir)) = self.game_dirs.get(&key).cloned() else {
+            return false;
+        };
+        let mut total_bytes: u64 = 0;
+        if let Ok(Some(entry)) = load_game_folder(&dir, &orig_name, &mut total_bytes, cancel) {
+            self.games.insert(key.clone(), entry);
+            self.lazy_loaded.insert(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Evict a lazily-loaded game's assets from RAM on `unload_game` (preserves eager entries).
+    pub fn evict_lazy(&mut self, name: &str) {
+        let key = name.to_ascii_lowercase();
+        if self.lazy_loaded.remove(&key) {
+            self.games.remove(&key);
+        }
     }
 
     /// Load all game folders from a `HapticFolders` root directory on disk (case-insensitive
@@ -2220,7 +2310,11 @@ impl HapticCatalog {
     /// Merge `overlay` on top of `self` (user-authored local game packs override vendor packs).
     pub fn merge_overlay(&mut self, overlay: Self) {
         for (k, v) in overlay.games {
+            self.lazy_loaded.remove(&k);
             self.games.insert(k, v);
+        }
+        for (k, v) in overlay.game_dirs {
+            self.game_dirs.insert(k, v);
         }
         if let Some(g) = overlay.generic {
             self.generic = Some(g);
@@ -2467,10 +2561,10 @@ fn load_game_folder(
 const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_HAPS_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CATALOG_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_CATALOG_GAMES: usize = 256;
+const MAX_CATALOG_GAMES: usize = 1024;
 const MAX_WALK_DEPTH: usize = 16;
-const MAX_CATALOG_FILES: usize = 2048;
-const MAX_SCANNED_ENTRIES: usize = 8192;
+const MAX_CATALOG_FILES: usize = 16_384;
+const MAX_SCANNED_ENTRIES: usize = 32_768;
 const MAX_SUBDIRS_PER_DIR: usize = 256;
 
 fn is_windows_reserved_name(comp: &str) -> bool {
@@ -2833,6 +2927,7 @@ impl WyvrnAdapter {
         now_secs: f64,
     ) {
         self.unload_game(host);
+        let _ = self.catalog.ensure_game_loaded(game_name, None);
         let owner = host.next_source();
         host.label_source(owner, &format!("wyvrn: {game_name}"));
         self.owner = Some(owner);
@@ -2856,7 +2951,9 @@ impl WyvrnAdapter {
         self.cooldown_accum_secs = 0.0;
         self.last_tick = None;
         self.haptics.stop_all();
-        self.active_game = None;
+        if let Some(prev) = self.active_game.take() {
+            self.catalog.evict_lazy(&prev);
+        }
         self.active_pid = None;
         self.last_event = None;
         host.publish("wyvrn.active_game", Value::Text(String::new()));
@@ -4287,5 +4384,110 @@ mod tests {
     fn reserved_name_rejects_space_before_extension() {
         assert!(HapticCatalog::sanitize_archive_entry_path("Game/CON .chroma").is_err());
         assert!(HapticCatalog::sanitize_archive_entry_path("Game/LPT1 .config").is_err());
+    }
+
+    #[test]
+    fn lazy_catalog_index_loads_and_evicts_active_game_on_demand() {
+        let dir = std::env::temp_dir().join(format!("neuron_wyvrn_lazy_{}", std::process::id()));
+        let game_dir = dir.join("Marvel Rivals");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&game_dir).unwrap();
+        std::fs::write(
+            game_dir.join("WYVRN.config"),
+            r#"{ "ExternalCommands": [{ "External_Command_ID": "Start", "Chroma_Events": [{ "Chroma_Effect": "Idle_Keyboard", "Idle": "set" }] }] }"#,
+        )
+        .unwrap();
+        let kb = solid_kb(Rgb(255, 0, 128), 1, 0.1);
+        std::fs::write(game_dir.join("Idle_Keyboard.chroma"), kb.encode()).unwrap();
+
+        let catalog = HapticCatalog::index_from_dir_cancellable(&dir, None).unwrap();
+        assert_eq!(catalog.available_game_count(), 1);
+        assert!(catalog.games.is_empty(), "lazy index must not eagerly load games into RAM");
+
+        let mut kernel = Kernel::new();
+        kernel.declare(SurfaceInfo::grid("kb", "KB", SurfaceKind::Keyboard, 6, 22));
+        let t0 = Instant::now();
+        let mut adapter = WyvrnAdapter::new(catalog);
+        adapter.handle_wire_line("v1;load;Marvel Rivals;1234", &mut kernel, t0);
+        assert_eq!(kernel.resolve("kb", t0).unwrap()[0], Some(Rgb(255, 0, 128)));
+
+        adapter.unload_game(&mut kernel);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires extracted official Razer hapticFolders at /tmp/hapticFolders_extracted/hapticFolders"]
+    fn official_razer_catalog_and_marvel_rivals_real_world_validation() {
+        let root = Path::new("/tmp/hapticFolders_extracted/hapticFolders");
+        assert!(root.is_dir(), "missing official catalog at {}", root.display());
+
+        let t_idx = Instant::now();
+        let mut catalog = HapticCatalog::index_from_dir_cancellable(root, None).unwrap();
+        let idx_ms = t_idx.elapsed().as_millis();
+        assert!(
+            catalog.available_game_count() >= 260,
+            "expected >= 260 games indexed, got {}",
+            catalog.available_game_count()
+        );
+        assert!(
+            catalog.games.is_empty(),
+            "lazy index must keep idle loaded game map empty"
+        );
+
+        // Load Marvel Rivals on demand — the largest game in the entire official catalog!
+        let t_mr = Instant::now();
+        assert!(catalog.ensure_game_loaded("Marvel Rivals", None));
+        let mr_ms = t_mr.elapsed().as_millis();
+        let mr = catalog.game("Marvel Rivals").expect("Marvel Rivals loaded");
+        assert_eq!(mr.config.external_commands.len(), 1150);
+        assert_eq!(
+            mr.chroma_assets.len(),
+            5086,
+            "every single one of Marvel Rivals' 5,086 .chroma files must load!"
+        );
+        assert_eq!(
+            mr.haps_assets.len(),
+            1207,
+            "every single one of Marvel Rivals' 1,207 .haps files must load!"
+        );
+
+        // Drive real Marvel Rivals Start / PlayerDie / AdamWarlock events through WyvrnAdapter!
+        let mut kernel = Kernel::new();
+        kernel.declare(SurfaceInfo::grid("kb", "KB", SurfaceKind::Keyboard, 6, 22));
+        kernel.declare(SurfaceInfo::grid("mouse", "Mouse", SurfaceKind::Mouse, 9, 7));
+        kernel.declare(SurfaceInfo::grid("strip", "OpenRGB Strip", SurfaceKind::Generic, 1, 10));
+        let t0 = Instant::now();
+        let mut adapter = WyvrnAdapter::new(catalog);
+        adapter.handle_wire_line("v1;load;Marvel Rivals;7777", &mut kernel, t0);
+        assert!(adapter.has_lighting_claims(), "Marvel Rivals Start must paint surfaces");
+        assert!(kernel.resolve("kb", t0).is_some());
+        assert!(kernel.resolve("strip", t0).is_some());
+
+        let t1 = t0 + Duration::from_millis(33);
+        adapter.handle_wire_line(r#"v1;play;PlayerDie;{"name":"Marvel Rivals","pid":7777}"#, &mut kernel, t1);
+        adapter.tick(&mut kernel, t1);
+        let head = adapter.sample_haptics(HapticTarget::Head, t1);
+        let body = adapter.sample_body_haptics(t1);
+        assert!(
+            head.left.amplitude > 0.0 || head.left.transient > 0.0 || body.left.amplitude > 0.0 || body.left.transient > 0.0,
+            "PlayerDie must produce live Sensa/body haptic output"
+        );
+        assert!(
+            head.left.frequency_hz >= 40.0 && head.left.frequency_hz <= 300.0,
+            "PlayerDie v6 normalized pitch must scale to real Hz via frequency_range, got {}",
+            head.left.frequency_hz
+        );
+
+        adapter.handle_wire_line(
+            r#"v1;play;AdamWarlock_AvatarLifeStream_Off;{"name":"Marvel Rivals","pid":7777}"#,
+            &mut kernel,
+            t1 + Duration::from_millis(33),
+        );
+        adapter.tick(&mut kernel, t1 + Duration::from_millis(66));
+        adapter.unload_game(&mut kernel);
+        assert!(!adapter.has_lighting_claims());
+        eprintln!(
+            "REAL MARVEL RIVALS PASS: index={idx_ms}ms, load={mr_ms}ms, 1150 cmds, 5086 chroma, 1207 haps, haptics={head:?}"
+        );
     }
 }

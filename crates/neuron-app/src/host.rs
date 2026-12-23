@@ -1067,14 +1067,14 @@ impl WyvrnPump {
                 if stop_flag.load(Ordering::Relaxed) {
                     return;
                 }
-                if let Ok(loaded) = HapticCatalog::load_from_dir_cancellable(&dir, Some(&stop_flag)) {
+                if let Ok(loaded) = HapticCatalog::index_from_dir_cancellable(&dir, Some(&stop_flag)) {
                     catalog.merge_overlay(loaded);
                 }
             }
             if !stop_flag.load(Ordering::Relaxed) {
                 if let Some(appdata) = std::env::var_os("APPDATA") {
                     let user_wyvrn = std::path::PathBuf::from(appdata).join("neuron").join("wyvrn");
-                    if let Ok(overlay) = HapticCatalog::load_from_dir_cancellable(&user_wyvrn, Some(&stop_flag)) {
+                    if let Ok(overlay) = HapticCatalog::index_from_dir_cancellable(&user_wyvrn, Some(&stop_flag)) {
                         catalog.merge_overlay(overlay);
                     }
                 }

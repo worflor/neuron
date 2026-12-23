@@ -134,7 +134,7 @@ impl HapticTarget {
             "arm" => Some(Self::Arm),
             "head" => Some(Self::Head),
             "chest" => Some(Self::Chest),
-            "waist" => Some(Self::Waist),
+            "waist" | "wasit" => Some(Self::Waist),
             "leg" => Some(Self::Leg),
             "upper_arm" | "upperarm" => Some(Self::UpperArm),
             "lower_arm" | "lowerarm" => Some(Self::LowerArm),
@@ -312,13 +312,13 @@ pub struct HapsFile {
     pub m_time_unit: Option<i32>,
     #[serde(default)]
     pub m_length_unit: Option<i32>,
-    #[serde(default = "default_one")]
+    #[serde(default = "default_one", alias = "gain")]
     pub m_gain: f32,
-    #[serde(default)]
+    #[serde(default, alias = "vibration")]
     pub m_vibration: HapsPerception,
-    #[serde(default)]
+    #[serde(default, alias = "texture")]
     pub m_texture: HapsPerception,
-    #[serde(default)]
+    #[serde(default, alias = "stiffness")]
     pub m_stiffness: HapsPerception,
 }
 
@@ -326,48 +326,77 @@ fn default_one() -> f32 {
     1.0
 }
 
+fn de_bool_or_i32<'de, D>(de: D) -> Result<i32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(de)?;
+    Ok(match v {
+        serde_json::Value::Bool(b) => i32::from(b),
+        serde_json::Value::Number(n) => n.as_i64().unwrap_or(0) as i32,
+        _ => 0,
+    })
+}
+
+/// Interhaptics v6 frequency range mapping normalized pitch `[0.0..=1.0]` to Hz.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub struct HapsFreqRange {
+    #[serde(default)]
+    pub min: f32,
+    #[serde(default)]
+    pub max: f32,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct HapsPerception {
-    #[serde(default = "default_one")]
+    #[serde(default = "default_one", alias = "gain")]
     pub m_gain: f32,
-    #[serde(default)]
+    #[serde(default, alias = "loop", deserialize_with = "de_bool_or_i32")]
     pub m_loop: i32,
-    #[serde(default = "default_one")]
+    #[serde(default = "default_one", alias = "maximum")]
     pub m_maximum: f32,
     #[serde(rename = "m_signalEvaluationMethod", default)]
     pub m_signal_evaluation_method: i32,
     #[serde(default)]
+    pub frequency_range: Option<HapsFreqRange>,
+    #[serde(default, alias = "melodies")]
     pub m_melodies: Vec<HapsMelody>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct HapsMelody {
-    #[serde(default = "default_one")]
+    #[serde(default = "default_one", alias = "gain")]
     pub m_gain: f32,
-    #[serde(default)]
+    #[serde(default, alias = "mute", deserialize_with = "de_bool_or_i32")]
     pub m_mute: i32,
-    #[serde(default)]
+    #[serde(default, alias = "notes")]
     pub m_notes: Vec<HapsNote>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct HapsNote {
-    #[serde(default = "default_one")]
+    #[serde(default = "default_one", alias = "gain")]
     pub m_gain: f32,
-    #[serde(default)]
+    #[serde(default, alias = "length")]
     pub m_length: f32,
-    #[serde(default)]
+    #[serde(default, alias = "priority")]
     pub m_priority: i32,
-    #[serde(rename = "m_startingPoint", default)]
+    #[serde(rename = "m_startingPoint", default, alias = "position")]
     pub m_starting_point: f32,
     #[serde(rename = "m_hapticEffect", default)]
     pub m_haptic_effect: HapsEffect,
+    /// Interhaptics v6 inline amplitude curve (promoted into `m_haptic_effect` during parse).
+    #[serde(default, skip_serializing)]
+    amplitude: Option<HapsCurve>,
+    /// Interhaptics v6 inline pitch curve (promoted into `m_haptic_effect` during parse).
+    #[serde(default, skip_serializing)]
+    pitch: Option<HapsCurve>,
 }
 
 /// Either a transient (`m_type` present) or continuous effect (amplitude/frequency curves).
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct HapsEffect {
-    #[serde(default)]
+    #[serde(default, alias = "type")]
     pub m_type: Option<i32>,
     #[serde(rename = "m_amplitudeModulation", default)]
     pub m_amplitude_modulation: Option<HapsCurve>,
@@ -379,17 +408,17 @@ pub struct HapsEffect {
 pub struct HapsCurve {
     #[serde(rename = "m_extrapolationStrategy", default)]
     pub m_extrapolation_strategy: i32,
-    #[serde(default)]
+    #[serde(default, alias = "keyframes")]
     pub m_keyframes: Vec<HapsKeyframe>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct HapsKeyframe {
-    #[serde(default)]
+    #[serde(default, alias = "position")]
     pub m_time: f32,
-    #[serde(default)]
+    #[serde(default, alias = "value")]
     pub m_value: f32,
-    #[serde(rename = "m_inSlope", default)]
+    #[serde(rename = "m_inSlope", default, alias = "slope")]
     pub m_in_slope: Option<f32>,
     #[serde(rename = "m_outSlope", default)]
     pub m_out_slope: Option<f32>,
@@ -482,6 +511,16 @@ impl HapsFile {
                 m.m_notes.truncate(allow);
                 total_notes_left = total_notes_left.saturating_sub(m.m_notes.len());
                 for n in &mut m.m_notes {
+                    if n.m_haptic_effect.m_amplitude_modulation.is_none() {
+                        if let Some(c) = n.amplitude.take() {
+                            n.m_haptic_effect.m_amplitude_modulation = Some(c);
+                        }
+                    }
+                    if n.m_haptic_effect.m_frequency_modulation.is_none() {
+                        if let Some(c) = n.pitch.take() {
+                            n.m_haptic_effect.m_frequency_modulation = Some(c);
+                        }
+                    }
                     if let Some(c) = &mut n.m_haptic_effect.m_amplitude_modulation {
                         c.m_keyframes.truncate(MAX_HAPS_KEYFRAMES);
                         c.m_keyframes.sort_by(|a, b| a.m_time.total_cmp(&b.m_time));
@@ -576,7 +615,13 @@ fn evaluate_perception(p: &HapsPerception, t: f32) -> (f32, f32, f32) {
                 let weighted_amp = (amp.max(0.0) * gain).min(max_cap);
                 amp_sum += weighted_amp;
                 if let Some(fc) = &note.m_haptic_effect.m_frequency_modulation {
-                    let hz = eval_curve(fc, local_t, len).clamp(0.0, 2000.0);
+                    let raw = eval_curve(fc, local_t, len);
+                    let hz = match p.frequency_range {
+                        Some(fr) if fr.max > fr.min && fr.min.is_finite() && fr.max.is_finite() => {
+                            (fr.min + raw.clamp(0.0, 1.0) * (fr.max - fr.min)).clamp(0.0, 2000.0)
+                        }
+                        _ => raw.clamp(0.0, 2000.0),
+                    };
                     if weighted_amp > 0.0 && hz > 0.0 {
                         freq_weighted += hz * weighted_amp;
                         freq_weight_total += weighted_amp;
@@ -1407,5 +1452,48 @@ mod tests {
         .unwrap();
         let s = haps.evaluate(0.1);
         assert!(s.amplitude.is_finite() && s.amplitude == 0.0, "expected exact 0.0, got {s:?}");
+    }
+
+    #[test]
+    fn parses_interhaptics_v6_haps_with_frequency_range_and_wasit_typo() {
+        assert_eq!(HapticTarget::from_name("Wasit"), Some(HapticTarget::Waist));
+        let v6 = HapsFile::parse_json(
+            r#"{
+              "description": "",
+              "gain": 1.0,
+              "version": "6",
+              "vibration": {
+                "frequency_range": { "min": 0.0, "max": 1000.0 },
+                "gain": 1.0,
+                "loop": false,
+                "melodies": [{
+                  "gain": 1.0,
+                  "mute": false,
+                  "notes": [{
+                    "position": 0.0,
+                    "length": 1.0,
+                    "m_gain": 1.0,
+                    "amplitude": {
+                      "keyframes": [
+                        { "position": 0.0, "value": 0.5 },
+                        { "position": 1.0, "value": 0.5 }
+                      ]
+                    },
+                    "pitch": {
+                      "keyframes": [
+                        { "position": 0.0, "value": 0.065 },
+                        { "position": 1.0, "value": 0.18 }
+                      ]
+                    }
+                  }]
+                }]
+              }
+            }"#,
+        )
+        .unwrap();
+        assert!((v6.duration_secs() - 1.0).abs() < 1e-4);
+        let sample = v6.evaluate(0.0);
+        assert!((sample.amplitude - 0.5).abs() < 1e-3, "got {sample:?}");
+        assert!((sample.frequency_hz - 65.0).abs() < 1.0, "expected ~65 Hz, got {sample:?}");
     }
 }
