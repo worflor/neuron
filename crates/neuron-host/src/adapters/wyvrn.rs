@@ -4520,6 +4520,7 @@ mod tests {
         kernel.declare(SurfaceInfo::grid("kb", "KB", SurfaceKind::Keyboard, 6, 22));
         let t0 = Instant::now();
         let mut adapter = WyvrnAdapter::new(catalog);
+        adapter.set_pid_alive_probe(|_| true);
         adapter.handle_wire_line("v1;load;PidGame;100", &mut kernel, t0);
         assert!(!adapter.has_lighting_claims(), "game with no Start lighting has zero lighting claims");
 
