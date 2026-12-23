@@ -312,21 +312,24 @@ impl EventRingReader {
             return Vec::new();
         }
 
-        // Walk backward `count` steps from `counter` skipping 0, then reverse into chronological order.
-        let mut seqs = Vec::with_capacity(count);
+        // Walk backward `count` steps from `counter` skipping 0 into a stack buffer (no heap alloc).
+        let mut seq_buf = [0u32; RING_SLOT_COUNT];
+        let mut seq_len = 0usize;
         let mut cur = counter;
-        for _ in 0..count {
+        for _ in 0..count.min(RING_SLOT_COUNT) {
             if cur == 0 {
                 break;
             }
-            seqs.push(cur);
+            seq_buf[seq_len] = cur;
+            seq_len += 1;
             cur = if cur == 1 { u32::MAX } else { cur - 1 };
         }
+        let seqs = &mut seq_buf[..seq_len];
         seqs.reverse();
 
-        let mut out = Vec::with_capacity(seqs.len());
+        let mut out = Vec::with_capacity(seq_len);
         let mut last_committed = prev;
-        for seq in seqs {
+        for &seq in &*seqs {
             match read_slot(seq) {
                 SlotRead::Ok(record) => {
                     if !record.is_empty() {
@@ -1309,16 +1312,18 @@ impl WyvrnConfig {
     /// -> `FallbackCommands`.
     pub fn resolve<'a>(&'a self, event_id: &str) -> Option<&'a WyvrnCommandSpec> {
         let mut current = event_id;
-        let mut visited: HashSet<String> = HashSet::new();
-        for _ in 0..16 {
-            let key = current.to_ascii_lowercase();
-            if !visited.insert(key.clone()) {
-                break;
-            }
-            if let Some(next) = self.aliases.get(&key) {
-                current = next.as_str();
-            } else {
-                break;
+        if !self.aliases.is_empty() {
+            let mut visited: HashSet<String> = HashSet::new();
+            for _ in 0..16 {
+                let key = current.to_ascii_lowercase();
+                if let Some(next) = self.aliases.get(&key) {
+                    if !visited.insert(key) {
+                        break;
+                    }
+                    current = next.as_str();
+                } else {
+                    break;
+                }
             }
         }
         let lower = current.to_ascii_lowercase();
@@ -2997,11 +3002,16 @@ impl WyvrnAdapter {
             } => {
                 let req_pid = (*pid).filter(|&p| p != 0);
                 if let Some(g) = game_name.as_deref().filter(|s| !s.trim().is_empty()) {
-                    if self
+                    let same_game = self
                         .active_game
                         .as_deref()
-                        .is_none_or(|cur| !cur.eq_ignore_ascii_case(g))
-                    {
+                        .is_some_and(|cur| cur.eq_ignore_ascii_case(g));
+                    if !same_game {
+                        if let (Some(cur_pid), Some(p)) = (self.active_pid, req_pid) {
+                            if cur_pid != p {
+                                return;
+                            }
+                        }
                         self.load_game(g, *pid, host, now, now_secs);
                     } else if let (Some(cur_pid), Some(p)) = (self.active_pid, req_pid) {
                         if cur_pid != p {
@@ -3769,22 +3779,24 @@ impl WyvrnAdapter {
         cat: ChromaCategory,
         surface: &SurfaceInfo,
     ) -> Option<(Vec<Option<Rgb>>, bool)> {
-        let (_, current, has_hotkeys, is_projected) = self.resolve_surface_source(cat);
-        if current.is_none() && !has_hotkeys {
-            return None;
-        }
-
         let (dst_rows, dst_cols) = surface
             .grid
             .map_or((1, surface.leds), |g| (g.rows, g.cols));
         let total_cells = dst_rows.checked_mul(dst_cols)?;
 
+        // Take reusable scratch buffers before borrowing `self` via `resolve_surface_source`.
+        let mut scratch_rgb = std::mem::take(&mut self.scratch_rgb);
+        let mut scratch_from = std::mem::take(&mut self.scratch_from);
+        let (st, current, has_hotkeys, is_projected) = self.resolve_surface_source(cat);
+        if current.is_none() && !has_hotkeys {
+            self.scratch_rgb = scratch_rgb;
+            self.scratch_from = scratch_from;
+            return None;
+        }
+
         // When only hotkeys are active (no base animation), keep non-hotkey keys transparent
         // (`None`) so Neuron's user lighting shines through underneath.
         let mut grid: Vec<Option<Rgb>> = if current.is_some() {
-            let mut scratch_rgb = std::mem::take(&mut self.scratch_rgb);
-            let mut scratch_from = std::mem::take(&mut self.scratch_from);
-            let (st, current, has_hotkeys, _) = self.resolve_surface_source(cat);
             let out_grid = if let Some(playing) = current {
                 playing.anim.sample_projected_into(
                     playing.elapsed_secs,
@@ -3819,12 +3831,12 @@ impl WyvrnAdapter {
             } else {
                 vec![None; total_cells]
             };
-            self.scratch_rgb = scratch_rgb;
-            self.scratch_from = scratch_from;
             out_grid
         } else {
             vec![None; total_cells]
         };
+        self.scratch_rgb = scratch_rgb;
+        self.scratch_from = scratch_from;
 
         // Overlay keyboard hotkeys mapped cleanly from 6×22 to 6×22, 8×24 (+1,+1), or compact grids.
         if has_hotkeys {

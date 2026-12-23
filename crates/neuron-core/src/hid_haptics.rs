@@ -108,9 +108,10 @@ impl Motors {
                                 && v.Anonymous.NotRange.Usage == MAGNITUDE
                                 && v.ReportCount > 0
                                 && v.BitSize == 8
+                                && v.LogicalMax > 0
                                 && v.LogicalMax <= 255
                         })
-                        .map(|v| (usize::from(v.ReportCount), v.LogicalMax.max(1), v.ReportID))
+                        .map(|v| (usize::from(v.ReportCount), v.LogicalMax, v.ReportID))
                 })
                 .flatten();
             let transport = if mag.is_some() { crate::transport::open_path(path).ok() } else { None };

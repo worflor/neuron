@@ -914,7 +914,7 @@ pub mod server {
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows_sys::Win32::System::Memory::{
         CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
-        FILE_MAP_WRITE, PAGE_READWRITE,
+        FILE_MAP_READ, FILE_MAP_WRITE, PAGE_READWRITE,
     };
     use windows_sys::Win32::System::SystemInformation::GetTickCount64;
     use windows_sys::Win32::System::Threading::{
@@ -990,6 +990,12 @@ pub mod server {
         view: *mut u8,
         size: usize,
     }
+
+    // SAFETY: The kernel file mapping handle and page view are process-wide OS objects; reads
+    // and writes go through raw volatile/atomic operations without forming shared Rust references.
+    unsafe impl Send for MappedSection {}
+    // SAFETY: See `Send` impl above.
+    unsafe impl Sync for MappedSection {}
 
     impl Drop for MappedSection {
         fn drop(&mut self) {
@@ -1068,7 +1074,7 @@ pub mod server {
     pub fn seeded_sections_present() -> bool {
         for (guid, _) in super::sections() {
             let name = wide(&format!("Global\\{{{guid}}}"));
-            let mapping = unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, name.as_ptr()) };
+            let mapping = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr()) };
             if mapping.is_null() {
                 return false;
             }
@@ -1103,7 +1109,7 @@ pub mod server {
     /// In `open` (read-alongside) mode it instead attaches to a live server's
     /// objects; then it creates nothing and `_sa` is `None`.
     pub struct ShmServer {
-        sections: Vec<MappedSection>,
+        sections: Vec<Arc<MappedSection>>,
         handles: Vec<SendHandle>, // events + mutexes we created (kept alive)
         _sa: Option<EveryoneSa>,
         mask: Option<MaskGuard>, // the arbitration mask (create-mode only)
@@ -1153,9 +1159,9 @@ pub mod server {
                             unsafe { CloseHandle(mapping) };
                             return Err(io::Error::last_os_error().into());
                         }
-                        sections.push(MappedSection {
+                        sections.push(Arc::new(MappedSection {
                             guid: o.guid, mapping, view: view.Value.cast::<u8>(), size,
-                        });
+                        }));
                     }
                     Kind::Event => {
                         let h = unsafe { CreateEventW(sa.ptr(), 1, 0, name.as_ptr()) };
@@ -1177,14 +1183,11 @@ pub mod server {
             // the objects exist so the game's opens resolve to our own server-created
             // handles; the arbiter writes the grant into these two control sections.
             let find_sec = |guid: &str| {
-                sections
-                    .iter()
-                    .find(|s| s.guid == guid)
-                    .map_or((0, 0), |s| (s.view as usize, s.size))
+                sections.iter().find(|s| s.guid == guid).map(Arc::clone)
             };
             let appreg = find_sec(APP_REGISTRY);
             let sessinfo = find_sec(SESSION_INFO);
-            let keyboard = device_section(0x01).map_or((0, 0), find_sec);
+            let keyboard = device_section(0x01).and_then(find_sec);
             // `wear_mask` can decline (`None`) if another thread in THIS process won the
             // `mask_worn()` race above and already claimed the single in-process arbiter slot
             // (see `claim_mask_slot`) — the same "a live server owns arbitration" signal as the
@@ -1223,9 +1226,9 @@ pub mod server {
                         unsafe { CloseHandle(mapping) };
                         continue;
                     }
-                    sections.push(MappedSection {
+                    sections.push(Arc::new(MappedSection {
                         guid: o.guid, mapping, view: view.Value.cast::<u8>(), size,
-                    });
+                    }));
                 }
             }
             if sections.is_empty() {
@@ -1675,8 +1678,9 @@ pub mod server {
     }
     impl Drop for MaskGuard {
         fn drop(&mut self) {
-            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
             if let Some(t) = self.thread.take() {
+                t.thread().unpark();
                 crate::worker::join_bounded(t, MASK_GUARD_DROP_DEADLINE, "chroma-arbiter");
             }
             self.held.clear();
@@ -1693,9 +1697,9 @@ pub mod server {
     /// start. Partial masks must never be reported as native Chroma service.
     fn wear_mask(
         sa: &EveryoneSa,
-        appreg: (usize, usize),
-        sessinfo: (usize, usize),
-        keyboard: (usize, usize),
+        appreg: Option<Arc<MappedSection>>,
+        sessinfo: Option<Arc<MappedSection>>,
+        keyboard: Option<Arc<MappedSection>>,
     ) -> Result<MaskGuard, CreateError> {
         if !claim_mask_slot() {
             return Err(CreateError::AlreadyServing);
@@ -1788,15 +1792,15 @@ pub mod server {
     /// immediate and a bounded idle fallback covers missed/transient SDK events. Re-activation
     /// happens only on a relaunch (a new PID appears after the old one dies).
     fn arbiter_loop(
-        appreg: (usize, usize),
-        sessinfo: (usize, usize),
-        _keyboard: (usize, usize),
+        appreg: Option<Arc<MappedSection>>,
+        sessinfo: Option<Arc<MappedSection>>,
+        _keyboard: Option<Arc<MappedSection>>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         use std::sync::atomic::Ordering;
         let mut activated: Option<u32> = None; // the PID we've activated
         let mut discovery = ClientDiscovery::armed(std::time::Instant::now());
-        while !stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Acquire) {
             if let Some(pid) = activated {
                 // Activated: the only ongoing work is a cheap liveness check. A dead PID
                 // (game closed) → drop it so a relaunch is picked up. Nothing is re-poked.
@@ -1811,15 +1815,17 @@ pub mod server {
                 if discovery.scan_due(now, client_transport_present()) {
                     discovery.note_scan(now);
                     if let Some(pid) = find_chroma_client(&stop) {
-                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        if stop.load(std::sync::atomic::Ordering::Acquire) {
                             break;
                         }
-                        unsafe { activate_once(appreg, sessinfo, pid, pid_session(pid)) };
+                        let appreg_ref = appreg.as_ref().map_or((0, 0), |s| (s.view as usize, s.size));
+                        let sessinfo_ref = sessinfo.as_ref().map_or((0, 0), |s| (s.view as usize, s.size));
+                        unsafe { activate_once(appreg_ref, sessinfo_ref, pid, pid_session(pid)) };
                         activated = Some(pid);
                     }
                 }
             }
-            std::thread::sleep(ARBITER_TICK);
+            std::thread::park_timeout(ARBITER_TICK);
         }
     }
 
@@ -2103,7 +2109,7 @@ pub mod server {
         let mut found = None;
         if unsafe { Process32FirstW(snap, &raw mut pe) } != 0 {
             loop {
-                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if stop.load(std::sync::atomic::Ordering::Acquire) {
                     break;
                 }
                 let pid = pe.th32ProcessID;
@@ -2228,6 +2234,9 @@ pub mod server {
         /// Cached live client PID and its native registration tick, when available.
         client: Option<(u32, Option<u64>)>,
         last_present_check: Option<Instant>,
+        /// Most recently observed ring head (`frame_head`) and cached decoded frame.
+        last_head: Option<u32>,
+        last_frame: Option<DeviceFrame>,
         /// Most recently observed frame tick and last confirmed advance for this class.
         last_ts: Option<u64>,
         last_ts_change: Option<Instant>,
@@ -2268,6 +2277,8 @@ pub mod server {
                 painted: vec![None; leds],
                 client: None,
                 last_present_check: None,
+                last_head: None,
+                last_frame: None,
                 last_ts: None,
                 last_ts_change: None,
                 born: Instant::now(),
@@ -2298,8 +2309,18 @@ pub mod server {
                 self.last_present_check = Some(now);
             }
 
-            let frame = DeviceClass::from_bit(self.device_type)
-                .and_then(|class| self.server.device_frame(class));
+            let frame = DeviceClass::from_bit(self.device_type).and_then(|class| {
+                let head = self.server.frame_head(self.device_type);
+                if head.is_some() && head == self.last_head {
+                    return self.last_frame.clone();
+                }
+                let fresh = self.server.device_frame(class);
+                if head.is_none() || fresh.is_some() {
+                    self.last_head = head;
+                    self.last_frame = fresh.clone();
+                }
+                fresh
+            });
             let mut allowed = None;
             if let Some(frame) = frame {
                 let previous = self.last_ts.replace(frame.tick_ms);
@@ -2368,6 +2389,8 @@ pub mod server {
                 client: self.client,
                 last_present_check: self.last_present_check,
                 painted: self.painted.clone(),
+                last_head: self.last_head,
+                last_frame: self.last_frame.clone(),
                 last_ts: self.last_ts,
                 last_ts_change: self.last_ts_change,
                 born: self.born,
@@ -2463,12 +2486,12 @@ pub mod server {
             let reader_view = unsafe { MapViewOfFile(reader_mapping, FILE_MAP_WRITE, 0, 0, bytes.len()) };
             assert!(!reader_view.Value.is_null(), "read-alongside client maps section");
             let server = ShmServer {
-                sections: vec![MappedSection {
+                sections: vec![Arc::new(MappedSection {
                     guid: super::super::device_section(0x01).expect("keyboard section"),
                     mapping: reader_mapping,
                     view: reader_view.Value.cast::<u8>(),
                     size: bytes.len(),
-                }],
+                })],
                 handles: Vec::new(),
                 _sa: None,
                 mask: None,

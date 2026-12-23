@@ -504,14 +504,22 @@ impl Scene {
             if let Some(open) = self.open.as_mut() {
                 let back = accumulate(open, frame, self.cfg.affect, self.cfg.baseline_eps);
                 if back && open.frames > 2 {
-                    self.prev = Some(frame.to_vec());
+                    if let Some(prev) = self.prev.as_mut().filter(|p| p.len() == frame.len()) {
+                        prev.copy_from_slice(frame);
+                    } else {
+                        self.prev = Some(frame.to_vec());
+                    }
                     self.close(t_ms, out);
                     self.tick(t_ms, out);
                     return;
                 }
             }
         }
-        self.prev = Some(frame.to_vec());
+        if let Some(prev) = self.prev.as_mut().filter(|p| p.len() == frame.len()) {
+            prev.copy_from_slice(frame);
+        } else {
+            self.prev = Some(frame.to_vec());
+        }
         self.tick(t_ms, out);
     }
 

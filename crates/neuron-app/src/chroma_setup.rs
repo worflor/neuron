@@ -17,7 +17,7 @@ mod live {
         CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
     };
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_FAILED};
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
@@ -149,19 +149,24 @@ mod live {
         let outcome = if launched == 0 || launch.hProcess.is_null() {
             Err(format!("Windows elevation failed: {}", std::io::Error::last_os_error()))
         } else {
+            const ELEVATION_WAIT_MS: u32 = 120_000;
+            const WAIT_TIMEOUT_CODE: u32 = 0x0000_0102;
             // SAFETY: hProcess is owned by this worker because SEE_MASK_NOCLOSEPROCESS succeeded.
-            let waited = unsafe { WaitForSingleObject(launch.hProcess, INFINITE) };
+            let waited = unsafe { WaitForSingleObject(launch.hProcess, ELEVATION_WAIT_MS) };
             let mut code = 1u32;
             // SAFETY: code is writable and hProcess remains open until the query completes.
-            let queried = if waited == WAIT_FAILED {
+            let queried = if waited == WAIT_FAILED || waited == WAIT_TIMEOUT_CODE {
                 0
             } else {
                 unsafe { GetExitCodeProcess(launch.hProcess, &raw mut code) }
             };
-            let query_error = (queried == 0).then(std::io::Error::last_os_error);
+            let query_error = (waited != WAIT_TIMEOUT_CODE && queried == 0)
+                .then(std::io::Error::last_os_error);
             // SAFETY: balances the process handle returned by ShellExecuteExW.
             unsafe { CloseHandle(launch.hProcess) };
-            if let Some(error) = query_error {
+            if waited == WAIT_TIMEOUT_CODE {
+                Err("broker setup timed out waiting for elevated installer".into())
+            } else if let Some(error) = query_error {
                 Err(format!("cannot read broker setup result: {error}"))
             } else if code != 0 {
                 Err(format!("broker setup failed with exit code {code}"))

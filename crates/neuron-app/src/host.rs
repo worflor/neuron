@@ -218,7 +218,7 @@ impl ObsFollower {
 
 impl Drop for ObsFollower {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -375,7 +375,7 @@ impl HostEventsListener {
 
 impl Drop for HostEventsListener {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -1072,14 +1072,14 @@ impl WyvrnPump {
             // checking `stop_flag` between directories so teardown never stalls.
             let mut catalog = HapticCatalog::new();
             for dir in HapticCatalog::default_windows_dirs() {
-                if stop_flag.load(Ordering::Relaxed) {
+                if stop_flag.load(Ordering::Acquire) {
                     return;
                 }
                 if let Ok(loaded) = HapticCatalog::index_from_dir_cancellable(&dir, Some(&stop_flag)) {
                     catalog.merge_overlay(loaded);
                 }
             }
-            if !stop_flag.load(Ordering::Relaxed) {
+            if !stop_flag.load(Ordering::Acquire) {
                 if let Some(appdata) = std::env::var_os("APPDATA") {
                     let user_wyvrn = std::path::PathBuf::from(appdata).join("neuron").join("wyvrn");
                     if let Ok(overlay) = HapticCatalog::index_from_dir_cancellable(&user_wyvrn, Some(&stop_flag)) {
@@ -1100,11 +1100,11 @@ impl WyvrnPump {
             let mut wb_devs = neuron::haptics::wideband_devices();
             let mut pads = neuron::haptics::devices();
 
-            while !stop_flag.load(Ordering::Relaxed) {
+            while !stop_flag.load(Ordering::Acquire) {
                 let now = Instant::now();
                 let now_secs = now.saturating_duration_since(pump_origin).as_secs_f64();
                 for rec in server.poll_wyvrn_events(&mut reader) {
-                    if stop_flag.load(Ordering::Relaxed) {
+                    if stop_flag.load(Ordering::Acquire) {
                         break;
                     }
                     adapter.handle_wire_line(&rec, &mut host, now);
@@ -1144,11 +1144,11 @@ impl WyvrnPump {
                     }
                 }
 
-                wyvrn_owner.store(adapter.owner().map_or(0, |o| o.0), Ordering::Relaxed);
+                wyvrn_owner.store(adapter.owner().map_or(0, |o| o.0), Ordering::Release);
                 let is_active = adapter.active_game().is_some();
                 if is_active {
                     adapter.tick(&mut host, now);
-                    wyvrn_active.store(adapter.has_lighting_claims(), Ordering::Relaxed);
+                    wyvrn_active.store(adapter.has_lighting_claims(), Ordering::Release);
                     if neuron::writes::writes_paused() {
                         if !active_wb.is_empty() {
                             wb_gamut.reset();
@@ -1239,7 +1239,7 @@ impl WyvrnPump {
                     }
                     }
                 } else {
-                    wyvrn_active.store(false, Ordering::Relaxed);
+                    wyvrn_active.store(false, Ordering::Release);
                     // Game unloaded or crashed — reset gamut state and zero all previously driven motors.
                     if !active_wb.is_empty() {
                         wb_gamut.reset();
@@ -1258,8 +1258,8 @@ impl WyvrnPump {
             }
 
             // Clean teardown: release arbiter layers and zero any active motors.
-            wyvrn_active.store(false, Ordering::Relaxed);
-            wyvrn_owner.store(0, Ordering::Relaxed);
+            wyvrn_active.store(false, Ordering::Release);
+            wyvrn_owner.store(0, Ordering::Release);
             adapter.unload_game(&mut host);
             for dev in active_wb.drain() {
                 let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
@@ -1276,7 +1276,7 @@ impl WyvrnPump {
 #[cfg(windows)]
 impl Drop for WyvrnPump {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(j) = self.join.take() {
             if neuron_host::worker::join_bounded(j, Duration::from_millis(500), "neuron-wyvrn").is_none() {
                 // Fail-safe: if the pump thread timed out (e.g. stalled HID write), stop all motors.
@@ -1453,7 +1453,7 @@ fn refresh_chroma_shm(s: &mut HostState, now: Instant) {
     // even while the game is the thing actually on screen. Detecting the PID transition below and
     // raising the existing layers gives the newly active game the band's newest
     // seq, so "whoever most recently became active sits on top" holds the way a user expects.
-    let wyvrn_owns = shm.wyvrn_active.load(Ordering::Relaxed);
+    let wyvrn_owns = shm.wyvrn_active.load(Ordering::Acquire);
     let activated = !wyvrn_owns && shm_game_activated(shm.last_shm_game_pid, current_pid);
     if wyvrn_owns {
         // Clear cached PID while WYVRN owns lighting so a concurrent SHM game re-promotes cleanly

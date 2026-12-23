@@ -108,7 +108,10 @@ pub fn pulse(device: &str, rumble: Rumble, ms: u64) -> bool {
 
 /// Play a pattern on `device`: each step holds its strengths for its duration, then the motors
 /// stop. Runs on its own thread; a newer pulse or pattern supersedes it mid-way.
-pub fn play(device: &str, steps: Vec<(Rumble, u64)>) -> bool {
+const MAX_PULSE_STEPS: usize = 256;
+
+pub fn play(device: &str, mut steps: Vec<(Rumble, u64)>) -> bool {
+    steps.truncate(MAX_PULSE_STEPS);
     let Some((first, _)) = steps.first() else { return false };
     let generation = bump(device);
     if !set(device, *first) {
@@ -157,7 +160,7 @@ pub fn devices() -> Vec<String> {
     let mut out: Vec<String> = crate::analog::sticks().into_iter().map(|(p, _)| p).collect();
     out.sort();
     out.dedup();
-    let sinks = SINKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sinks: Vec<std::sync::Arc<dyn Sink>> = SINKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     out.retain(|d| sinks.iter().any(|s| s.owns(d)));
     out
 }

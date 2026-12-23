@@ -300,11 +300,11 @@ impl Default for HapticTargeting {
 /// Top-level `.haps` JSON file (Interhaptics v5 and v6).
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct HapsFile {
-    #[serde(default)]
+    #[serde(default, alias = "version")]
     pub m_version: String,
-    #[serde(default)]
+    #[serde(default, alias = "name")]
     pub m_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "description")]
     pub m_description: Option<String>,
     #[serde(rename = "m_HDFlag", default)]
     pub m_hd_flag: Option<i32>,
@@ -539,10 +539,12 @@ impl HapsFile {
                         }
                     }
                     if let Some(c) = &mut n.m_haptic_effect.m_amplitude_modulation {
+                        c.m_keyframes.retain(|k| k.m_time.is_finite());
                         c.m_keyframes.truncate(MAX_HAPS_KEYFRAMES);
                         c.m_keyframes.sort_by(|a, b| a.m_time.total_cmp(&b.m_time));
                     }
                     if let Some(c) = &mut n.m_haptic_effect.m_frequency_modulation {
+                        c.m_keyframes.retain(|k| k.m_time.is_finite());
                         c.m_keyframes.truncate(MAX_HAPS_KEYFRAMES);
                         c.m_keyframes.sort_by(|a, b| a.m_time.total_cmp(&b.m_time));
                     }
@@ -615,7 +617,15 @@ fn evaluate_perception(p: &HapsPerception, t: f32) -> (f32, f32, f32) {
                 continue;
             }
             let local_t = t - start;
-            let gain = finite_or_zero(p_gain * m_gain * finite_or_zero(note.m_gain).max(0.0)).clamp(0.0, max_cap);
+            let n_gain = f64::from(finite_or_zero(note.m_gain).max(0.0));
+            let raw_gain = f64::from(p_gain) * f64::from(m_gain) * n_gain;
+            let gain = if raw_gain.is_infinite() && raw_gain.is_sign_positive() {
+                max_cap
+            } else if raw_gain.is_finite() {
+                (raw_gain as f32).clamp(0.0, max_cap)
+            } else {
+                0.0
+            };
             if note.m_haptic_effect.m_type.is_some() {
                 // Transient shock note (e.g., 22 ms impulse).
                 let env = 1.0 - (local_t / len).clamp(0.0, 1.0);
