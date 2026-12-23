@@ -132,7 +132,7 @@ impl Rgb {
             })
         });
         let srgb = |v: f32| -> u8 {
-            if !(v > 0.0) {
+            if v.is_nan() || v <= 0.0 {
                 return 0;
             }
             if v >= 1.0 {
@@ -1768,7 +1768,7 @@ impl<'a> Lights<'a> {
         let mut next = run_start; // deadline-pacing anchor (separate from the wall-clock phase).
         while !stop() && run_start.elapsed().as_secs_f64() < secs as f64 {
             let fps = fps().clamp(1, MAX_STREAM_FPS);
-            let dt = Duration::from_secs(1) / u32::from(fps);
+            let dt = Duration::from_secs(1) / fps;
             let frame = produce(crate::pattern::render_elapsed_time(), fps)?;
             anyhow::ensure!(frame.len() == usize::from(self.def.rows) * cols, "producer frame shape mismatch");
             if stop() { break; }
@@ -1847,7 +1847,7 @@ impl<'a> Lights<'a> {
         let mut next = run_start;
         while !stop() && run_start.elapsed().as_secs_f64() < secs as f64 {
             let fps = fps().clamp(1, MAX_STREAM_FPS);
-            let dt = Duration::from_secs(1) / u32::from(fps);
+            let dt = Duration::from_secs(1) / fps;
             let frame = produce(crate::pattern::render_elapsed_time(), fps)?;
             anyhow::ensure!(frame.len() == self.def.led_count(), "producer frame shape mismatch");
             if stop() {

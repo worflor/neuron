@@ -3149,7 +3149,7 @@ impl Flow {
             let h3_term = (ny * 2.1 + t3_tau).sin() * 0.2;
             let b2_term = (ny * 1.7 + t5_tau).sin() * 0.4;
             let row = &mut cells[y * c..(y + 1) * c];
-            for x in 0..c {
+            for (x, cell) in row.iter_mut().enumerate().take(c) {
                 let nx = if c > 1 { x as f32 * inv_c } else { 0.5 };
                 let h1 = (nx * 1.5 + ny * 0.6 + t1_tau).sin();
                 let h2 = (nx * 0.7 - ny * 1.3 + t2_tau).sin();
@@ -3158,7 +3158,7 @@ impl Flow {
                 let b1 = (nx * 1.1 - t4_tau).sin();
                 let lum = 0.5 + 0.5 * (b1 * 0.6 + b2_term);
                 let v = (0.30 + 0.70 * lum).clamp(0.0, 1.0);
-                row[x] = Cell::new(u, v);
+                *cell = Cell::new(u, v);
             }
         }
         Field::Scalar(cells)

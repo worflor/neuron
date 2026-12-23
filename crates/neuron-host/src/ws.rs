@@ -83,7 +83,7 @@ impl WsStream {
         // write call is generous for a local obs-websocket peer; the write timeout persists for
         // the whole connection (later frame sends reuse it), while the read timeout is
         // overwritten per-call by `poll` below.
-        let last_read_timeout = sock
+        let mut last_read_timeout = sock
             .set_read_timeout(Some(Duration::from_millis(750)))
             .ok()
             .map(|()| Duration::from_millis(750));
@@ -104,7 +104,6 @@ impl WsStream {
         // Read response headers up to the blank line.
         let hs_start = Instant::now();
         let hs_deadline = hs_start + Duration::from_millis(750);
-        sock.set_read_timeout(Some(Duration::from_millis(750))).ok();
         let mut last_timeout_update = hs_start;
         let mut head = Vec::new();
         let mut b = [0u8; 1];
@@ -117,7 +116,11 @@ impl WsStream {
                 ));
             };
             if now.saturating_duration_since(last_timeout_update) >= Duration::from_millis(15) {
-                sock.set_read_timeout(Some(rem.max(Duration::from_millis(1)))).ok();
+                let next_timeout = rem.max(Duration::from_millis(1));
+                last_read_timeout = sock
+                    .set_read_timeout(Some(next_timeout))
+                    .ok()
+                    .map(|()| next_timeout);
                 last_timeout_update = now;
             }
             let n = match sock.read(&mut b) {
