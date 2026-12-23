@@ -168,6 +168,18 @@ impl HapticTarget {
     /// True when `self` (an effect's target) activates `device_target` according to WYVRN's
     /// body-part hierarchy (e.g., `All` -> everything, `Top` -> `Head`/`Chest`/`Arm`, `Arm` ->
     /// `UpperArm`/`LowerArm`/`Hand`, `Head` -> `Skull`/`Neck`, `Leg` -> `UpperLeg`/`LowerLeg`/`Foot`).
+    /// True when `self` covers the entire target domain of `other` (directional: `All` subsumes
+    /// `Hand`, `Hand` subsumes `Palm`, but `Hand` does NOT subsume `All`).
+    pub fn subsumes(self, other: Self) -> bool {
+        if self == other || self == Self::All {
+            return true;
+        }
+        if other == Self::All {
+            return false;
+        }
+        self.matches_device(other)
+    }
+
     pub fn matches_device(self, device_target: Self) -> bool {
         if self == device_target || self == Self::All || device_target == Self::All {
             return true;
@@ -695,7 +707,6 @@ impl HapticMixer {
     pub fn trigger(
         &mut self,
         command_id: &str,
-        _effect_name: &str,
         haps: HapsFile,
         priority: WyvrnPriority,
         mixing: HapticMixing,
@@ -712,17 +723,19 @@ impl HapticMixer {
             targeting
         };
         if mixing == HapticMixing::Override {
-            // Stop existing effects on overlapping targets with <= priority.
+            // Stop existing effects with <= priority whose targets are fully subsumed by the new
+            // effect (so an `All` Override replaces everything, while a narrow `Hand` Override
+            // never deletes a body-wide `All` explosion).
             self.active.retain(|existing| {
                 if existing.priority > priority {
                     return true;
                 }
-                let overlaps = existing.targeting.iter().any(|et| {
-                    targeting
+                let subsumed = !existing.targeting.is_empty()
+                    && existing
+                        .targeting
                         .iter()
-                        .any(|nt| nt.target.matches_device(et.target) || et.target.matches_device(nt.target))
-                });
-                !overlaps
+                        .all(|et| targeting.iter().any(|nt| nt.target.subsumes(et.target)));
+                !subsumed
             });
         }
         let duration_secs = haps.duration_secs();
@@ -857,7 +870,7 @@ impl HapticMixer {
             };
             let s = a.haps.evaluate(sample_t);
             for tgt in a.targeting.iter().filter(|t| t.target.matches_device(device_target)) {
-                let g = tgt.gain.clamp(0.0, 1.0);
+                let g = finite_or_zero(tgt.gain).clamp(0.0, 1.0);
                 let apply_left = matches!(tgt.spatialization, Spatialization::Global | Spatialization::Left);
                 let apply_right = matches!(tgt.spatialization, Spatialization::Global | Spatialization::Right);
                 if apply_left {
@@ -898,11 +911,14 @@ impl HapticMixer {
             }
         };
 
-        let targets_overlap = |xs: &[HapticTargeting], ys: &[HapticTargeting]| -> bool {
-            xs.iter().any(|x| {
-                ys.iter()
-                    .any(|y| x.target.matches_device(y.target) || y.target.matches_device(x.target))
-            })
+        // `dominator` subsumes `victim` iff every target in `victim` is covered by at least one
+        // target in `dominator` (e.g. `All` subsumes `Hand`, `Hand` subsumes `Hand`, but a narrow
+        // `Hand` click does NOT subsume a body-wide `All` explosion).
+        let targets_subsume = |dominator: &[HapticTargeting], victim: &[HapticTargeting]| -> bool {
+            !victim.is_empty()
+                && victim.iter().all(|v| {
+                    dominator.iter().any(|d| d.target.subsumes(v.target))
+                })
         };
 
         let mut left = HapticSample::default();
@@ -913,10 +929,11 @@ impl HapticMixer {
         let mut r_wt = 0.0_f32;
 
         for (idx, a) in self.active.iter().enumerate() {
-            // Respect per-target priority silencing and Override only among overlapping targets
-            // (so a Hand click Override never drops a disjoint Chest explosion).
+            // Respect per-target priority silencing and Override only when the newer/higher
+            // effect actually subsumes all of `a`'s targets (so a narrow Hand click never drops
+            // a disjoint Chest or body-wide All explosion).
             let silenced_by_higher = self.active.iter().any(|other| {
-                other.priority > a.priority && targets_overlap(&other.targeting, &a.targeting)
+                other.priority > a.priority && targets_subsume(&other.targeting, &a.targeting)
             });
             if silenced_by_higher {
                 continue;
@@ -925,7 +942,7 @@ impl HapticMixer {
                 j > idx
                     && other.priority == a.priority
                     && other.mixing == HapticMixing::Override
-                    && targets_overlap(&other.targeting, &a.targeting)
+                    && targets_subsume(&other.targeting, &a.targeting)
             });
             if masked_by_override {
                 continue;
@@ -946,7 +963,7 @@ impl HapticMixer {
             let mut best_l = 0.0_f32;
             let mut best_r = 0.0_f32;
             for tgt in &a.targeting {
-                let g = tgt.gain.clamp(0.0, 1.0) * target_weight(tgt.target);
+                let g = finite_or_zero(tgt.gain).clamp(0.0, 1.0) * target_weight(tgt.target);
                 if matches!(tgt.spatialization, Spatialization::Global | Spatialization::Left) {
                     best_l = best_l.max(g);
                 }
@@ -1121,7 +1138,6 @@ mod tests {
         let mut mixer = HapticMixer::new();
         mixer.trigger(
             "ambient",
-            "Body Hit",
             haps.clone(),
             WyvrnPriority::Low,
             HapticMixing::Merge,
@@ -1135,7 +1151,6 @@ mod tests {
         );
         mixer.trigger(
             "hit_left",
-            "Body Hit",
             haps,
             WyvrnPriority::High,
             HapticMixing::Merge,
@@ -1183,7 +1198,6 @@ mod tests {
         let mut mixer = HapticMixer::new();
         mixer.trigger(
             "hand_tex",
-            "hand_tex",
             subtle_hand,
             WyvrnPriority::Medium,
             HapticMixing::Merge,
@@ -1192,7 +1206,6 @@ mod tests {
             0.0,
         );
         mixer.trigger(
-            "chest_boom",
             "chest_boom",
             big_chest,
             WyvrnPriority::Medium,
@@ -1209,7 +1222,6 @@ mod tests {
 
         // NaN timestamp must not panic or corrupt mixer state
         mixer.trigger(
-            "nan_hit",
             "nan_hit",
             HapsFile::parse_json(BODY_HIT_HAPS).unwrap(),
             WyvrnPriority::High,
@@ -1240,7 +1252,6 @@ mod tests {
         .unwrap();
         let mut mixer = HapticMixer::new();
         mixer.trigger(
-            "all_half",
             "all_half",
             single_half,
             WyvrnPriority::Medium,
@@ -1278,7 +1289,6 @@ mod tests {
         let mut mixer = HapticMixer::new();
         mixer.trigger(
             "chest_boom",
-            "chest_boom",
             chest_boom,
             WyvrnPriority::Medium,
             HapticMixing::Merge,
@@ -1287,7 +1297,6 @@ mod tests {
             0.0,
         );
         mixer.trigger(
-            "hand_click",
             "hand_click",
             hand_click,
             WyvrnPriority::Medium,
@@ -1301,6 +1310,76 @@ mod tests {
             body.left.transient > 0.5,
             "disjoint Hand Override must not silence Chest explosion, got {:?}",
             body.left
+        );
+    }
+
+    #[test]
+    fn sample_body_frame_narrow_hand_high_priority_does_not_silence_all_explosion() {
+        let mut mixer = HapticMixer::new();
+        let boom = HapsFile::parse_json(
+            r#"{
+              "m_gain": 1.0,
+              "m_vibration": {
+                "m_gain": 1, "m_maximum": 1,
+                "m_melodies": [{ "m_gain": 1, "m_notes": [{
+                  "m_gain": 1.0, "m_startingPoint": 0.0, "m_length": 0.5,
+                  "m_hapticEffect": {
+                    "m_amplitudeModulation": { "m_keyframes": [
+                      { "m_time": 0.0, "m_value": 1.0 }, { "m_time": 0.5, "m_value": 1.0 }
+                    ]}
+                  }
+                }]}]
+              }
+            }"#,
+        )
+        .unwrap();
+        let click = HapsFile::parse_json(
+            r#"{
+              "m_gain": 0.2,
+              "m_vibration": {
+                "m_gain": 1, "m_maximum": 1,
+                "m_melodies": [{ "m_gain": 1, "m_notes": [{
+                  "m_gain": 1.0, "m_startingPoint": 0.0, "m_length": 0.5,
+                  "m_hapticEffect": {
+                    "m_amplitudeModulation": { "m_keyframes": [
+                      { "m_time": 0.0, "m_value": 0.2 }, { "m_time": 0.5, "m_value": 0.2 }
+                    ]}
+                  }
+                }]}]
+              }
+            }"#,
+        )
+        .unwrap();
+        mixer.trigger(
+            "all_boom",
+            boom,
+            WyvrnPriority::Medium,
+            HapticMixing::Merge,
+            1,
+            vec![HapticTargeting {
+                target: HapticTarget::All,
+                gain: 1.0,
+                spatialization: Spatialization::Global,
+            }],
+            0.0,
+        );
+        mixer.trigger(
+            "hand_click",
+            click,
+            WyvrnPriority::High,
+            HapticMixing::Override,
+            1,
+            vec![HapticTargeting {
+                target: HapticTarget::Hand,
+                gain: 1.0,
+                spatialization: Spatialization::Global,
+            }],
+            0.0,
+        );
+        let frame = mixer.sample_body_frame(0.1);
+        assert!(
+            frame.left.amplitude >= 0.8,
+            "narrow Hand High/Override click must not silence body-wide All explosion: {frame:?}"
         );
     }
 }

@@ -686,6 +686,16 @@ pub fn apply_protocol_prefs() {
         (false, true) => {
             if let Some(shm) = s.chroma_shm.take() {
                 s.handle.release_owner(shm.src);
+                #[cfg(windows)]
+                {
+                    let wyvrn_id = shm.wyvrn_owner.load(Ordering::Relaxed);
+                    if wyvrn_id != 0 {
+                        s.handle.release_owner(SourceId(wyvrn_id));
+                    }
+                    if let Some(ref pump) = shm._wyvrn {
+                        pump.stop.store(true, Ordering::Relaxed);
+                    }
+                }
                 retired_shm = Some(shm);
             }
             s.chroma_native_error = None;
@@ -1021,6 +1031,8 @@ struct ChromaShm {
     _wyvrn: Option<WyvrnPump>,
     #[cfg(windows)]
     wyvrn_active: Arc<AtomicBool>,
+    #[cfg(windows)]
+    wyvrn_owner: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// 30 Hz background pump that reads `Global\{280F4D44-6AC8-4B21-9F33-EFD0548D76B4}` via
@@ -1039,6 +1051,7 @@ impl WyvrnPump {
         mut host: HostHandle,
         policy: Arc<PaintPolicy>,
         wyvrn_active: Arc<AtomicBool>,
+        wyvrn_owner: Arc<std::sync::atomic::AtomicU64>,
     ) -> Option<Self> {
         use neuron_host::adapters::chroma_shm::server::process_alive;
         use neuron_host::adapters::wyvrn::{EventRingReader, HapticCatalog, WyvrnAdapter};
@@ -1114,6 +1127,7 @@ impl WyvrnPump {
                     }
                 }
 
+                wyvrn_owner.store(adapter.owner().map_or(0, |o| o.0), Ordering::Relaxed);
                 let is_active = adapter.active_game().is_some();
                 if is_active {
                     adapter.tick(&mut host, now);
@@ -1226,6 +1240,7 @@ impl WyvrnPump {
 
             // Clean teardown: release arbiter layers and zero any active motors.
             wyvrn_active.store(false, Ordering::Relaxed);
+            wyvrn_owner.store(0, Ordering::Relaxed);
             adapter.unload_game(&mut host);
             for dev in active_wb.drain() {
                 let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
@@ -1348,11 +1363,13 @@ fn spawn_chroma_shm(
     }
     let lab = crate::chroma_lab::start(Arc::clone(&server));
     let wyvrn_active = Arc::new(AtomicBool::new(false));
+    let wyvrn_owner = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let wyvrn = WyvrnPump::start(
         Arc::clone(&server),
         h.clone(),
         Arc::clone(&policy),
         Arc::clone(&wyvrn_active),
+        Arc::clone(&wyvrn_owner),
     );
     (
         Some(ChromaShm {
@@ -1365,6 +1382,7 @@ fn spawn_chroma_shm(
             _lab: lab,
             _wyvrn: wyvrn,
             wyvrn_active,
+            wyvrn_owner,
         }),
         None,
     )

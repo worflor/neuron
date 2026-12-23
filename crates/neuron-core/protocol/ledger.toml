@@ -3479,7 +3479,7 @@ dialect = "razer-audio"
 kind = "set"
 class = 0x16
 id = 0x5f
-layout = "8C 24 <1..4> (profile) | 8C 23 01 <hi> <lo> (custom Hz 40..250) | 8C 0C 01 01 <hi> <lo> (custom vol 0..100) | 8C 09 01 00 D8 00 43 (apply) | 8A 01 <on> <1..6> (intensity)"
+layout = "8C 24 <1..4> (profile) | 8C 23 01 <hi> <lo> (custom Hz 40..250) | 8C 0C 01 01 <hi> <lo> (custom vol 0..100) | 8C 09 01 00 D8 00 43 (apply) | 8A 01 00 00 (off) | 8A 01 01 <1..6> (intensity)"
 meaning = "Set Kraken V4 Pro Sensa HD haptics profile, custom frequency, custom bass volume, intensity/enable, and perception-volume apply command (sensa.rs)."
 devices = ["0568", "0567"]
 grade = "single"
@@ -3506,7 +3506,7 @@ dialect = "razer-audio"
 kind = "frame"
 class = 0x0f
 id = 0x03
-layout = "02 00 60 00 00 00 21 0F 03 80 00 00 00 00 08 + 8x(R,G,B), [62]=XOR(bytes[0..62])"
+layout = "02 00 60 00 00 00 21 0F 03 [80(hub)|00(wired)] 00 00 00 00 08 + 8x(R,G,B), [62]=XOR(bytes[0..62])"
 meaning = "Kraken V4 Pro 8-LED custom RGB frame stream (Driver mode 3, XOR checksum)."
 devices = ["0568", "0567"]
 grade = "single"

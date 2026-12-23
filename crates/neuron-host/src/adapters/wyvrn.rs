@@ -217,6 +217,7 @@ pub struct EventRingReader {
     deferred_seq: Option<u32>,
     deferred_polls: u8,
     lapped_accounted_to: Option<u32>,
+    pending_rollback: Option<u32>,
     stats: PollStats,
 }
 
@@ -267,14 +268,22 @@ impl EventRingReader {
             // (apparent wrap > 1_000_000), never treat it as a ~4-billion-event burst.
             if counter < prev && d > 1_000_000 {
                 self.stats.rollbacks += 1;
-                if counter <= RING_SLOT_COUNT_U32 {
+                let confirmed_restart = counter <= RING_SLOT_COUNT_U32
+                    || self
+                        .pending_rollback
+                        .is_some_and(|p| counter >= p && counter.saturating_sub(p) <= 1_000_000);
+                if confirmed_restart {
                     self.deferred_seq = None;
                     self.deferred_polls = 0;
                     self.lapped_accounted_to = None;
+                    self.pending_rollback = None;
                     self.last_counter = Some(counter);
+                } else {
+                    self.pending_rollback = Some(counter);
                 }
                 return Vec::new();
             }
+            self.pending_rollback = None;
             d
         };
 
@@ -2349,16 +2358,24 @@ fn read_regular_file_bounded(path: &Path, limit: u64) -> std::io::Result<Option<
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
-        // O_NOFOLLOW (0x20000 on Linux x86_64/aarch64; fallback to lstat check if unsupported).
         let meta_no_follow = std::fs::symlink_metadata(path)?;
         if meta_no_follow.file_type().is_symlink() || !meta_no_follow.is_file() {
             return Ok(None);
         }
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true);
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         opts.custom_flags(0x20000);
-        opts.open(path)?
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        opts.custom_flags(0x10000);
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x0100);
+        match opts.open(path) {
+            Ok(f) => f,
+            // ELOOP (40 on Linux, 62 on macOS): symlink swapped in after metadata check -> skip.
+            Err(e) if matches!(e.raw_os_error(), Some(40 | 62)) => return Ok(None),
+            Err(e) => return Err(e),
+        }
     };
     #[cfg(not(unix))]
     let file = std::fs::File::open(path)?;
@@ -2689,9 +2706,16 @@ impl WyvrnAdapter {
         self.active_pid
     }
 
-    /// True when WYVRN currently holds at least one active lighting layer on a surface.
+    /// Arbiter [`SourceId`] owned by the currently loaded game session (if any).
+    pub fn owner(&self) -> Option<SourceId> {
+        self.owner
+    }
+
+    /// True when WYVRN currently holds at least one direct (`band::SESSION`) lighting layer on a
+    /// surface (excluding lower-priority `WYVRN_PROJECTION_PRIORITY` fallbacks so Chroma SHM
+    /// promotion is never suppressed by an unmatched projection).
     pub fn has_lighting_claims(&self) -> bool {
-        !self.layers.is_empty()
+        self.layers.values().any(|c| c.priority >= band::SESSION)
     }
 
     /// Total number of `play` events processed.
@@ -2927,7 +2951,6 @@ impl WyvrnAdapter {
                 if let Some(haps) = self.lookup_haps(&he.haptic_effect, is_generic).cloned() {
                     self.haptics.trigger(
                         &cmd_spec.id,
-                        &he.haptic_effect,
                         haps,
                         he.priority,
                         he.mixing,
@@ -3362,6 +3385,7 @@ impl WyvrnAdapter {
             } else {
                 band::SESSION
             };
+            let mut priority_only_transition = false;
             if let Some(claim) = self.layers.get(&surface.key) {
                 if claim.leds == surface.leds && claim.priority == target_priority {
                     claim
@@ -3372,12 +3396,17 @@ impl WyvrnAdapter {
                     if host.refresh(claim.id, now) {
                         continue;
                     }
-                } else {
-                    host.release(claim.id);
                 }
             }
+            if let Some(old_claim) = self.layers.remove(&surface.key) {
+                priority_only_transition =
+                    old_claim.leds == surface.leds && old_claim.priority != target_priority;
+                host.release(old_claim.id);
+            }
             let buf = Arc::new(Mutex::new(cells));
-            let initial_alpha = if self.policy.allows_key(&surface.key) && self.policy.fade_secs() <= 0.0 {
+            let initial_alpha = if self.policy.allows_key(&surface.key)
+                && (self.policy.fade_secs() <= 0.0 || priority_only_transition)
+            {
                 1.0
             } else {
                 0.0
@@ -3423,7 +3452,7 @@ impl WyvrnAdapter {
         // category (e.g., OpenRGB desk strip, mouse, headset, keypad, or mousepad), project an
         // active animation from a deterministic fallback priority chain using topology-aware
         // resampling (`Area2D`, `ColumnEnergy1D`, or `DominantAccent`).
-        if current.is_none() && self.project_unmatched {
+        if current.is_none() && !has_hotkeys && self.project_unmatched {
             let fallbacks: &[ChromaCategory] = match cat {
                 ChromaCategory::ChromaLink => &[
                     ChromaCategory::Keyboard,
@@ -3454,7 +3483,7 @@ impl WyvrnAdapter {
                     if let Some(fb_cur) = fb_st.active.as_ref().or(fb_st.idle.as_ref()) {
                         st = Some(fb_st);
                         current = Some(fb_cur);
-                        is_projected = !has_hotkeys;
+                        is_projected = true;
                         break;
                     }
                 }
@@ -4222,5 +4251,30 @@ mod tests {
             "regression must not inflate lapped_dropped: {}",
             reader.stats().lapped_dropped
         );
+    }
+
+    #[test]
+    fn event_ring_recovers_from_producer_restart_above_ring_slot_count() {
+        let mut reader = EventRingReader::from_zero();
+        // Normal operation reaches counter 5000.
+        let _ = reader.poll_slots(5000, |_idx| SlotRead::Empty);
+        let lapped_before = reader.stats().lapped_dropped;
+
+        // Producer restarts and writes 150 events (> RING_SLOT_COUNT_U32=100) before next poll.
+        // Poll 1 sees 150 (guarded as potential 1-poll transient jitter).
+        let _ = reader.poll_slots(150, |_idx| SlotRead::Empty);
+        assert_eq!(reader.stats().lapped_dropped, lapped_before);
+
+        // Poll 2 sees 151 (confirmed new-era restart): re-baselines cleanly.
+        let _ = reader.poll_slots(151, |_idx| SlotRead::Empty);
+        // Poll 3 sees 152 and reads the new slot normally instead of stalling forever!
+        let out = reader.poll_slots(152, |seq| {
+            if seq == 152 {
+                SlotRead::Ok("v1;play;Recovered".to_string())
+            } else {
+                SlotRead::Empty
+            }
+        });
+        assert_eq!(out, vec!["v1;play;Recovered".to_string()]);
     }
 }

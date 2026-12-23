@@ -269,7 +269,11 @@ impl KrakenWidebandState {
     ) -> Vec<[u8; KRAKEN_REPORT_LEN]> {
         let a = if amplitude.is_finite() { amplitude.clamp(0.0, 1.0) } else { 0.0 };
         let tr = if transient.is_finite() { transient.clamp(0.0, 1.0) } else { 0.0 };
-        let eff_amp = crate::haptics::soft_clip(a + tr * 0.85, 0.72);
+        let eff_amp = if tr > 0.0 {
+            crate::haptics::soft_clip(a + tr * 0.85, 0.72)
+        } else {
+            a
+        };
 
         if eff_amp <= 0.01 {
             if !self.active && !self.needs_disable {
@@ -447,7 +451,8 @@ where
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let pkts = guard.diff_packets(
+        let mut next = *guard;
+        let pkts = next.diff_packets(
             self.link,
             sample.amplitude,
             sample.frequency_hz,
@@ -455,10 +460,15 @@ where
         );
         for pkt in &pkts {
             if !(self.write_report)(pkt) {
+                let was_stopping = !next.active;
                 guard.reset();
+                if was_stopping {
+                    guard.needs_disable = true;
+                }
                 return false;
             }
         }
+        *guard = next;
         true
     }
 
@@ -701,5 +711,51 @@ mod tests {
         if log.len() > 5 {
             assert_eq!(last_intensity, Some((0x8A, 0x00, 0x00)), "final intensity must be OFF: {log:?}");
         }
+    }
+
+    #[test]
+    fn failed_off_write_retries_disable_on_next_off_and_full_amp_reaches_100() {
+        use crate::haptics::{WidebandHaptic, WidebandSink};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // Full amplitude with zero transient must reach vol=100 (no double soft-clip).
+        let mut st = KrakenWidebandState::default();
+        let pkts = st.diff_packets(KrakenLink::WirelessHub, 1.0, 120.0, 0.0);
+        assert_eq!(st.vol, 100);
+        assert_eq!(st.level, 6);
+        assert!(!pkts.is_empty());
+
+        let allow = Arc::new(AtomicBool::new(true));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let allow_c = Arc::clone(&allow);
+        let writes_c = Arc::clone(&writes);
+        let sink = KrakenV4ProSink::new_for_test(
+            "kraken-off-retry",
+            KrakenLink::WirelessHub,
+            move |_pkt| {
+                writes_c.fetch_add(1, Ordering::Relaxed);
+                allow_c.load(Ordering::Relaxed)
+            },
+        );
+
+        // Turn motor ON cleanly.
+        assert!(sink.set_wideband(
+            "kraken-off-retry",
+            WidebandHaptic { amplitude: 0.8, frequency_hz: 120.0, transient: 0.0 },
+        ));
+        // Simulate transient wireless drop during OFF.
+        allow.store(false, Ordering::Relaxed);
+        assert!(!sink.set_wideband("kraken-off-retry", WidebandHaptic::OFF));
+
+        // Link recovers: the next OFF MUST emit [intensity=0, apply], not 0 packets!
+        allow.store(true, Ordering::Relaxed);
+        let before = writes.load(Ordering::Relaxed);
+        assert!(sink.set_wideband("kraken-off-retry", WidebandHaptic::OFF));
+        assert_eq!(
+            writes.load(Ordering::Relaxed) - before,
+            2,
+            "OFF after a failed OFF must still emit [intensity=0, apply]"
+        );
     }
 }
