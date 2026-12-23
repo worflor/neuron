@@ -8,7 +8,7 @@
 //! exists. Entering the session (the whiteboard slot's rhythm, or — later — any bound action)
 //! arms the grammar on the slot's own key:
 //!   * HOLD + move = ink (or drag a selection; end-dwell = shape-snap);
-//!   * TAP = undo (inside selection if active, else global — Clear/Delete/Tidy/Drag are all undoable);
+//!   * TAP = undo (strict LIFO — Clear/Delete/Tidy/Drag are all undoable);
 //!   * HOLD-IN-PLACE = redo (or ping wheel in laser mode);
 //!   * 2xCLICK + HOLD = command stroke (scribble/slash = delete, loop = select, ~ = tidy);
 //!   * 3xCLICK = floating palette at the cursor;
@@ -27,13 +27,13 @@ use slint::ComponentHandle;
 use std::sync::mpsc::{channel, Sender};
 
 /// The 8 default ink colours: Neuron phosphor, crisp white, cool graphite (for light docs/PDFs),
-/// and 5 vivid primaries. Users can also roll Luma-T harmonized swatches around their active pen
-/// (keeping White and Graphite pinned).
+/// and 5 vivid primaries. Users can also curate swatches deterministically with Luma-T anchored on
+/// the active pen and parked presets (keeping White and Graphite pinned).
 pub const PALETTE: [u32; 8] = [
     0x4AF2B0, 0xFFFFFF, 0x2C3038, 0xFF3B30, 0xFF9500, 0xFFD60A, 0x0A84FF, 0xBF5AF2,
 ];
 
-/// Pinned utility swatches preserved across Luma-T palette rolls (white for dark IDEs, graphite
+/// Pinned utility swatches preserved across Luma-T palette curations (white for dark IDEs, graphite
 /// for white docs/slides).
 const SWATCH_WHITE: u32 = 0xFFFFFF;
 const SWATCH_GRAPHITE: u32 = 0x2C3038;
@@ -172,7 +172,7 @@ fn board_path() -> std::path::PathBuf {
 }
 
 fn board_load_doc(doc: &BoardDoc) -> (Pen, Vec<Pen>, [u32; 8]) {
-    let pen = if doc.width > 0.0 {
+    let pen = if doc.width.is_finite() && doc.width > 0.0 {
         Pen {
             brush: Brush::parse(&doc.brush),
             color: doc.color & 0x00FF_FFFF,
@@ -280,8 +280,16 @@ fn luma_model() -> &'static neuron::assist::learned::Learned {
     });
     let live_gen = crate::glue::colorsense::taste_generation();
     if SYNCED_TASTE.load(std::sync::atomic::Ordering::Relaxed) != live_gen {
-        let _ = model.relearn(&neuron::runroot::run_root().join("models"));
-        SYNCED_TASTE.store(live_gen, std::sync::atomic::Ordering::Relaxed);
+        static RELEARN_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        if let Ok(_guard) = RELEARN_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .try_lock()
+        {
+            if SYNCED_TASTE.load(std::sync::atomic::Ordering::Relaxed) != live_gen {
+                let _ = model.relearn(&neuron::runroot::run_root().join("models"));
+                SYNCED_TASTE.store(live_gen, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
     model
 }
@@ -307,7 +315,7 @@ struct InkTriad {
 #[inline]
 #[cfg_attr(not(windows), allow(dead_code))]
 fn lerp_linear_u32(a: u32, b: u32, t: f32) -> u32 {
-    let t = t.clamp(0.0, 1.0);
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
     if t <= 0.0 {
         return a & 0x00FF_FFFF;
     }
@@ -482,7 +490,8 @@ impl TriadCache {
 /// on the very first stroke/laser/ping without ever blocking for inference.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn warm_ink_triads(colors: Vec<u32>) {
-    let _ = crate::worker::spawn_detached("neuron-wb-luma", move || {
+    let cleanup = colors.clone();
+    let spawned = crate::worker::spawn_detached("neuron-wb-luma", move || {
         let (pal_gen, library) = crate::glue::colorsense::saved_palettes_stamped();
         let taste_gen = crate::glue::colorsense::taste_generation();
         let ctx = (pal_gen << 32) ^ taste_gen;
@@ -494,6 +503,7 @@ fn warm_ink_triads(colors: Vec<u32>) {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard.sync_context(ctx);
                 if guard.entries.contains_key(&key) {
+                    guard.in_flight.remove(&key);
                     continue;
                 }
             }
@@ -503,9 +513,19 @@ fn warm_ink_triads(colors: Vec<u32>) {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if guard.context_gen == ctx {
                 guard.insert(key, triad);
+            } else {
+                guard.in_flight.remove(&key);
             }
         }
     });
+    if !spawned {
+        let mut guard = triad_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for raw in cleanup {
+            guard.in_flight.remove(&(raw & 0x00FF_FFFF));
+        }
+    }
 }
 
 /// Strictly non-blocking O(1) `InkTriad` lookup for `canvas_thread`:
@@ -1292,7 +1312,7 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
     //   hold            = ink (end-dwell = shape-set)        [on a selection: hold = drag it]
     //   2×click + hold  = COMMAND stroke (scribble/slash = delete · loop = select · ~ = tidy)
     //   3×click         = the canvas PALETTE at the cursor
-    //   1 click         = undo — INSIDE the selection while one exists, global otherwise
+    //   1 click         = undo (strict LIFO)
     //   2×click         = unselect (matures after the multi-click window)
     // LASER (presentation) mode re-skins this same grammar without changing a single beat: the
     //   hold paints a fading laser trail (not ink); the tap = a PING here (not undo); the
@@ -1417,6 +1437,7 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
                 // WHEEL — the redo gesture re-cast as direct comms (resolves by release direction).
                 if held && !moved && taps == 0 && state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).laser {
                     taps = 0;
+                    state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).veiled = false;
                     ping_wheel(
                         weak,
                         tx,
@@ -1533,7 +1554,14 @@ impl StrokeSmoother {
     }
 
     fn step(&mut self, raw: (f64, f64), dt_s: f64) -> (f32, f32) {
-        let dt = dt_s.clamp(0.0005, 0.05);
+        if !raw.0.is_finite() || !raw.1.is_finite() {
+            return (self.sx as f32, self.sy as f32);
+        }
+        let dt = if dt_s.is_finite() {
+            dt_s.clamp(0.0005, 0.05)
+        } else {
+            0.016
+        };
         let rvx = (raw.0 - self.sx) / dt;
         let rvy = (raw.1 - self.sy) / dt;
         let a_d = Self::alpha(Self::D_CUTOFF, dt);
@@ -1943,12 +1971,16 @@ fn shape_bounds(shape: &neuron::shapes::Shape) -> (f32, f32, f32, f32) {
                 x1 = x1.max(x as f32);
                 y1 = y1.max(y as f32);
             }
-            (x0, y0, x1, y1)
+            if x0 <= x1 && y0 <= y1 && x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
+                (x0, y0, x1, y1)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            }
         }
     }
 }
 
-/// Magnetic arrow-to-shape anchoring: if an arrow endpoint lands within `18 px` of an existing
+/// Magnetic arrow-to-shape anchoring: if an arrow endpoint lands within `12 px` of an existing
 /// snapped `Rect` or `Ellipse`, snap it cleanly onto the shape's boundary using the exact SDF.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn anchor_arrow_to_shapes(
@@ -1988,6 +2020,7 @@ fn anchor_arrow_to_shapes(
 /// crisp phosphor White while exposed flanks bloom into pure red/cyan (0% idle CPU).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn blend_phosphor_add(under: u32, color: u32, a: u32) -> u32 {
+    let a = a.min(255);
     let ua = under >> 24;
     let ur = (under >> 16) & 0xFF;
     let ug = (under >> 8) & 0xFF;
@@ -2013,6 +2046,7 @@ fn blend_phosphor_add(under: u32, color: u32, a: u32) -> u32 {
 /// layer naturally over `Marker`.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn blend_linear_over(under: u32, color: u32, a: u32) -> u32 {
+    let a = a.min(255);
     if a == 0 {
         return under;
     }
@@ -2057,6 +2091,7 @@ fn blend_linear_over(under: u32, color: u32, a: u32) -> u32 {
 /// over empty glass or very dark ink (`Y < 0.08`) so highlighters stay visible over graphite.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn blend_water_glaze(under: u32, color: u32, a: u32) -> u32 {
+    let a = a.min(255);
     if a == 0 {
         return under;
     }
@@ -2147,15 +2182,15 @@ fn overlay_premultiplied_bgra(
     let dw = dst.width as usize;
     let dh = dst.height as usize;
     for yy in 0..dh {
-        let sy = crop_y + yy as i32;
-        if sy < 0 || sy >= src_h {
+        let sy = i64::from(crop_y) + yy as i64;
+        if sy < 0 || sy >= i64::from(src_h) {
             continue;
         }
         let srow = sy as usize * src_w as usize;
         let drow = yy * dw * 4;
         for xx in 0..dw {
-            let sx = crop_x + xx as i32;
-            if sx < 0 || sx >= src_w {
+            let sx = i64::from(crop_x) + xx as i64;
+            if sx < 0 || sx >= i64::from(src_w) {
                 continue;
             }
             let Some(&p) = src_argb.get(srow + sx as usize) else {
@@ -2512,7 +2547,7 @@ fn command_stroke(
                     "nothing inside loop".into()
                 } else {
                     format!(
-                        "selected {n} stroke{} \u{00b7} hold to drag \u{00b7} scribble to delete \u{00b7} tap = undo here \u{00b7} 2\u{00d7}click = unselect",
+                        "selected {n} stroke{} \u{00b7} hold to drag \u{00b7} scribble to delete \u{00b7} tap = undo \u{00b7} 2\u{00d7}click = unselect",
                         if n == 1 { "" } else { "s" }
                     )
                 },
@@ -2580,10 +2615,12 @@ fn classify_command(pts: &[(i32, i32)]) -> Command {
     let Some(&(ex, ey)) = pts.last() else {
         return Command::None;
     };
-    let net = f64::from((ex - sx).pow(2) + (ey - sy).pow(2)).sqrt();
+    let net = (f64::from(ex) - f64::from(sx)).hypot(f64::from(ey) - f64::from(sy));
     let arc: f64 = pts
         .windows(2)
-        .map(|w| f64::from((w[1].0 - w[0].0).pow(2) + (w[1].1 - w[0].1).pow(2)).sqrt())
+        .map(|w| {
+            (f64::from(w[1].0) - f64::from(w[0].0)).hypot(f64::from(w[1].1) - f64::from(w[0].1))
+        })
         .sum();
     let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
     for p in pts {
@@ -2592,19 +2629,19 @@ fn classify_command(pts: &[(i32, i32)]) -> Command {
         x1 = x1.max(p.0);
         y1 = y1.max(p.1);
     }
-    let diag = f64::from(((x1 - x0).pow(2)) + ((y1 - y0).pow(2)))
-        .sqrt()
+    let diag = (f64::from(x1) - f64::from(x0))
+        .hypot(f64::from(y1) - f64::from(y0))
         .max(1.0);
     // direction reversals along the dominant axis (zig-zag) AND the perpendicular axis (wave),
     // with a small per-leg distance so pixel jitter can't fake a reversal.
-    let dom_is_x = (x1 - x0) >= (y1 - y0);
+    let dom_is_x = (i64::from(x1) - i64::from(x0)) >= (i64::from(y1) - i64::from(y0));
     let mut rev_dom = 0;
     let mut rev_perp = 0;
-    let (mut sign_d, mut sign_p) = (0i32, 0i32);
-    let (mut leg_d, mut leg_p) = (0i32, 0i32);
+    let (mut sign_d, mut sign_p) = (0i64, 0i64);
+    let (mut leg_d, mut leg_p) = (0i64, 0i64);
     for w in pts.windows(2) {
-        let dx = w[1].0 - w[0].0;
-        let dy = w[1].1 - w[0].1;
+        let dx = i64::from(w[1].0) - i64::from(w[0].0);
+        let dy = i64::from(w[1].1) - i64::from(w[0].1);
         let (d, p) = if dom_is_x { (dx, dy) } else { (dy, dx) };
         leg_d += d;
         leg_p += p;
@@ -2643,8 +2680,8 @@ fn classify_command(pts: &[(i32, i32)]) -> Command {
         let max_dev = pts
             .iter()
             .map(|p| {
-                (f64::from(ex - sx) * f64::from(sy - p.1)
-                    - f64::from(sx - p.0) * f64::from(ey - sy))
+                ((f64::from(ex) - f64::from(sx)) * (f64::from(sy) - f64::from(p.1))
+                    - (f64::from(sx) - f64::from(p.0)) * (f64::from(ey) - f64::from(sy)))
                     .abs()
                     / chord
             })
@@ -2739,9 +2776,12 @@ mod imp {
                 GetSystemMetrics(SM_YVIRTUALSCREEN),
             );
             let (mut w, mut h) = (
-                GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
-                GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
             );
+            if w <= 0 || h <= 0 {
+                return;
+            }
             // the canvas: one virtual-screen-sized click-through layered window + its top-down BGRA
             // DIB, presented per frame at the virtual-screen origin (vx, vy).
             let mut surf = match crate::surface::LayeredSurface::new(&crate::surface::SurfaceSpec::new(
@@ -2814,8 +2854,8 @@ mod imp {
             let mut live_bbox: Option<Region> = None;
             let mut live_arc: f32 = 0.0; // cumulative arc length of the live stroke
             let mut selected: Vec<usize> = Vec::new();
-            // Full undo/redo history covering new ink, Clear, DeleteCrossed, TidyCrossed, and
-            // selection edits (with local selection-undo preserved).
+            // Full strict-LIFO undo/redo history covering new ink, Clear, DeleteCrossed,
+            // TidyCrossed, and selection edits.
             let mut history = super::BoardHistory::new();
             // the LIVE command marks: what the in-flight gesture would act on, and in what color
             let mut marked: Vec<usize> = Vec::new();
@@ -3157,10 +3197,10 @@ mod imp {
                                 return;
                             };
                             let rect = neuron::screenshot::Rect {
-                                left: vx + x0,
-                                top: vy + y0,
-                                right: vx + x1 + 1,
-                                bottom: vy + y1 + 1,
+                                left: vx.saturating_add(x0),
+                                top: vy.saturating_add(y0),
+                                right: vx.saturating_add(x1).saturating_add(1),
+                                bottom: vy.saturating_add(y1).saturating_add(1),
                             };
                             // Render clean committed strokes into a crop-sized scratch buffer
                             // (never touches live `dmin`/`smin` or allocates full dual-4K canvas).
@@ -3454,10 +3494,10 @@ mod imp {
                                     GetSystemMetrics(SM_YVIRTUALSCREEN),
                                 );
                                 let (nw, nh) = (
-                                    GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
-                                    GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+                                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
                                 );
-                                let resized = if (nvx, nvy, nw, nh) != (vx, vy, w, h) {
+                                let resized = if nw > 0 && nh > 0 && (nvx, nvy, nw, nh) != (vx, vy, w, h) {
                                     usize::try_from(nw)
                                         .ok()
                                         .and_then(|wu| {
@@ -4032,7 +4072,7 @@ mod imp {
         seg_len: f32,
     ) -> Region {
         let (w, h) = (dmin.w(), dmin.h());
-        if w <= 0 || h <= 0 || !a.0.is_finite() || !a.1.is_finite() || !b.0.is_finite() || !b.1.is_finite() {
+        if w <= 0 || h <= 0 || !reach.is_finite() || !a.0.is_finite() || !a.1.is_finite() || !b.0.is_finite() || !b.1.is_finite() {
             return (0, 0, -1, -1); // an empty region: every `r.1..=r.3`/`r.0..=r.2` iterates zero times
         }
         let pad = reach.ceil() + 1.0;
@@ -4339,6 +4379,7 @@ mod imp {
     /// The max-blend write rule, as a pure function: the heavier ink wins; equal-weight
     /// translucents recolour (last wins) so overlapping media never self-darken.
     fn blend_max(under: u32, color: u32, a: u32) -> u32 {
+        let a = a.min(255);
         let r = ((color >> 16) & 0xFF) * a / 255;
         let g = ((color >> 8) & 0xFF) * a / 255;
         let b = (color & 0xFF) * a / 255;
@@ -4611,7 +4652,7 @@ mod imp {
     /// subtle `7/8` alternating scanline modulation.
     fn stamp_crt_fringe(px: &mut PixelBuf, s: &Stroke) {
         let (w, h) = (px.w(), px.h());
-        if w <= 0 || h <= 0 || (s.pts.is_empty() && s.shape.is_none()) {
+        if w <= 0 || h <= 0 || !s.width.is_finite() || (s.pts.is_empty() && s.shape.is_none()) {
             return;
         }
         let rad = ((s.width + 1.8) * 0.5).max(1.2);
@@ -4708,7 +4749,7 @@ mod imp {
     #[allow(clippy::too_many_arguments)] // a raster primitive's natural arity, not an API smell
     fn stamp_segment(px: &mut PixelBuf, from: (f32, f32), to: (f32, f32), color: u32, width: f32, a: u32) {
         let (w, h) = (px.w(), px.h());
-        if w <= 0 || h <= 0 || !from.0.is_finite() || !from.1.is_finite() || !to.0.is_finite() || !to.1.is_finite() {
+        if w <= 0 || h <= 0 || !width.is_finite() || !from.0.is_finite() || !from.1.is_finite() || !to.0.is_finite() || !to.1.is_finite() {
             return;
         }
         let rad = (width / 2.0).max(1.0);
@@ -4893,7 +4934,7 @@ mod imp {
         material_mat: Option<&crate::weave::Material>,
     ) {
         let (w, h) = (px.w(), px.h());
-        if w <= 0 || h <= 0 || !a.0.is_finite() || !a.1.is_finite() || !b.0.is_finite() || !b.1.is_finite() {
+        if w <= 0 || h <= 0 || !rad.is_finite() || !amp.is_finite() || !a.0.is_finite() || !a.1.is_finite() || !b.0.is_finite() || !b.1.is_finite() {
             return;
         }
         let pad = (rad + 2.0).ceil() + 1.0;
@@ -4928,7 +4969,7 @@ mod imp {
                     let al = brush_alpha(pen.brush, false, 0x1A5E, d, rad, 0.0, xx, yy);
                     (seg_col, al)
                 };
-                let al = (al as f32 * amp) as u32;
+                let al = (al as f32 * amp.clamp(0.0, 1.0)) as u32;
                 if al == 0 {
                     continue;
                 }
@@ -4970,7 +5011,7 @@ mod imp {
     /// brightness; `d` runs across the band, the gradient is radial, so the ring IS the ink's glass.
     #[allow(clippy::too_many_arguments)] // a raster primitive's varyings, not an API smell
     fn ping_ring(px: &mut PixelBuf, cx: i32, cy: i32, rr: f32, band: f32, amp: f32, m: &crate::weave::Material) {
-        if amp <= 0.01 || rr <= 0.0 {
+        if !amp.is_finite() || !rr.is_finite() || !band.is_finite() || amp <= 0.01 || rr <= 0.0 {
             return;
         }
         let (w, h) = (px.w(), px.h());
@@ -5101,6 +5142,9 @@ mod imp {
     #[allow(clippy::too_many_arguments)] // a raster primitive's varyings, not an API smell
     fn draw_ping(px: &mut PixelBuf, cx: i32, cy: i32, kind: PingKind, color: u32, age_ms: f32) {
         {
+            if !age_ms.is_finite() {
+                return;
+            }
             let life = (1.0 - age_ms / PING_MS as f32).clamp(0.0, 1.0);
             if life <= 0.0 {
                 return;
@@ -5607,7 +5651,7 @@ mod palette {
 
     #[derive(Clone, Copy, PartialEq)]
     enum Item {
-        /// one of the four media (marker / crayon / water / chalk) — the dock
+        /// one of the five media (marker / crayon / water / chalk / directed intent) — the dock
         BrushK(usize),
         /// a thickness stop (the dock's dot column)
         Size(usize),
@@ -5868,6 +5912,7 @@ mod palette {
                             // the pen every fresh session opens with — parking there sets your
                             // default.
                             last_use = std::time::Instant::now();
+                            luma_round = 0;
                             let (save_pen, save_presets, save_swatches) = {
                                 let mut st =
                                     state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5926,6 +5971,7 @@ mod palette {
                                     save_snapshot = Some((st.pen, st.presets.clone(), st.swatches));
                                 }
                                 Item::Swatch(i) => {
+                                    luma_round = 0;
                                     st.pen.color = st.swatches[i % st.swatches.len()];
                                     // a swatch click also recolours whatever is selected — the
                                     // palette doubles as the selection action set.
@@ -5933,6 +5979,7 @@ mod palette {
                                     save_snapshot = Some((st.pen, st.presets.clone(), st.swatches));
                                 }
                                 Item::Preset(i) => {
+                                    luma_round = 0;
                                     if let Some(slot) = st.presets.get(i).copied() {
                                         st.pen = slot;
                                         // a preset is the whole pen — selected ink takes all of it.
@@ -6291,12 +6338,12 @@ mod palette {
                 SetTextColor(dc, rgb(0x8590a0));
                 let hints: [&str; 2] = if st.laser {
                     [
-                        "hold point \u{00b7} tap ping \u{00b7} hold wheel",
+                        "hold point \u{00b7} tap ping \u{00b7} still wheel",
                         "laser mode \u{2014} no ink kept",
                     ]
                 } else {
                     [
-                        "hold ink \u{00b7} 2\u{00d7}hold cmd \u{00b7} tap undo",
+                        "hold ink \u{00b7} 2\u{00d7}click+hold cmd",
                         "right-click preset to save pen",
                     ]
                 };
@@ -6546,8 +6593,20 @@ mod palette {
                         Item::Veil | Item::Copy | Item::Quit => {
                             let is_quit = *it == Item::Quit;
                             let hovered = hover == Some(*it);
-                            // Calm at rest: end-session reveals danger red only on hover.
-                            FrameRect(dc, r, if is_quit && hovered { danger } else { line });
+                            // Calm at rest: end-session reveals danger red only on hover;
+                            // Veil lights phosphor when active (matching Laser and Pin).
+                            let is_veil_on = *it == Item::Veil && st.veiled;
+                            FrameRect(
+                                dc,
+                                r,
+                                if is_quit && hovered {
+                                    danger
+                                } else if is_veil_on {
+                                    accent
+                                } else {
+                                    line
+                                },
+                            );
                             let label = match it {
                                 Item::Quit => "end session",
                                 Item::Copy => "copy board",
@@ -6566,6 +6625,8 @@ mod palette {
                                 dc,
                                 if is_quit && hovered {
                                     rgb(0xf25a6b)
+                                } else if is_veil_on {
+                                    rgb(0x4af2b0)
                                 } else if hovered {
                                     rgb(0xd7dde6)
                                 } else {
@@ -7174,4 +7235,172 @@ mod wb_state_tests {
         assert_eq!(&dst.bgra[0..4], &[0, 0, 255, 255]);
         assert_eq!(&dst.bgra[4..8], &[20, 20, 20, 255]);
     }
+    #[derive(Clone)]
+    struct SplitMix(u64);
+    impl SplitMix {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn f32(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (self.next_u64() as f32 / u64::MAX as f32) * (hi - lo)
+        }
+    }
+
+    #[test]
+    fn fuzz_blend_invariants_premul_alpha() {
+        let mut rng = SplitMix(0xB1E7_D00D);
+        for _ in 0..20_000 {
+            let under = rng.next_u64() as u32;
+            let ua = under >> 24;
+            let ur = ((under >> 16) & 0xFF).min(ua);
+            let ug = ((under >> 8) & 0xFF).min(ua);
+            let ub = (under & 0xFF).min(ua);
+            let valid_under = (ua << 24) | (ur << 16) | (ug << 8) | ub;
+            let color = rng.next_u64() as u32 & 0x00FF_FFFF;
+            let a = (rng.next_u64() % 320) as u32; // exercises a > 255 clamp
+            for out in [
+                blend_linear_over(valid_under, color, a),
+                blend_water_glaze(valid_under, color, a),
+                blend_phosphor_add(valid_under, color, a),
+            ] {
+                let oa = out >> 24;
+                assert!(
+                    ((out >> 16) & 0xFF) <= oa && ((out >> 8) & 0xFF) <= oa && (out & 0xFF) <= oa,
+                    "DWM AC_SRC_ALPHA violated: under={valid_under:#x} color={color:#x} a={a} out={out:#x}"
+                );
+            }
+            let t = if rng.next_u64() & 15 == 0 {
+                f32::NAN
+            } else {
+                rng.f32(-2.0, 3.0)
+            };
+            let _ = lerp_linear_u32(color, valid_under, t);
+        }
+    }
+
+    #[test]
+    fn fuzz_smoothing_curve_and_classify_command_never_panic_or_poison() {
+        let mut rng = SplitMix(0xC001_CAFE);
+        let mut sm = StrokeSmoother::new((100.0, 100.0));
+        let mut curve = StrokeCurve::new((100.0, 100.0));
+        let mut out = Vec::new();
+        for i in 0..2_000 {
+            let raw = if i % 101 == 0 {
+                (f64::NAN, f64::INFINITY)
+            } else if i % 97 == 0 {
+                (f64::from(rng.f32(-1e4, 1e4)), f64::from(rng.f32(-1e4, 1e4)))
+            } else {
+                (100.0 + f64::from(rng.f32(-300.0, 300.0)), 100.0 + f64::from(rng.f32(-300.0, 300.0)))
+            };
+            let dt = if i % 53 == 0 { f64::NAN } else { f64::from(rng.f32(-0.1, 1.0)) };
+            let p = sm.step(raw, dt);
+            assert!(p.0.is_finite() && p.1.is_finite());
+            let snapped = snap_line_phase((0.0, 0.0), p);
+            assert!(snapped.0.is_finite() && snapped.1.is_finite());
+            curve.push(p, &mut out);
+        }
+        curve.finish(&mut out);
+        assert!(out.iter().all(|&(x, y)| x.is_finite() && y.is_finite()));
+
+        // Extreme i32 coordinates must never overflow or panic in classify_command.
+        let extreme = [(0, 0), (50_000, 0), (50_000, 10), (0, 10), (0, 0), (1, 0)];
+        let _ = classify_command(&extreme);
+        let max_span = [(i32::MIN, i32::MIN), (i32::MAX, i32::MAX), (0, 0), (i32::MIN, i32::MAX)];
+        let _ = classify_command(&max_span);
+    }
+
+    #[test]
+    fn fuzz_sdf_and_arrow_anchor_finite() {
+        use neuron::shapes::Shape;
+        let mut rng = SplitMix(0x5DF0_2026);
+        for _ in 0..5_000 {
+            let (x, y) = (f64::from(rng.f32(-500.0, 500.0)), f64::from(rng.f32(-500.0, 500.0)));
+            let (rx, ry) = (f64::from(rng.f32(0.0, 300.0)), f64::from(rng.f32(0.0, 300.0)));
+            let shapes = [
+                Shape::Line { a: (x, y), b: (x + rx, y - ry) },
+                Shape::Arrow { a: (x, y), b: (x - rx, y + ry) },
+                Shape::Rect { x0: x, y0: y, x1: x + rx, y1: y + ry },
+                Shape::Ellipse { cx: x, cy: y, rx, ry },
+                Shape::Diamond { cx: x, cy: y, rx, ry },
+                Shape::Triangle { a: (x, y), b: (x + rx, y), c: (x, y + ry) },
+            ];
+            let p = (rng.f32(-600.0, 600.0), rng.f32(-600.0, 600.0));
+            for sh in &shapes {
+                let (d, s, nx, ny) = analytical_shape_sdf(p, sh);
+                assert!(d.is_finite() && d >= 0.0 && s.is_finite() && nx.is_finite() && ny.is_finite());
+                let (bx0, by0, bx1, by1) = shape_bounds(sh);
+                assert!(bx0 <= bx1 && by0 <= by1);
+            }
+            let refs: Vec<&Shape> = shapes.iter().collect();
+            let (a, b) = anchor_arrow_to_shapes(p, (p.0 + 50.0, p.1 - 30.0), &refs);
+            assert!(a.0.is_finite() && a.1.is_finite() && b.0.is_finite() && b.1.is_finite());
+        }
+    }
+
+    #[test]
+    fn fuzz_board_history_index_and_selected_integrity() {
+        let mut rng = SplitMix(0x4157_0E11);
+        let mut hist = BoardHistory::new();
+        let mut strokes: Vec<Stroke> = Vec::new();
+        let mut selected: Vec<usize> = Vec::new();
+        let mk = |seed: u32| Stroke {
+            pts: vec![(0.0, 0.0), (10.0, 10.0)],
+            color: 0xFF8040,
+            width: 3.0,
+            brush: Brush::Marker,
+            ghost: false,
+            seed,
+            shape: None,
+        };
+        for step in 0..5_000u32 {
+            match rng.next_u64() % 6 {
+                0 => {
+                    let at = strokes.len();
+                    strokes.push(mk(step));
+                    hist.push(UndoOp::InsertAt(at));
+                }
+                1 if !strokes.is_empty() => {
+                    let idx = (rng.next_u64() as usize) % strokes.len();
+                    let removed = strokes.remove(idx);
+                    selected.retain(|&i| i != idx);
+                    for i in &mut selected {
+                        if *i > idx {
+                            *i -= 1;
+                        }
+                    }
+                    hist.push(UndoOp::RemoveBatch(vec![(idx, removed)]));
+                }
+                2 if !strokes.is_empty() => {
+                    let idx = (rng.next_u64() as usize) % strokes.len();
+                    hist.push(UndoOp::Nudge {
+                        indices: vec![idx],
+                        dx: rng.f32(-5.0, 5.0),
+                        dy: rng.f32(-5.0, 5.0),
+                    });
+                    if !selected.contains(&idx) {
+                        selected.push(idx);
+                    }
+                }
+                3 => {
+                    let _ = hist.undo(&mut strokes, &mut selected);
+                }
+                4 => {
+                    let _ = hist.redo(&mut strokes, &mut selected);
+                }
+                _ if !strokes.is_empty() => {
+                    let prev = std::mem::take(&mut strokes);
+                    selected.clear();
+                    hist.push(UndoOp::Clear(prev));
+                }
+                _ => {}
+            }
+            assert!(hist.undo.len() <= BoardHistory::MAX_DEPTH);
+            assert!(selected.iter().all(|&i| i < strokes.len()), "selected OOB at step {step}");
+        }
+    }
 }
+
