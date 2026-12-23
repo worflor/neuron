@@ -1280,23 +1280,20 @@ pub mod server {
         /// `class.layout().stride` bytes instead of all `RING_DEPTH` slots).
         fn device_record_bytes(&self, class: DeviceClass) -> Option<Vec<u8>> {
             let l = class.layout();
-            let min_size = RECORD0 + RING_DEPTH * l.stride;
+            let min_size = super::RECORD0 + super::RING_DEPTH * l.stride;
             let s = self.sections.iter().find(|s| s.guid == class.section())?;
             if s.size < min_size {
                 return None;
             }
-            let mut hdr = [0u8; 4];
-            // SAFETY: `s.view` is a live `s.size`-byte mapping for `self`'s lifetime and
-            // `min_size >= 4`. Volatile byte reads form no Rust reference into the page.
-            unsafe {
-                for (i, b) in hdr.iter_mut().enumerate() {
-                    *b = std::ptr::read_volatile(s.view.add(i));
-                }
-            }
-            let head = u32::from_le_bytes(hdr) as usize % RING_DEPTH;
-            let off = RECORD0 + ((head + RING_DEPTH - 1) % RING_DEPTH) * l.stride;
+            // SAFETY: `MapViewOfFile` returns a page-aligned base pointer (`s.view` is >= 4-byte
+            // aligned) valid for `s.size >= min_size >= 4` bytes for `self`'s lifetime. A single
+            // 32-bit volatile load avoids a torn `head` on concurrent ring wrap without forming
+            // any Rust reference into shared memory.
+            let head_raw = unsafe { std::ptr::read_volatile(s.view.cast::<u32>()) };
+            let head = u32::from_le(head_raw) as usize % super::RING_DEPTH;
+            let off = super::RECORD0 + ((head + super::RING_DEPTH - 1) % super::RING_DEPTH) * l.stride;
             let mut rec = vec![0u8; l.stride];
-            // SAFETY: `off + l.stride <= RECORD0 + RING_DEPTH * l.stride <= s.size`.
+            // SAFETY: `off + l.stride <= super::RECORD0 + super::RING_DEPTH * l.stride <= s.size`.
             unsafe {
                 for (i, b) in rec.iter_mut().enumerate() {
                     *b = std::ptr::read_volatile(s.view.add(off + i));
@@ -1308,7 +1305,7 @@ pub mod server {
         /// The newest frame a game wrote for `class`, if any.
         #[must_use]
         pub fn device_frame(&self, class: DeviceClass) -> Option<DeviceFrame> {
-            decode_device_record(&self.device_record_bytes(class)?, class)
+            super::decode_device_record(&self.device_record_bytes(class)?, class)
         }
 
         /// The newest frame of every class a game has written.

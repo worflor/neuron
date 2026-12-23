@@ -121,10 +121,12 @@ impl Tray {
     }
 
     pub fn sync(&self, _snap: &TraySnapshot, _force: bool) {}
-    pub fn sync_if_changed<F>(&self, _force: bool, _matches: F, _build: impl FnOnce() -> TraySnapshot)
+    pub fn needs_sync<F>(&self, _force: bool, _matches: F) -> bool
     where
         F: FnOnce(&TraySnapshot) -> bool,
-    {}
+    {
+        false
+    }
     pub fn install_wake(&self, _wake: impl Fn() + 'static) {}
     pub fn uninstall_wake(&self) {}
 
@@ -242,22 +244,16 @@ impl Tray {
         *self.snapshot.borrow_mut() = snap.clone();
     }
 
-    /// Zero-allocation steady-state variant of [`sync`](Self::sync): compares borrowed live state
-    /// against the cached [`TraySnapshot`] first and allocates a new snapshot only when something
-    /// changed (or `force` is set).
-    pub fn sync_if_changed<F>(&self, force: bool, matches: F, build: impl FnOnce() -> TraySnapshot)
+    /// Zero-allocation steady-state check for [`sync`](Self::sync): returns `true` only when a
+    /// menu rebuild is needed (because live state changed, `force` is set, or a menu click needs
+    /// repair). Lets callers drop any `RefCell` borrows before calling [`sync`](Self::sync) and
+    /// its synchronous OS `set_menu` call.
+    pub fn needs_sync<F>(&self, force: bool, matches: F) -> bool
     where
         F: FnOnce(&TraySnapshot) -> bool,
     {
         let force = force | self.menu_clicked.replace(false);
-        if !force && matches(&self.snapshot.borrow()) {
-            return;
-        }
-        let snap = build();
-        let (menu, map) = build_menu(&snap);
-        self.icon.set_menu(Some(Box::new(menu)));
-        *self.menu_map.borrow_mut() = map;
-        *self.snapshot.borrow_mut() = snap;
+        force || !matches(&self.snapshot.borrow())
     }
 
     /// Drain pending tray menu + hotkey events, mapping them to `TrayAction`s.

@@ -3660,6 +3660,7 @@ pub(crate) mod win {
         PM_REMOVE, QS_ALLINPUT, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_QUIT,
     };
     /// `WM_INPUT_DEVICE_CHANGE` wParam: the device was removed.
+    const GIDC_ARRIVAL: usize = 1;
     const GIDC_REMOVAL: usize = 2;
 
     // RAWKEYBOARD.Flags bits (windows-sys doesn't name them).
@@ -4139,6 +4140,12 @@ pub(crate) mod win {
                     if msg.message == WM_QUIT {
                         break 'listen;
                     }
+                    if msg.hwnd == hwnd && msg.message == WM_INPUT_DEVICE_CHANGE && msg.wParam == GIDC_ARRIVAL {
+                        let hdev = msg.lParam as isize;
+                        hid_preparsed.remove(&hdev);
+                        hid_paths.remove(&hdev);
+                        kbm_paths.remove(&hdev);
+                    }
                     if msg.hwnd == hwnd && msg.message == WM_INPUT_DEVICE_CHANGE && msg.wParam == GIDC_REMOVAL {
                         // A HID device left: whatever it held is released, and what was learned
                         // about it (sticks, shapes, a descriptor verdict) starts afresh on replug.
@@ -4190,7 +4197,8 @@ pub(crate) mod win {
                                 &raw mut out_size,
                                 header,
                             );
-                            if got != u32::MAX && got >= header {
+                            if got != u32::MAX && got >= header && (got as usize) <= buf.len() {
+                                let buf = &buf[..got as usize];
                                 // Use read_unaligned on the 1-byte-aligned Vec<u8> buffer and
                                 // never form a &RAWINPUT reference to unaligned bytes.
                                 let ri_hdr = std::ptr::read_unaligned(
@@ -4353,14 +4361,18 @@ pub(crate) mod win {
                                                     kb.MakeCode | if e0 { 0x100 } else { 0 },
                                                 ),
                                             };
-                                            let path = match kbm_paths.get(&hdev) {
-                                                Some(p) if !p.is_empty() => p.clone(),
-                                                _ => {
-                                                    let p = device_path(hdev);
-                                                    if !p.is_empty() {
-                                                        kbm_paths.insert(hdev, p.clone());
+                                            let path = if hdev == 0 {
+                                                String::new()
+                                            } else {
+                                                match kbm_paths.get(&hdev) {
+                                                    Some(p) if !p.is_empty() => p.clone(),
+                                                    _ => {
+                                                        let p = device_path(hdev);
+                                                        if !p.is_empty() {
+                                                            kbm_paths.insert(hdev, p.clone());
+                                                        }
+                                                        p
                                                     }
-                                                    p
                                                 }
                                             };
                                             // DEVICE-SIDE REMAP SHIM: feed every raw keyboard edge
@@ -4483,14 +4495,18 @@ pub(crate) mod win {
                                                 (0x0040, 0x0080, 4),
                                                 (0x0100, 0x0200, 5),
                                             ];
-                                            let path = match kbm_paths.get(&hdev) {
-                                                Some(p) if !p.is_empty() => p.clone(),
-                                                _ => {
-                                                    let p = device_path(hdev);
-                                                    if !p.is_empty() {
-                                                        kbm_paths.insert(hdev, p.clone());
+                                            let path = if hdev == 0 {
+                                                String::new()
+                                            } else {
+                                                match kbm_paths.get(&hdev) {
+                                                    Some(p) if !p.is_empty() => p.clone(),
+                                                    _ => {
+                                                        let p = device_path(hdev);
+                                                        if !p.is_empty() {
+                                                            kbm_paths.insert(hdev, p.clone());
+                                                        }
+                                                        p
                                                     }
-                                                    p
                                                 }
                                             };
                                             // MOUSE-SIDE REMAP SHIM: feed middle/X button edges

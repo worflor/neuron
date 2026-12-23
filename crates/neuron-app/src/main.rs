@@ -1032,26 +1032,27 @@ fn main() {
 
                 // Tray sync: rebuild the menu only when the truth it renders changed (or after a menu
                 // click, repairing muda's client-side check auto-toggle). Idle cost: 0 heap allocations.
+                // `shared.borrow()` is dropped before `poll_tray.sync(...)` so synchronous OS menu
+                // updates never run while a `RefCell` borrow is live.
                 if tray_due {
-                    let s = shared.borrow();
-                    let device = st.get_selected_device_name();
-                    let device_str = device.as_str();
-                    let effect_idx = usize::try_from(st.get_applied_effect()).ok();
-                    let paused = neuron::writes::writes_paused();
-                    let armed = neuron::action::input_armed();
-                    let hyper = st.get_hypershift_on();
-                    let can_light = st.get_sel_can_light();
-                    let brightness = st.get_brightness().round() as i32;
-                    let can_dpi = st.get_sel_can_dpi();
-                    let dpi_val = st.get_dpi().round() as i32;
-                    let dpi_stages = st.get_dpi_stage_nums();
-                    let effects_model = st.get_effects();
-                    let upd_phase = st.get_update_phase();
-                    let upd_ver = st.get_update_version();
-                    let upd_step = (st.get_update_progress().clamp(0.0, 1.0) * 10.0).floor() as u8;
-                    poll_tray.sync_if_changed(
-                        acted,
-                        |cur| {
+                    let next_snap = {
+                        let s = shared.borrow();
+                        let device = st.get_selected_device_name();
+                        let device_str = device.as_str();
+                        let effect_idx = usize::try_from(st.get_applied_effect()).ok();
+                        let paused = neuron::writes::writes_paused();
+                        let armed = neuron::action::input_armed();
+                        let hyper = st.get_hypershift_on();
+                        let can_light = st.get_sel_can_light();
+                        let brightness = st.get_brightness().round() as i32;
+                        let can_dpi = st.get_sel_can_dpi();
+                        let dpi_val = st.get_dpi().round() as i32;
+                        let dpi_stages = st.get_dpi_stage_nums();
+                        let effects_model = st.get_effects();
+                        let upd_phase = st.get_update_phase();
+                        let upd_ver = st.get_update_version();
+                        let upd_step = (st.get_update_progress().clamp(0.0, 1.0) * 10.0).floor() as u8;
+                        let dirty = poll_tray.needs_sync(acted, |cur| {
                             use slint::Model;
                             if cur.active != s.rt.active_profile
                                 || cur.effect != effect_idx
@@ -1097,10 +1098,10 @@ fn main() {
                                 }
                                 _ => false,
                             }
-                        },
-                        || {
+                        });
+                        if dirty {
                             use slint::Model;
-                            TraySnapshot {
+                            Some(TraySnapshot {
                                 profiles: s.rt.profiles.iter().map(|p| p.name.clone()).collect(),
                                 effects: effect_names(&st),
                                 active: s.rt.active_profile.clone(),
@@ -1113,9 +1114,14 @@ fn main() {
                                 update: (!upd_phase.is_empty()).then(|| {
                                     (upd_phase.to_string(), upd_ver.to_string(), upd_step)
                                 }),
-                            }
-                        },
-                    );
+                            })
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(snap) = next_snap {
+                        poll_tray.sync(&snap, true);
+                    }
                 }
             });
             if std::panic::catch_unwind(tick).is_err() {

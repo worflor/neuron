@@ -623,14 +623,16 @@ impl Prefs {
 
     /// Persist the prefs back to `app.toml`. Returns a status line.
     pub fn save(&self) -> Result<(), String> {
+        let path = Self::path();
         let body = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        neuron::salvage::atomic_write(&Self::path(), body.as_bytes()).map_err(|e| e.to_string())?;
+        neuron::salvage::atomic_write(&path, body.as_bytes()).map_err(|e| e.to_string())?;
         *LIGHTING_SNAPSHOT.get_or_init(|| Mutex::new(BTreeMap::new()))
             .lock().unwrap_or_else(std::sync::PoisonError::into_inner) = self.lighting.clone();
-        let path = Self::path();
-        *PREFS_CACHE.get_or_init(|| Mutex::new((path.clone(), self.clone())))
-            .lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (path, self.clone());
+        let cell = PREFS_CACHE.get_or_init(|| Mutex::new((path.clone(), self.clone())));
+        let mut guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = (path, self.clone());
         PREFS_DIRTY.store(false, Ordering::Release);
+        drop(guard);
         Ok(())
     }
 
@@ -1705,8 +1707,10 @@ pub fn refresh_lighting_snapshot() {
         .lock().unwrap_or_else(std::sync::PoisonError::into_inner) = fresh.lighting.clone();
     let path = Prefs::path();
     let cell = PREFS_CACHE.get_or_init(|| Mutex::new((path.clone(), fresh.clone())));
-    *cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (path, fresh);
+    let mut guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = (path, fresh);
     PREFS_DIRTY.store(false, Ordering::Release);
+    drop(guard);
 }
 
 /// Mark the in-memory prefs cache stale so the next cached read reloads `app.toml` from disk.
