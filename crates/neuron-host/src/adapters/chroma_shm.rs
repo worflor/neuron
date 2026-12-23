@@ -1303,7 +1303,7 @@ pub mod server {
             // without forming any Rust reference into shared memory.
             unsafe {
                 let src = s.view.add(off);
-                if (src as usize) % 8 == 0 {
+                if (src as usize).is_multiple_of(8) {
                     let mut chunks = rec.chunks_exact_mut(8);
                     let mut chunk_idx = 0usize;
                     for dst in chunks.by_ref() {
