@@ -282,14 +282,14 @@ fn luma_model() -> &'static neuron::assist::learned::Learned {
     let live_gen = crate::glue::colorsense::taste_generation();
     if SYNCED_TASTE.load(std::sync::atomic::Ordering::Acquire) != live_gen {
         static RELEARN_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        if let Ok(_guard) = RELEARN_LOCK
+        let _guard = RELEARN_LOCK
             .get_or_init(|| std::sync::Mutex::new(()))
-            .try_lock()
-        {
-            if SYNCED_TASTE.load(std::sync::atomic::Ordering::Acquire) != live_gen {
-                let _ = model.relearn(&neuron::runroot::run_root().join("models"));
-                SYNCED_TASTE.store(live_gen, std::sync::atomic::Ordering::Release);
-            }
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cur_gen = crate::glue::colorsense::taste_generation();
+        if SYNCED_TASTE.load(std::sync::atomic::Ordering::Acquire) != cur_gen {
+            let _ = model.relearn(&neuron::runroot::run_root().join("models"));
+            SYNCED_TASTE.store(cur_gen, std::sync::atomic::Ordering::Release);
         }
     }
     model
@@ -465,13 +465,22 @@ struct TriadCache {
 impl TriadCache {
     const CAP: usize = 256;
 
-    fn sync_context(&mut self, ctx: u64) {
+    /// Advance `context_gen` monotonically across `(pal_gen, taste_gen)`.
+    /// Returns `false` if `ctx` is strictly older in either component so stale workers
+    /// can never roll back `context_gen` or overwrite fresh cached triads.
+    fn sync_context(&mut self, ctx: u64) -> bool {
+        let (cur_pal, cur_taste) = (self.context_gen >> 32, self.context_gen & 0xFFFF_FFFF);
+        let (new_pal, new_taste) = (ctx >> 32, ctx & 0xFFFF_FFFF);
+        if new_pal < cur_pal || new_taste < cur_taste {
+            return false;
+        }
         if self.context_gen != ctx {
             self.context_gen = ctx;
             self.entries.clear();
             self.order.clear();
             self.in_flight.clear();
         }
+        true
     }
 
     fn insert(&mut self, key: u32, triad: InkTriad) {
@@ -502,7 +511,10 @@ fn warm_ink_triads(colors: Vec<u32>) {
                 let mut guard = triad_cache()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.sync_context(ctx);
+                if !guard.sync_context(ctx) {
+                    guard.in_flight.remove(&key);
+                    continue;
+                }
                 if guard.entries.contains_key(&key) {
                     guard.in_flight.remove(&key);
                     continue;
@@ -1901,7 +1913,7 @@ fn analytical_shape_sdf(p: (f32, f32), shape: &neuron::shapes::Shape) -> (f32, f
             if !cx.is_finite() || !cy.is_finite() || !rx.is_finite() || !ry.is_finite() {
                 return (0.0, 0.0, 1.0, 0.0);
             }
-            let (cx, cy, rx, ry) = (cx as f32, cy as f32, (rx as f32).max(1.0), (ry as f32).max(1.0));
+            let (cx, cy, rx, ry) = (cx as f32, cy as f32, (rx as f32).abs().max(1.0), (ry as f32).abs().max(1.0));
             if !rx.is_finite() || !ry.is_finite() || !(rx * rx).is_finite() || !(ry * ry).is_finite() {
                 return (0.0, 0.0, 1.0, 0.0);
             }
@@ -1922,8 +1934,9 @@ fn analytical_shape_sdf(p: (f32, f32), shape: &neuron::shapes::Shape) -> (f32, f
                 let (st, ct) = th.sin_cos();
                 let f = diff * ct * st - rx * qx * st + ry * qy * ct;
                 let df = diff * (ct * ct - st * st) - rx * qx * ct - ry * qy * st;
-                if df.abs() > 1e-6 {
-                    th = (th - f / df).clamp(0.0, std::f32::consts::FRAC_PI_2);
+                let step = f / df;
+                if df.abs() > 1e-6 && step.is_finite() {
+                    th = (th - step).clamp(0.0, std::f32::consts::FRAC_PI_2);
                 }
             }
             let (st, ct) = th.sin_cos();
@@ -3621,6 +3634,10 @@ mod imp {
                                             );
                                         }
                                     }
+                                    let new_dmin = vec![f32::MAX; new_count];
+                                    let new_smin = vec![0.0f32; new_count];
+                                    let new_base = vec![0u32; new_count];
+                                    let new_clean = vec![0u32; new_count];
                                     history.translate(dx, dy);
                                     surf = new_surf;
                                     hwnd = surf.hwnd();
@@ -3631,10 +3648,10 @@ mod imp {
                                     h = nh;
                                     count = new_count;
                                     std::ptr::write_bytes(px, 0, count);
-                                    dmin = vec![f32::MAX; count];
-                                    smin = vec![0.0f32; count];
-                                    base = vec![0u32; count];
-                                    clean = vec![0u32; count];
+                                    dmin = new_dmin;
+                                    smin = new_smin;
+                                    base = new_base;
+                                    clean = new_clean;
                                     live = None;
                                     live_bbox = None;
                                     pings.clear();
@@ -4513,10 +4530,12 @@ mod imp {
         let (x0, y0) = (xi as i32, yi as i32);
         let u = fx * fx * (3.0 - 2.0 * fx);
         let v = fy * fy * (3.0 - 2.0 * fy);
+        let x1 = x0.wrapping_add(1);
+        let y1 = y0.wrapping_add(1);
         let a = bnoise(x0, y0, seed);
-        let b = bnoise(x0 + 1, y0, seed);
-        let c = bnoise(x0, y0 + 1, seed);
-        let e = bnoise(x0 + 1, y0 + 1, seed);
+        let b = bnoise(x1, y0, seed);
+        let c = bnoise(x0, y1, seed);
+        let e = bnoise(x1, y1, seed);
         let top = a + (b - a) * u;
         let bot = c + (e - c) * u;
         top + (bot - top) * v
@@ -5687,7 +5706,7 @@ mod imp {
 #[cfg(windows)]
 mod palette {
     use super::{
-        board_save, curate_board_swatches, luma_model, unpack_pos, BoardState, Cmd, CurateKind,
+        board_save, curate_board_swatches, unpack_pos, BoardState, Cmd, CurateKind,
         BRUSHES, PALETTE, PAL_PIN, PAL_POS, SIZES, SWATCH_GRAPHITE,
     };
     use crate::ui::AppWindow;
