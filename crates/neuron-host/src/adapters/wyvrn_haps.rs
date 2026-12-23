@@ -559,7 +559,7 @@ fn evaluate_perception(p: &HapsPerception, t: f32) -> (f32, f32, f32) {
                 continue;
             }
             let local_t = t - start;
-            let gain = p_gain * m_gain * finite_or_zero(note.m_gain).max(0.0);
+            let gain = finite_or_zero(p_gain * m_gain * finite_or_zero(note.m_gain).max(0.0)).clamp(0.0, max_cap);
             if note.m_haptic_effect.m_type.is_some() {
                 // Transient shock note (e.g., 22 ms impulse).
                 let env = 1.0 - (local_t / len).clamp(0.0, 1.0);
@@ -811,6 +811,9 @@ impl HapticMixer {
     pub fn sample_for_target(&mut self, device_target: HapticTarget, now_secs: f64) -> HapticFrame {
         if !now_secs.is_finite() {
             return HapticFrame::default();
+        }
+        if device_target == HapticTarget::All {
+            return self.sample_body_frame(now_secs);
         }
         self.prune(now_secs);
 
@@ -1381,5 +1384,28 @@ mod tests {
             frame.left.amplitude >= 0.8,
             "narrow Hand High/Override click must not silence body-wide All explosion: {frame:?}"
         );
+    }
+
+    #[test]
+    fn overflowing_gain_on_silent_note_never_emits_full_scale_vibration() {
+        let haps = HapsFile::parse_json(
+            r#"{
+              "m_gain": 1.0,
+              "m_vibration": {
+                "m_gain": 1e20, "m_maximum": 1.0,
+                "m_melodies": [{ "m_gain": 1e20, "m_notes": [{
+                  "m_gain": 1.0, "m_startingPoint": 0.0, "m_length": 0.5,
+                  "m_hapticEffect": {
+                    "m_amplitudeModulation": { "m_keyframes": [
+                      { "m_time": 0.0, "m_value": 0.0 }, { "m_time": 0.5, "m_value": 0.0 }
+                    ]}
+                  }
+                }]}]
+              }
+            }"#,
+        )
+        .unwrap();
+        let s = haps.evaluate(0.1);
+        assert!(s.amplitude.is_finite() && s.amplitude == 0.0, "expected exact 0.0, got {s:?}");
     }
 }

@@ -60,6 +60,7 @@ struct Motors {
 
 impl Drop for Motors {
     fn drop(&mut self) {
+        let _ = self.send(Rumble::OFF);
         // SAFETY: `pp` came from HidD_GetPreparsedData in `Motors::open` and is freed only here.
         unsafe {
             HidD_FreePreparsedData(self.pp);
@@ -97,10 +98,21 @@ impl Motors {
                 HidD_FreePreparsedData(pp);
                 return None;
             }
-            let mag = vcaps[..usize::from(n)]
-                .iter()
-                .find(|v| v.UsagePage == PID && v.IsRange == 0 && v.Anonymous.NotRange.Usage == MAGNITUDE)
-                .map(|v| (usize::from(v.ReportCount), v.LogicalMax.max(1), v.ReportID));
+            let mag = (caps.OutputReportByteLength > 0)
+                .then(|| {
+                    vcaps[..usize::from(n)]
+                        .iter()
+                        .find(|v| {
+                            v.UsagePage == PID
+                                && v.IsRange == 0
+                                && v.Anonymous.NotRange.Usage == MAGNITUDE
+                                && v.ReportCount > 0
+                                && v.BitSize == 8
+                                && v.LogicalMax <= 255
+                        })
+                        .map(|v| (usize::from(v.ReportCount), v.LogicalMax.max(1), v.ReportID))
+                })
+                .flatten();
             let transport = if mag.is_some() { crate::transport::open_path(path).ok() } else { None };
             match (mag, transport) {
                 (Some((count, max, report_id)), Some(transport)) => {

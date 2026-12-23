@@ -688,12 +688,12 @@ pub fn apply_protocol_prefs() {
                 s.handle.release_owner(shm.src);
                 #[cfg(windows)]
                 {
-                    let wyvrn_id = shm.wyvrn_owner.load(Ordering::Relaxed);
+                    if let Some(ref pump) = shm._wyvrn {
+                        pump.stop.store(true, Ordering::Release);
+                    }
+                    let wyvrn_id = shm.wyvrn_owner.load(Ordering::Acquire);
                     if wyvrn_id != 0 {
                         s.handle.release_owner(SourceId(wyvrn_id));
-                    }
-                    if let Some(ref pump) = shm._wyvrn {
-                        pump.stop.store(true, Ordering::Relaxed);
                     }
                 }
                 retired_shm = Some(shm);
@@ -1120,6 +1120,11 @@ impl WyvrnPump {
                             false
                         }
                     });
+                }
+                if liveness_ticks.is_multiple_of(30)
+                    || ((!active_wb.is_empty() || !active_pads.is_empty())
+                        && liveness_ticks.is_multiple_of(5))
+                {
                     if let Some(pid) = adapter.active_pid() {
                         if !process_alive(pid) {
                             adapter.unload_game(&mut host);
@@ -1164,6 +1169,7 @@ impl WyvrnPump {
                         let silent = mapped.wideband.amplitude <= 0.005 && mapped.wideband.transient <= 0.005;
                         if !silent || !active_wb.is_empty() {
                             if silent {
+                                wb_gamut.reset();
                                 for dev in active_wb.drain() {
                                     let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
                                 }
@@ -1202,6 +1208,7 @@ impl WyvrnPump {
                             && mapped.rumble.right_trigger <= 0.005;
                         if !silent || !active_pads.is_empty() {
                             if silent {
+                                pad_gamut.reset();
                                 for pad in active_pads.drain() {
                                     let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
                                 }

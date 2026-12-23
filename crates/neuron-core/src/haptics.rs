@@ -36,7 +36,7 @@ pub trait Sink: Send + Sync {
     fn set(&self, device: &str, rumble: Rumble) -> bool;
 }
 
-static SINKS: Mutex<Vec<Box<dyn Sink>>> = Mutex::new(Vec::new());
+static SINKS: Mutex<Vec<std::sync::Arc<dyn Sink>>> = Mutex::new(Vec::new());
 /// Per device, bumped per pulse so an older pulse's stop never cuts a newer one short on the same
 /// device (and never spares another device's motors).
 static GENERATION: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
@@ -57,35 +57,52 @@ fn current(device: &str, generation: u64) -> bool {
         == Some(&generation)
 }
 
+/// Maximum duration of a single `pulse()` or `play()` step so a bad caller cannot pin a worker
+/// thread and motor indefinitely.
+const MAX_PULSE_MS: u64 = 60_000;
+
 /// Register a backend.
 pub fn register(sink: Box<dyn Sink>) {
-    SINKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(sink);
+    SINKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(std::sync::Arc::from(sink));
 }
 
 /// Set a device's motors until changed, through every backend that owns it (an API can accept a
 /// device and still not reach its motors, so none is trusted to be the only one). `false` when no
-/// backend owns the device.
+/// backend owns the device. Releases the global registry lock before invoking any sink I/O so a
+/// stalled HID write never freezes `stop_all()` or other backends.
 pub fn set(device: &str, rumble: Rumble) -> bool {
-    SINKS
+    let sinks: Vec<std::sync::Arc<dyn Sink>> = SINKS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    sinks
         .iter()
         .fold(false, |owned, s| s.set(device, rumble) | owned)
 }
 
 /// Vibrate `device` for `ms` milliseconds, then stop. A newer pulse supersedes an older one.
 pub fn pulse(device: &str, rumble: Rumble, ms: u64) -> bool {
+    let ms = ms.min(MAX_PULSE_MS);
     let generation = bump(device);
     if !set(device, rumble) {
         return false;
     }
-    let device = device.to_string();
-    crate::worker::spawn_detached("neuron-haptics", move || {
+    let dev = device.to_string();
+    if !crate::worker::spawn_detached("neuron-haptics", move || {
         std::thread::sleep(Duration::from_millis(ms));
-        if current(&device, generation) {
-            set(&device, Rumble::OFF);
+        if current(&dev, generation) {
+            set(&dev, Rumble::OFF);
         }
-    });
+    }) {
+        // Fail-safe: never leave motors latched ON when the stop timer thread could not spawn.
+        if current(device, generation) {
+            set(device, Rumble::OFF);
+        }
+        return false;
+    }
     true
 }
 
@@ -97,21 +114,26 @@ pub fn play(device: &str, steps: Vec<(Rumble, u64)>) -> bool {
     if !set(device, *first) {
         return false;
     }
-    let device = device.to_string();
-    crate::worker::spawn_detached("neuron-haptics", move || {
+    let dev = device.to_string();
+    if !crate::worker::spawn_detached("neuron-haptics", move || {
         for (i, (r, ms)) in steps.iter().enumerate() {
-            if !current(&device, generation) {
+            if !current(&dev, generation) {
                 return;
             }
             if i > 0 {
-                set(&device, *r);
+                set(&dev, *r);
             }
-            std::thread::sleep(Duration::from_millis(*ms));
+            std::thread::sleep(Duration::from_millis((*ms).min(MAX_PULSE_MS)));
         }
-        if current(&device, generation) {
-            set(&device, Rumble::OFF);
+        if current(&dev, generation) {
+            set(&dev, Rumble::OFF);
         }
-    });
+    }) {
+        if current(device, generation) {
+            set(device, Rumble::OFF);
+        }
+        return false;
+    }
     true
 }
 

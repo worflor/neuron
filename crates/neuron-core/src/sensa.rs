@@ -444,9 +444,6 @@ where
         if !device.eq_ignore_ascii_case(&self.device_key) {
             return false;
         }
-        if !self.allow_unchecked_for_test && !sensa_writes_enabled() {
-            return false;
-        }
         let mut guard = self
             .state
             .lock()
@@ -458,11 +455,20 @@ where
             sample.frequency_hz,
             sample.transient,
         );
-        for pkt in &pkts {
+        let is_disable = !next.active;
+        // Always permit disabling an already-active/dirty actuator even if NEURON_SENSA_WRITE
+        // was cleared mid-session, so stop_all() and teardown can never leave hardware buzzing.
+        if !self.allow_unchecked_for_test
+            && !sensa_writes_enabled()
+            && !(is_disable && (guard.active || guard.needs_disable))
+        {
+            return false;
+        }
+        for (i, pkt) in pkts.iter().enumerate() {
             if !(self.write_report)(pkt) {
-                let was_stopping = !next.active;
+                let must_disable = guard.active || guard.needs_disable || is_disable || i > 0;
                 guard.reset();
-                if was_stopping {
+                if must_disable {
                     guard.needs_disable = true;
                 }
                 return false;
@@ -756,6 +762,40 @@ mod tests {
             writes.load(Ordering::Relaxed) - before,
             2,
             "OFF after a failed OFF must still emit [intensity=0, apply]"
+        );
+    }
+
+    #[test]
+    fn partial_on_write_failure_marks_needs_disable_for_next_off() {
+        use crate::haptics::{WidebandHaptic, WidebandSink};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fail_on_apply = Arc::new(AtomicBool::new(true));
+        let calls_c = Arc::clone(&calls);
+        let fail_c = Arc::clone(&fail_on_apply);
+        let sink = KrakenV4ProSink::new_for_test(
+            "kraken-partial-on",
+            KrakenLink::WirelessHub,
+            move |_pkt| {
+                let idx = calls_c.fetch_add(1, Ordering::Relaxed);
+                // Let packets 0..3 hit the wire, fail on packet 4 (Apply).
+                !(fail_c.load(Ordering::Relaxed) && idx == 4)
+            },
+        );
+        let on = WidebandHaptic { amplitude: 0.7, frequency_hz: 120.0, transient: 0.0 };
+        assert!(!sink.set_wideband("kraken-partial-on", on));
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
+
+        // Now link recovers and stop_all() sends OFF -> MUST emit [intensity=0, apply]!
+        fail_on_apply.store(false, Ordering::Relaxed);
+        let before = calls.load(Ordering::Relaxed);
+        assert!(sink.set_wideband("kraken-partial-on", WidebandHaptic::OFF));
+        assert_eq!(
+            calls.load(Ordering::Relaxed) - before,
+            2,
+            "partial ON write failure must schedule disable retry on next OFF"
         );
     }
 }

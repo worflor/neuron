@@ -1406,12 +1406,16 @@ pub mod server {
                     // Require a 1-slot safety margin if the head moved while we read.
                     let head_safe = after == before
                         || (adv < RING_SLOT_COUNT_U32 && dist_after.saturating_add(1) < RING_SLOT_COUNT_U32);
-                    if head_safe && saw_nul {
-                        if let Ok(decoded) = String::from_utf16(&units) {
-                            return if decoded.is_empty() {
-                                SlotRead::Empty
-                            } else {
-                                SlotRead::Ok(decoded)
+                    if head_safe {
+                        if !saw_nul && after == before {
+                            // Unterminated slot with a stationary head: malformed payload, do not
+                            // stall subsequent records behind 3 torn retries.
+                            return SlotRead::Empty;
+                        }
+                        if saw_nul {
+                            return match String::from_utf16(&units) {
+                                Ok(decoded) if !decoded.is_empty() => SlotRead::Ok(decoded),
+                                _ => SlotRead::Empty,
                             };
                         }
                     }

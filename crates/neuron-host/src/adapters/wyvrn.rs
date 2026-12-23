@@ -363,6 +363,11 @@ impl EventRingReader {
                     if self.deferred_polls <= MAX_TORN_DEFERRALS {
                         self.stats.torn_retries += 1;
                         self.last_counter = Some(last_committed);
+                        if last_committed != prev && self.lapped_accounted_to.is_some() {
+                            let advanced = last_committed.wrapping_add(RING_SLOT_COUNT_U32);
+                            let safe_acct = if advanced == 0 { 1 } else { advanced };
+                            self.lapped_accounted_to = Some(safe_acct);
+                        }
                         return out;
                     }
                     self.stats.torn_dropped += 1;
@@ -1340,7 +1345,7 @@ fn normalize_command(raw: RawCommand) -> WyvrnCommandSpec {
                 stop_animation: ce.stop_animation.unwrap_or(false),
                 stop_category: ce.stop_category.as_deref().and_then(ChromaCategory::from_name),
                 stop_all: ce.stop_all.unwrap_or(false),
-                crossfade_frames: ce.crossfade.unwrap_or(0),
+                crossfade_frames: ce.crossfade.unwrap_or(0).min(300),
                 hotkeys: ce
                     .hotkeys
                     .unwrap_or_default()
@@ -2470,7 +2475,7 @@ const MAX_SUBDIRS_PER_DIR: usize = 256;
 
 fn is_windows_reserved_name(comp: &str) -> bool {
     let trimmed = comp.trim_end_matches([' ', '.']);
-    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let stem = trimmed.split('.').next().unwrap_or(trimmed).trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
     matches!(
         upper.as_str(),
@@ -4276,5 +4281,11 @@ mod tests {
             }
         });
         assert_eq!(out, vec!["v1;play;Recovered".to_string()]);
+    }
+
+    #[test]
+    fn reserved_name_rejects_space_before_extension() {
+        assert!(HapticCatalog::sanitize_archive_entry_path("Game/CON .chroma").is_err());
+        assert!(HapticCatalog::sanitize_archive_entry_path("Game/LPT1 .config").is_err());
     }
 }

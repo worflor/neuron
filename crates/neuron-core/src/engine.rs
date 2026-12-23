@@ -530,6 +530,11 @@ impl Engine {
     /// de-duped layer names.
     #[must_use]
     pub fn layers_activated_by(&self, fired: &Trigger) -> Vec<String> {
+        // Fair-play barrier: game telemetry (Chroma GameLight, WYVRN, etc.) may never hold or
+        // shift a HyperShift layer.
+        if fired.is_game_event() {
+            return Vec::new();
+        }
         let mut out: Vec<String> = self
             .layers
             .iter()
