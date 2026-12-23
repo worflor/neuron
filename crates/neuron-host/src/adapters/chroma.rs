@@ -1273,6 +1273,49 @@ mod tests {
     }
 
     #[test]
+    fn custom_key_param_key_overrides_base_including_explicit_black() {
+        let mut k = kernel();
+        let mut srv = srv();
+        let now = Instant::now();
+        let id = open_session(&mut srv, &mut k, now);
+        // Base color: all green (BGR 0x00FF00)
+        let color = vec![vec![0x00FF00u32; 22]; 6];
+        let mut key = vec![vec![0u32; 22]; 6];
+        key[0][0] = 0x0100_00FF; // key-flag + red -> overrides (0,0) to red
+        key[0][1] = 0x0100_0000; // key-flag + black -> overrides (0,1) to black
+        let r = srv.handle(
+            &req(
+                "PUT",
+                &format!("/razer/chromasdk/sess/{id}/keyboard"),
+                serde_json::json!({ "effect": "CHROMA_CUSTOM_KEY", "param": { "color": color, "key": key } }),
+            ),
+            &mut k,
+            now,
+        );
+        let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+        assert_eq!(v["result"].as_i64(), Some(rz::SUCCESS));
+        let frame = k.resolve("kbd", now).unwrap();
+        assert_eq!(frame[0], Some(Rgb(255, 0, 0)));
+        assert_eq!(frame[1], Some(Rgb(0, 0, 0)));
+        assert_eq!(frame[2], Some(Rgb(0, 255, 0)));
+    }
+
+    #[test]
+    fn device_kind_and_uri_host_are_case_insensitive_and_routable() {
+        assert_eq!(device_kind("Keyboard"), Some(SurfaceKind::Keyboard));
+        assert_eq!(device_kind("MousePad"), Some(SurfaceKind::Mousepad));
+        assert_eq!(device_kind("ChromaLink"), Some(SurfaceKind::Generic));
+        let mut k = kernel();
+        let mut srv = srv();
+        let now = Instant::now();
+        let mut init_req = req("POST", "/razer/chromasdk", serde_json::json!({ "title": "CaseTest" }));
+        init_req.host = Some("127.0.0.1:54235".to_string());
+        let r = srv.handle(&init_req, &mut k, now);
+        let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+        assert!(v["uri"].as_str().unwrap().starts_with("http://127.0.0.1:54235/razer/chromasdk/sess/"));
+    }
+
+    #[test]
     fn batch_effects_apply_in_sequence_with_results() {
         let mut k = kernel();
         let mut srv = srv();

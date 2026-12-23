@@ -1805,6 +1805,10 @@ pub mod server {
                 // Activated: the only ongoing work is a cheap liveness check. A dead PID
                 // (game closed) → drop it so a relaunch is picked up. Nothing is re-poked.
                 if !process_alive(pid) {
+                    let appreg_ref = appreg.as_ref().map_or((0, 0), |s| (s.view as usize, s.size));
+                    // SAFETY: `appreg_ref` is either `(0, 0)` or a live mapped `APP_REGISTRY` view
+                    // kept alive by `appreg: Arc<MappedSection>` for the duration of this thread.
+                    unsafe { clear_app_registry(appreg_ref) };
                     activated = None;
                     discovery.rearm(std::time::Instant::now());
                 }
@@ -1854,6 +1858,24 @@ pub mod server {
     /// # Safety
     /// Each `(ptr, size)` must be either `(0, _)` (skipped) or the live mapped view of the named
     /// section with at least the asserted size; `ptr` need not be aligned (`write_unaligned`).
+    /// Zero `APP_REGISTRY` count on client exit so stale dead PIDs do not remain visible.
+    ///
+    /// # Safety
+    /// `(ptr, size)` must be either `(0, _)` or a live mapped `APP_REGISTRY` view of at least 4 bytes.
+    unsafe fn clear_app_registry(appreg: (usize, usize)) {
+        let (ap, ap_size) = appreg;
+        if ap != 0 && ap_size >= 4 {
+            let p = ap as *mut u8;
+            if ap.is_multiple_of(std::mem::align_of::<u32>()) {
+                std::sync::atomic::AtomicU32::from_ptr(p.cast::<u32>())
+                    .store(0u32, std::sync::atomic::Ordering::Release);
+            } else {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                std::ptr::write_unaligned(p.cast::<u32>(), 0u32);
+            }
+        }
+    }
+
     unsafe fn write_grant(appreg: (usize, usize), sessinfo: (usize, usize), pid: u32, sess: u32) {
         let (ap, ap_size) = appreg;
         if ap != 0 && ap_size >= APP_REGISTRY_RECORD0 + 0x10 {

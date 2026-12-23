@@ -692,8 +692,13 @@ fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::
         503 => "Service Unavailable",
         _ => "OK",
     };
+    let conn = if resp.status == 413 || resp.status == 431 {
+        "close"
+    } else {
+        "keep-alive"
+    };
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
         resp.status,
         reason,
         resp.body.len()

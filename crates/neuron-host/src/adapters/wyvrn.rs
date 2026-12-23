@@ -2168,26 +2168,33 @@ pub struct GameCatalogEntry {
     pub chroma_assets: HashMap<String, ChromaAnimation>,
     /// Normalized lowercase relative stem (forward slashes, no extension) -> parsed `.haps`.
     pub haps_assets: HashMap<String, HapsFile>,
+    /// O(1) basename -> full normalized key index for subfolder-omitted lookups.
+    chroma_basenames: HashMap<String, String>,
+    /// O(1) basename -> full normalized key index for subfolder-omitted lookups.
+    haps_basenames: HashMap<String, String>,
 }
 
 impl GameCatalogEntry {
     pub fn insert_chroma(&mut self, stem: &str, anim: ChromaAnimation) {
-        self.chroma_assets.insert(normalize_asset_stem(stem), anim);
+        let key = normalize_asset_stem(stem);
+        let base = key.rsplit('/').next().unwrap_or(&key).to_string();
+        self.chroma_basenames.entry(base).or_insert_with(|| key.clone());
+        self.chroma_assets.insert(key, anim);
     }
 
     pub fn insert_haps(&mut self, stem: &str, haps: HapsFile) {
-        self.haps_assets.insert(normalize_asset_stem(stem), haps);
+        let key = normalize_asset_stem(stem);
+        let base = key.rsplit('/').next().unwrap_or(&key).to_string();
+        self.haps_basenames.entry(base).or_insert_with(|| key.clone());
+        self.haps_assets.insert(key, haps);
     }
 
     pub fn get_chroma(&self, stem: &str) -> Option<&ChromaAnimation> {
         let key = normalize_asset_stem(stem);
         self.chroma_assets.get(&key).or_else(|| {
-            // Fallback: match by basename if config omitted a subfolder.
             let base = key.rsplit('/').next().unwrap_or(&key);
-            self.chroma_assets
-                .iter()
-                .find(|(k, _)| k.rsplit('/').next() == Some(base))
-                .map(|(_, v)| v)
+            let full = self.chroma_basenames.get(base)?;
+            self.chroma_assets.get(full)
         })
     }
 
@@ -2195,10 +2202,8 @@ impl GameCatalogEntry {
         let key = normalize_asset_stem(stem);
         self.haps_assets.get(&key).or_else(|| {
             let base = key.rsplit('/').next().unwrap_or(&key);
-            self.haps_assets
-                .iter()
-                .find(|(k, _)| k.rsplit('/').next() == Some(base))
-                .map(|(_, v)| v)
+            let full = self.haps_basenames.get(base)?;
+            self.haps_assets.get(full)
         })
     }
 }
@@ -2608,6 +2613,8 @@ fn load_game_folder(
         config,
         chroma_assets: HashMap::new(),
         haps_assets: HashMap::new(),
+        chroma_basenames: HashMap::new(),
+        haps_basenames: HashMap::new(),
     };
     let mut loaded_files = 0usize;
     let mut scanned_entries = 0usize;
