@@ -646,7 +646,6 @@ fn eval_curve(curve: &HapsCurve, local_t: f32, note_len: f32) -> f32 {
 #[derive(Clone, Debug)]
 struct ActiveHaptic {
     command_id: String,
-    effect_name: String,
     haps: HapsFile,
     duration_secs: f32,
     priority: WyvrnPriority,
@@ -696,7 +695,7 @@ impl HapticMixer {
     pub fn trigger(
         &mut self,
         command_id: &str,
-        effect_name: &str,
+        _effect_name: &str,
         haps: HapsFile,
         priority: WyvrnPriority,
         mixing: HapticMixing,
@@ -745,7 +744,6 @@ impl HapticMixer {
         }
         self.active.push(ActiveHaptic {
             command_id: command_id.to_string(),
-            effect_name: effect_name.to_string(),
             haps,
             duration_secs,
             priority,
@@ -768,8 +766,7 @@ impl HapticMixer {
             return;
         }
         self.active.retain(|a| {
-            !ids.iter()
-                .any(|id| id.eq_ignore_ascii_case(&a.command_id) || id.eq_ignore_ascii_case(&a.effect_name))
+            !ids.iter().any(|id| id.eq_ignore_ascii_case(&a.command_id))
         });
     }
 

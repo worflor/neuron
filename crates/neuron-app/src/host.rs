@@ -646,6 +646,7 @@ fn game_device_scope(bridge: &Bridge) -> Vec<GameDeviceScope> {
 /// are closed.
 pub fn apply_protocol_prefs() {
     let mut retired_clients: Vec<OrgbClientConn> = Vec::new();
+    let mut retired_shm = None;
     let mut g = guard();
     let Some(s) = g.as_mut() else { return };
     refresh_paint_policies(&s.chroma_policy, &s.openrgb_policy, &s.bridge);
@@ -685,6 +686,7 @@ pub fn apply_protocol_prefs() {
         (false, true) => {
             if let Some(shm) = s.chroma_shm.take() {
                 s.handle.release_owner(shm.src);
+                retired_shm = Some(shm);
             }
             s.chroma_native_error = None;
         }
@@ -740,6 +742,7 @@ pub fn apply_protocol_prefs() {
         _ => {}
     }
     drop(g);
+    drop(retired_shm);
     if !retired_clients.is_empty() {
         let _ = crate::worker::spawn_detached("neuron-orgb-retire", move || drop(retired_clients));
     }
@@ -1112,9 +1115,23 @@ impl WyvrnPump {
                 }
 
                 let is_active = adapter.active_game().is_some();
-                wyvrn_active.store(is_active, Ordering::Relaxed);
                 if is_active {
                     adapter.tick(&mut host, now);
+                    wyvrn_active.store(adapter.has_lighting_claims(), Ordering::Relaxed);
+                    if neuron::writes::writes_paused() {
+                        if !active_wb.is_empty() {
+                            wb_gamut.reset();
+                            for dev in active_wb.drain() {
+                                let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+                            }
+                        }
+                        if !active_pads.is_empty() {
+                            pad_gamut.reset();
+                            for pad in active_pads.drain() {
+                                let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
+                            }
+                        }
+                    } else {
                     if !wb_devs.is_empty() {
                         let head = adapter.sample_haptics(HapticTarget::Head, now);
                         let intent = neuron::haptics::TactileIntent {
@@ -1187,7 +1204,9 @@ impl WyvrnPump {
                             let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
                         }
                     }
+                    }
                 } else {
+                    wyvrn_active.store(false, Ordering::Relaxed);
                     // Game unloaded or crashed — reset gamut state and zero all previously driven motors.
                     if !active_wb.is_empty() {
                         wb_gamut.reset();

@@ -263,15 +263,16 @@ impl EventRingReader {
             counter
         } else {
             let d = ring_distance(counter, prev).unwrap_or(0);
-            // Producer restart heuristic: if counter jumped backwards from a normal value to a small
-            // 1..=RING_SLOT_COUNT counter (apparent wrap > 1_000_000), re-baseline instead of
-            // walking backwards into uninitialized high-numbered slots.
-            if counter < prev && d > 1_000_000 && counter <= RING_SLOT_COUNT_U32 {
+            // Producer restart or transient counter regression: if counter jumped backwards
+            // (apparent wrap > 1_000_000), never treat it as a ~4-billion-event burst.
+            if counter < prev && d > 1_000_000 {
                 self.stats.rollbacks += 1;
-                self.deferred_seq = None;
-                self.deferred_polls = 0;
-                self.lapped_accounted_to = None;
-                self.last_counter = Some(counter);
+                if counter <= RING_SLOT_COUNT_U32 {
+                    self.deferred_seq = None;
+                    self.deferred_polls = 0;
+                    self.lapped_accounted_to = None;
+                    self.last_counter = Some(counter);
+                }
                 return Vec::new();
             }
             d
@@ -285,7 +286,11 @@ impl EventRingReader {
                 }
             }
             let newly_lapped = match self.lapped_accounted_to {
-                Some(acct) => ring_distance(counter, acct).unwrap_or(0),
+                Some(acct) => {
+                    let step = ring_distance(counter, acct).unwrap_or(0);
+                    // Guard against transient counter regression wrapping ring_distance to ~u32::MAX.
+                    if step <= 1_000_000 { step } else { 0 }
+                }
                 None => delta - RING_SLOT_COUNT_U32,
             };
             self.stats.lapped_dropped += u64::from(newly_lapped);
@@ -1245,10 +1250,14 @@ impl WyvrnConfig {
         if let Some(exact) = self.external_commands.get(&lower) {
             return Some(exact);
         }
+        let mut budget = MAX_FALLBACK_REGEX_TOTAL_STEPS;
         self.fallback_commands.iter().find(|fb| {
+            if budget == 0 {
+                return false;
+            }
             fb.compiled_regex
                 .as_ref()
-                .is_some_and(|re| re.is_match(current))
+                .is_some_and(|re| re.is_match_budgeted(current, &mut budget))
         })
     }
 
@@ -1410,6 +1419,8 @@ const MAX_NFA_STATES: usize = 512;
 const MAX_GROUP_DEPTH: usize = 16;
 const MAX_REPEAT_BOUND: usize = 64;
 const MAX_REPEAT_EXPANSION: usize = 256;
+/// Cumulative Thompson NFA step budget across all `FallbackCommands` in one `resolve` call.
+const MAX_FALLBACK_REGEX_TOTAL_STEPS: usize = 262_144;
 const MAX_VM_STEPS: usize = 65_536;
 
 /// Defensive cap on nested `Push: true` animation frames per device category.
@@ -1929,6 +1940,15 @@ impl CompiledRegex {
 
     /// Run linear-time NFA simulation (unanchored search unless pattern uses `^`/`$`).
     pub fn is_match(&self, text: &str) -> bool {
+        let mut budget = MAX_FALLBACK_REGEX_TOTAL_STEPS;
+        self.is_match_budgeted(text, &mut budget)
+    }
+
+    /// Run linear-time NFA simulation deducting executed VM steps from a caller-owned `budget`.
+    pub fn is_match_budgeted(&self, text: &str, budget: &mut usize) -> bool {
+        if *budget == 0 {
+            return false;
+        }
         let t_chars: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
         let n = self.insts.len();
         let mut curr: Vec<usize> = Vec::with_capacity(n);
@@ -1936,11 +1956,13 @@ impl CompiledRegex {
         let mut stack: Vec<usize> = Vec::with_capacity(n);
         let mut seen: Vec<u32> = vec![0; n];
         let mut gen_id: u32 = 1;
-        let mut steps_left = t_chars
+        let per_call_cap = t_chars
             .len()
             .saturating_mul(n)
             .saturating_mul(4)
-            .clamp(MAX_VM_STEPS, 1_048_576);
+            .clamp(MAX_VM_STEPS, MAX_FALLBACK_REGEX_TOTAL_STEPS);
+        let initial_steps = per_call_cap.min(*budget);
+        let mut steps_left = initial_steps;
 
         let add_closure = |start_pc: usize,
                            pos: usize,
@@ -1988,9 +2010,10 @@ impl CompiledRegex {
             false
         };
 
-        for pos in 0..=t_chars.len() {
+        let mut matched_any = false;
+        'outer: for pos in 0..=t_chars.len() {
             if steps_left == 0 {
-                return false;
+                break;
             }
             if add_closure(
                 0,
@@ -2003,7 +2026,8 @@ impl CompiledRegex {
                 gen_id,
                 &mut steps_left,
             ) {
-                return true;
+                matched_any = true;
+                break;
             }
             if pos == t_chars.len() {
                 break;
@@ -2038,12 +2062,15 @@ impl CompiledRegex {
                         &mut steps_left,
                     )
                 {
-                    return true;
+                    matched_any = true;
+                    break 'outer;
                 }
             }
             std::mem::swap(&mut curr, &mut next);
         }
-        false
+        let spent = initial_steps.saturating_sub(steps_left);
+        *budget = budget.saturating_sub(spent);
+        matched_any
     }
 }
 
@@ -2319,6 +2346,21 @@ impl HapticCatalog {
 
 fn read_regular_file_bounded(path: &Path, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW (0x20000 on Linux x86_64/aarch64; fallback to lstat check if unsupported).
+        let meta_no_follow = std::fs::symlink_metadata(path)?;
+        if meta_no_follow.file_type().is_symlink() || !meta_no_follow.is_file() {
+            return Ok(None);
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(target_os = "linux")]
+        opts.custom_flags(0x20000);
+        opts.open(path)?
+    };
+    #[cfg(not(unix))]
     let file = std::fs::File::open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.len() > limit {
@@ -2557,8 +2599,8 @@ struct CrossfadeState {
     from_frame: Vec<Rgb>,
     from_rows: usize,
     from_cols: usize,
-    remaining_frames: u32,
-    total_frames: u32,
+    elapsed_secs: f32,
+    total_secs: f32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2576,10 +2618,16 @@ struct ActiveHotkey {
     remaining_frames: Option<u32>,
 }
 
+/// Priority for unmatched WYVRN cross-surface projections: strictly above `band::BASE` and
+/// `band::AMBIENT`, and strictly below `band::SESSION` so native Chroma SHM/REST/OpenRGB
+/// per-device claims always win deterministically over projected fallbacks.
+const WYVRN_PROJECTION_PRIORITY: i32 = band::SESSION - 1;
+
 /// Claimed PolicyLayer handle + shared pixel buffer per surface.
 struct SurfaceClaim {
     id: LayerId,
     leds: usize,
+    priority: i32,
     cells: Arc<Mutex<Vec<Option<Rgb>>>>,
 }
 
@@ -2639,6 +2687,11 @@ impl WyvrnAdapter {
     /// PID of the currently loaded game (if supplied by `v1;load` / `v1;play`).
     pub fn active_pid(&self) -> Option<u32> {
         self.active_pid
+    }
+
+    /// True when WYVRN currently holds at least one active lighting layer on a surface.
+    pub fn has_lighting_claims(&self) -> bool {
+        !self.layers.is_empty()
     }
 
     /// Total number of `play` events processed.
@@ -2719,6 +2772,7 @@ impl WyvrnAdapter {
                 fallback_event,
                 ..
             } => {
+                let req_pid = (*pid).filter(|&p| p != 0);
                 if let Some(g) = game_name.as_deref().filter(|s| !s.trim().is_empty()) {
                     if self
                         .active_game
@@ -2726,6 +2780,14 @@ impl WyvrnAdapter {
                         .is_none_or(|cur| !cur.eq_ignore_ascii_case(g))
                     {
                         self.load_game(g, *pid, host, now, now_secs);
+                    } else if let (Some(cur_pid), Some(p)) = (self.active_pid, req_pid) {
+                        if cur_pid != p {
+                            return;
+                        }
+                    }
+                } else if let (Some(cur_pid), Some(p)) = (self.active_pid, req_pid) {
+                    if cur_pid != p {
+                        return;
                     }
                 }
                 self.dispatch_event_name(event_name, fallback_event.as_deref(), host, now, now_secs);
@@ -3135,8 +3197,8 @@ impl WyvrnAdapter {
             from_frame,
             from_rows,
             from_cols,
-            remaining_frames: ce.crossfade_frames,
-            total_frames: ce.crossfade_frames,
+            elapsed_secs: 0.0,
+            total_secs: (ce.crossfade_frames as f32) * WYVRN_TICK_SECS,
         });
     }
 
@@ -3181,10 +3243,10 @@ impl WyvrnAdapter {
                         }
                         st.active = Some(resumed);
                         st.crossfade = None;
-                    } else if st.idle.is_some() {
+                    } else {
                         st.active = None;
                         st.crossfade = None;
-                        if cat == ChromaCategory::Keyboard {
+                        if st.idle.is_some() && cat == ChromaCategory::Keyboard {
                             kb_anim_running = true;
                         }
                     }
@@ -3201,11 +3263,9 @@ impl WyvrnAdapter {
             }
 
             if let Some(cf) = &mut st.crossfade {
-                let step = ((dt / WYVRN_TICK_SECS).round() as u32).max(u32::from(dt > 0.0));
-                if step >= cf.remaining_frames {
+                cf.elapsed_secs += dt;
+                if cf.elapsed_secs >= cf.total_secs {
                     st.crossfade = None;
-                } else {
-                    cf.remaining_frames -= step;
                 }
             }
         }
@@ -3291,14 +3351,19 @@ impl WyvrnAdapter {
         });
         for surface in &surfaces {
             let cat = surface_kind_to_category(surface.kind);
-            let Some(cells) = self.render_surface(cat, surface) else {
+            let Some((cells, is_projected)) = self.render_surface(cat, surface) else {
                 if let Some(claim) = self.layers.remove(&surface.key) {
                     host.release(claim.id);
                 }
                 continue;
             };
+            let target_priority = if is_projected {
+                WYVRN_PROJECTION_PRIORITY
+            } else {
+                band::SESSION
+            };
             if let Some(claim) = self.layers.get(&surface.key) {
-                if claim.leds == surface.leds {
+                if claim.leds == surface.leds && claim.priority == target_priority {
                     claim
                         .cells
                         .lock()
@@ -3327,7 +3392,7 @@ impl WyvrnAdapter {
             if let Some(id) = host.claim(
                 &surface.key,
                 owner,
-                band::SESSION,
+                target_priority,
                 LeaseSpec::Ttl(WYVRN_SESSION_TTL),
                 Content::Live(Box::new(layer)),
                 now,
@@ -3337,6 +3402,7 @@ impl WyvrnAdapter {
                     SurfaceClaim {
                         id,
                         leds: surface.leds,
+                        priority: target_priority,
                         cells: buf,
                     },
                 );
@@ -3348,10 +3414,11 @@ impl WyvrnAdapter {
         &self,
         cat: ChromaCategory,
         surface: &SurfaceInfo,
-    ) -> Option<Vec<Option<Rgb>>> {
+    ) -> Option<(Vec<Option<Rgb>>, bool)> {
         let mut st = self.categories.get(&cat);
         let has_hotkeys = cat == ChromaCategory::Keyboard && !self.hotkeys.is_empty();
         let mut current = st.and_then(|s| s.active.as_ref().or(s.idle.as_ref()));
+        let mut is_projected = false;
         // Beyond-Synapse cross-surface projection: when a surface has no native animation for its
         // category (e.g., OpenRGB desk strip, mouse, headset, keypad, or mousepad), project an
         // active animation from a deterministic fallback priority chain using topology-aware
@@ -3387,6 +3454,7 @@ impl WyvrnAdapter {
                     if let Some(fb_cur) = fb_st.active.as_ref().or(fb_st.idle.as_ref()) {
                         st = Some(fb_st);
                         current = Some(fb_cur);
+                        is_projected = !has_hotkeys;
                         break;
                     }
                 }
@@ -3399,11 +3467,12 @@ impl WyvrnAdapter {
         let (dst_rows, dst_cols) = surface
             .grid
             .map_or((1, surface.leds), |g| (g.rows, g.cols));
+        let total_cells = dst_rows.checked_mul(dst_cols)?;
 
         // When only hotkeys are active (no base animation), keep non-hotkey keys transparent
         // (`None`) so Neuron's user lighting shines through underneath.
         let mut grid: Vec<Option<Rgb>> = if let Some(playing) = current {
-            let mut sampled = Vec::with_capacity(dst_rows * dst_cols);
+            let mut sampled = Vec::with_capacity(total_cells);
             playing.anim.sample_projected_into(
                 playing.elapsed_secs,
                 playing.looping,
@@ -3412,7 +3481,7 @@ impl WyvrnAdapter {
                 &mut sampled,
             );
             if let Some(cf) = st.and_then(|s| s.crossfade.as_ref()) {
-                let mut from = Vec::with_capacity(dst_rows * dst_cols);
+                let mut from = Vec::with_capacity(total_cells);
                 crate::adapters::wyvrn_chroma::project_grid_into(
                     &cf.from_frame,
                     cf.from_rows,
@@ -3421,8 +3490,8 @@ impl WyvrnAdapter {
                     dst_cols,
                     &mut from,
                 );
-                let progress = if cf.total_frames > 0 {
-                    1.0 - (cf.remaining_frames as f32 / cf.total_frames as f32)
+                let progress = if cf.total_secs > 0.0 {
+                    (cf.elapsed_secs / cf.total_secs).clamp(0.0, 1.0)
                 } else {
                     1.0
                 };
@@ -3430,7 +3499,7 @@ impl WyvrnAdapter {
             }
             sampled.into_iter().map(Some).collect()
         } else {
-            vec![None; dst_rows * dst_cols]
+            vec![None; total_cells]
         };
 
         // Overlay keyboard hotkeys mapped cleanly from 6×22 to 6×22, 8×24 (+1,+1), or compact grids.
@@ -3456,10 +3525,10 @@ impl WyvrnAdapter {
                     }
                 }
             }
-            Some(leds)
+            Some((leds, is_projected))
         } else {
             grid.resize(surface.leds, None);
-            Some(grid)
+            Some((grid, is_projected))
         }
     }
 }
@@ -3476,7 +3545,7 @@ fn surface_kind_to_category(kind: crate::api::SurfaceKind) -> ChromaCategory {
 }
 
 fn first_nonzero_color(anim: &ChromaAnimation) -> Option<Rgb> {
-    anim.frames.first().and_then(|f| {
+    anim.frames.iter().take(8).find_map(|f| {
         let c = crate::adapters::wyvrn_chroma::dominant_accent(&f.colors);
         (c != Rgb(0, 0, 0)).then_some(c)
     })
@@ -3996,6 +4065,162 @@ mod tests {
         assert!(
             HapticCatalog::default_windows_dirs().is_empty(),
             "POSIX platforms must not emit literal backslash Windows paths"
+        );
+    }
+
+    #[test]
+    fn wyvrn_projection_yields_to_native_chroma_session_and_reports_lighting_claims() {
+        let cfg_json = r#"{
+          "ExternalCommands": [
+            { "External_Command_ID": "Start", "Chroma_Events": [{ "Chroma_Effect": "Pulse_Kb", "Idle": "set" }] },
+            { "External_Command_ID": "MouseNative", "Chroma_Events": [{ "Chroma_Effect": "Green_Mouse", "Interrupt": true }] }
+          ]
+        }"#;
+        let mut game = GameCatalogEntry {
+            name: "CoexistGame".to_string(),
+            config: WyvrnConfig::parse_json(cfg_json).unwrap(),
+            ..Default::default()
+        };
+        game.insert_chroma("Pulse_Kb", solid_kb(Rgb(255, 0, 0), 1, 0.1));
+        let mouse_anim = ChromaAnimation::from_frames(
+            ChromaDevice::Mouse,
+            vec![ChromaFrame {
+                duration_secs: 0.2,
+                colors: vec![Rgb(0, 255, 0); ChromaDevice::Mouse.led_count()],
+            }],
+        )
+        .unwrap();
+        game.insert_chroma("Green_Mouse", mouse_anim);
+
+        let mut catalog = HapticCatalog::new();
+        catalog.insert_game(game);
+
+        let mut kernel = Kernel::new();
+        kernel.declare(SurfaceInfo::grid("kb", "KB", SurfaceKind::Keyboard, 6, 22));
+        kernel.declare(SurfaceInfo::grid("mouse", "Mouse", SurfaceKind::Mouse, 9, 7));
+        kernel.declare(SurfaceInfo::grid("strip", "Desk Strip", SurfaceKind::Generic, 1, 5));
+
+        let t0 = Instant::now();
+        // Native Chroma SHM/REST claims the Mouse at band::SESSION with blue BEFORE WYVRN loads.
+        let chroma_src = kernel.next_source();
+        kernel.claim(
+            "mouse",
+            chroma_src,
+            band::SESSION,
+            LeaseSpec::Ttl(Duration::from_secs(10)),
+            Content::Fill(Rgb(0, 0, 255)),
+            t0,
+        );
+
+        let mut adapter = WyvrnAdapter::new(catalog);
+        assert!(!adapter.has_lighting_claims());
+        adapter.handle_wire_line("v1;load;CoexistGame;42", &mut kernel, t0);
+        assert!(adapter.has_lighting_claims());
+
+        // Keyboard gets native WYVRN red; desk strip gets projected WYVRN red;
+        // Mouse KEEPS native Chroma SHM/REST blue because projection is at band::SESSION - 1.
+        assert_eq!(kernel.resolve("kb", t0).unwrap()[0], Some(Rgb(255, 0, 0)));
+        assert_eq!(kernel.resolve("strip", t0).unwrap()[0], Some(Rgb(255, 0, 0)));
+        assert_eq!(kernel.resolve("mouse", t0).unwrap()[0], Some(Rgb(0, 0, 255)));
+
+        // When WYVRN plays a native Mouse animation, it upgrades to band::SESSION and wins as newer claim.
+        let t1 = t0 + Duration::from_millis(33);
+        adapter.handle_wire_line(r#"v1;play;MouseNative;{"name":"CoexistGame","pid":42}"#, &mut kernel, t1);
+        assert_eq!(kernel.resolve("mouse", t1).unwrap()[0], Some(Rgb(0, 255, 0)));
+    }
+
+    #[test]
+    fn play_ignores_foreign_pid_and_oneshot_without_idle_releases_claim() {
+        let cfg_json = r#"{
+          "ExternalCommands": [
+            { "External_Command_ID": "Flash", "Chroma_Events": [{ "Chroma_Effect": "Flash_Kb", "Interrupt": true }] }
+          ]
+        }"#;
+        let mut game = GameCatalogEntry {
+            name: "PidGame".to_string(),
+            config: WyvrnConfig::parse_json(cfg_json).unwrap(),
+            ..Default::default()
+        };
+        game.insert_chroma("Flash_Kb", solid_kb(Rgb(200, 100, 0), 2, 0.033));
+        let mut catalog = HapticCatalog::new();
+        catalog.insert_game(game);
+
+        let mut kernel = Kernel::new();
+        kernel.declare(SurfaceInfo::grid("kb", "KB", SurfaceKind::Keyboard, 6, 22));
+        let t0 = Instant::now();
+        let mut adapter = WyvrnAdapter::new(catalog);
+        adapter.handle_wire_line("v1;load;PidGame;100", &mut kernel, t0);
+        assert!(!adapter.has_lighting_claims(), "game with no Start lighting has zero lighting claims");
+
+        // Foreign PID 999 must be ignored.
+        adapter.handle_wire_line(r#"v1;play;Flash;{"name":"PidGame","pid":999}"#, &mut kernel, t0);
+        assert!(!adapter.has_lighting_claims(), "foreign PID Play must be ignored");
+
+        // Matching PID 100 plays the one-shot flash.
+        adapter.handle_wire_line(r#"v1;play;Flash;{"name":"PidGame","pid":100}"#, &mut kernel, t0);
+        assert!(adapter.has_lighting_claims());
+        assert_eq!(kernel.resolve("kb", t0).unwrap()[0], Some(Rgb(200, 100, 0)));
+
+        // After the 66ms one-shot finishes (with no idle fallback), WYVRN releases its surface claim.
+        let t1 = t0 + Duration::from_millis(100);
+        adapter.tick(&mut kernel, t1);
+        assert!(!adapter.has_lighting_claims(), "finished one-shot without idle must release claim");
+    }
+
+    #[test]
+    fn crossfade_is_framerate_independent_at_high_tick_rate() {
+        let cfg_json = r#"{
+          "ExternalCommands": [
+            { "External_Command_ID": "Start", "Chroma_Events": [{ "Chroma_Effect": "Blue_Kb", "Idle": "set" }] },
+            { "External_Command_ID": "RedAnim", "Chroma_Events": [{ "Chroma_Effect": "Red_Kb", "Crossfade": 4, "Interrupt": true }] }
+          ]
+        }"#;
+        let mut game = GameCatalogEntry {
+            name: "HighHzGame".to_string(),
+            config: WyvrnConfig::parse_json(cfg_json).unwrap(),
+            ..Default::default()
+        };
+        game.insert_chroma("Blue_Kb", solid_kb(Rgb(0, 0, 255), 1, 0.1));
+        game.insert_chroma("Red_Kb", solid_kb(Rgb(255, 0, 0), 10, 0.033));
+        let mut catalog = HapticCatalog::new();
+        catalog.insert_game(game);
+
+        let mut kernel = Kernel::new();
+        kernel.declare(SurfaceInfo::grid("kb", "KB", SurfaceKind::Keyboard, 6, 22));
+        let t0 = Instant::now();
+        let mut adapter = WyvrnAdapter::new(catalog);
+        adapter.handle_wire_line("v1;load;HighHzGame;7", &mut kernel, t0);
+        adapter.handle_wire_line(r#"v1;play;RedAnim;{"name":"HighHzGame","pid":7}"#, &mut kernel, t0);
+
+        // 4 ticks at 120 Hz = 32 ms (~24% of 4-frame 133.3ms crossfade).
+        // Old frame-decrement logic would have finished the entire crossfade in 4 ticks!
+        let mut t = t0;
+        for _ in 0..4 {
+            t += Duration::from_millis(8);
+            adapter.tick(&mut kernel, t);
+        }
+        let px = kernel.resolve("kb", t).unwrap()[0].unwrap();
+        assert!(
+            px.0 > 40 && px.0 < 90 && px.2 > 165 && px.2 < 215,
+            "expected ~24% red / ~76% blue after 32ms of 133ms crossfade, got {px:?}"
+        );
+    }
+
+    #[test]
+    fn event_ring_lapped_dropped_ignores_transient_counter_regression() {
+        let mut reader = EventRingReader::from_zero();
+        // Advance to counter 150 (lapped 50 slots over 100-slot ring).
+        let _ = reader.poll_slots(150, |_idx| SlotRead::Empty);
+        let lapped_at_150 = reader.stats().lapped_dropped;
+        assert_eq!(lapped_at_150, 50);
+
+        // Transient regression to counter 145 (still > 100 ahead of prev=0 since slots were empty):
+        // must NOT add ~u32::MAX to lapped_dropped.
+        let _ = reader.poll_slots(145, |_idx| SlotRead::Empty);
+        assert!(
+            reader.stats().lapped_dropped < 1_000,
+            "regression must not inflate lapped_dropped: {}",
+            reader.stats().lapped_dropped
         );
     }
 }

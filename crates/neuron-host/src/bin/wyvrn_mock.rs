@@ -702,9 +702,26 @@ fn main() -> ExitCode {
         match arg.as_str() {
             "--demo" => demo = true,
             "--stress" => stress = true,
-            "--catalog" => catalog = args.next().map(PathBuf::from),
-            "--script" => script = args.next().map(PathBuf::from),
-            _ => {}
+            "--catalog" => {
+                if let Some(v) = args.next() {
+                    catalog = Some(PathBuf::from(v));
+                } else {
+                    eprintln!("wyvrn-mock FAIL: --catalog requires a directory path");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--script" => {
+                if let Some(v) = args.next() {
+                    script = Some(PathBuf::from(v));
+                } else {
+                    eprintln!("wyvrn-mock FAIL: --script requires a file path");
+                    return ExitCode::FAILURE;
+                }
+            }
+            other => {
+                eprintln!("wyvrn-mock FAIL: unknown argument '{other}'");
+                return ExitCode::FAILURE;
+            }
         }
     }
 

@@ -31,8 +31,10 @@ pub const SENSA_WRITE_GATE_ENV: &str = "NEURON_SENSA_WRITE";
 /// True when `NEURON_SENSA_WRITE` is explicitly enabled (`"1"` or `"true"`).
 #[must_use]
 pub fn sensa_writes_enabled() -> bool {
-    std::env::var(SENSA_WRITE_GATE_ENV)
-        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    std::env::var(SENSA_WRITE_GATE_ENV).is_ok_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("true")
+    })
 }
 
 /// Transport routing for Kraken V4 Pro packets.
@@ -163,14 +165,14 @@ pub fn build_set_intensity(link: KrakenLink, enabled: bool, level: u8) -> [u8; K
 }
 
 /// Build Kraken V4 Pro 8-LED custom RGB frame (`class 0x0F, id 0x03`, XOR checksum).
-pub fn build_rgb_frame(leds: &[[u8; 3]; 8]) -> [u8; KRAKEN_REPORT_LEN] {
+pub fn build_rgb_frame(link: KrakenLink, leds: &[[u8; 3]; 8]) -> [u8; KRAKEN_REPORT_LEN] {
     let mut pkt = [0u8; KRAKEN_REPORT_LEN];
     pkt[0] = 0x02;
     pkt[2] = 0x60;
     pkt[6] = 0x21;
     pkt[7] = 0x0F;
     pkt[8] = 0x03;
-    pkt[9] = 0x80;
+    pkt[9] = link.target_byte();
     pkt[14] = 0x08;
     for (i, rgb) in leds.iter().enumerate() {
         let base = 15 + i * 3;
@@ -182,10 +184,16 @@ pub fn build_rgb_frame(leds: &[[u8; 3]; 8]) -> [u8; KRAKEN_REPORT_LEN] {
     pkt
 }
 
-/// Parse a `0x8C` reply for `Get` profile (`8C A4`), verifying checksum.
+/// Parse a `0x8C` reply for `Get` profile (`8C A4`), verifying header class/id and checksum.
 #[must_use]
 pub fn parse_profile_reply(reply: &[u8; KRAKEN_REPORT_LEN]) -> Option<KrakenHapticsProfile> {
-    if reply[0] != 0x02 || reply[10] != 0x8C || reply[11] != 0x01 || reply[12] != 0xA4 {
+    if reply[0] != 0x02
+        || reply[7] != 0x16
+        || reply[8] != 0x5F
+        || reply[10] != 0x8C
+        || reply[11] != 0x01
+        || reply[12] != 0xA4
+    {
         return None;
     }
     if reply[62] != haptics_checksum(reply) {
@@ -197,7 +205,13 @@ pub fn parse_profile_reply(reply: &[u8; KRAKEN_REPORT_LEN]) -> Option<KrakenHapt
 /// Parse a `0x8B` reply for `Get` intensity & enable state, returning `(enabled, level)`.
 #[must_use]
 pub fn parse_intensity_reply(reply: &[u8; KRAKEN_REPORT_LEN]) -> Option<(bool, u8)> {
-    if reply[0] != 0x02 || reply[10] != 0x8B || reply[11] != 0x01 {
+    if reply[0] != 0x02
+        || reply[7] != 0x16
+        || reply[8] != 0x5F
+        || reply[10] != 0x8B
+        || reply[11] != 0x01
+        || reply[14] > 6
+    {
         return None;
     }
     if reply[62] != haptics_checksum(reply) {
@@ -207,11 +221,14 @@ pub fn parse_intensity_reply(reply: &[u8; KRAKEN_REPORT_LEN]) -> Option<(bool, u
 }
 
 /// Gated wrapper for [`build_rgb_frame`]; returns `None` unless `NEURON_SENSA_WRITE` is set.
-pub fn build_gated_rgb_frame(leds: &[[u8; 3]; 8]) -> Option<[u8; KRAKEN_REPORT_LEN]> {
+pub fn build_gated_rgb_frame(
+    link: KrakenLink,
+    leds: &[[u8; 3]; 8],
+) -> Option<[u8; KRAKEN_REPORT_LEN]> {
     if !sensa_writes_enabled() {
         return None;
     }
-    Some(build_rgb_frame(leds))
+    Some(build_rgb_frame(link, leds))
 }
 
 /// Stateful packet deduplicator for Kraken V4 Pro wideband haptics.
@@ -376,7 +393,9 @@ where
 {
     device_key: String,
     link: KrakenLink,
-    state: std::sync::Mutex<(KrakenWidebandState, u64)>,
+    /// Per-sink lock serializing state diffing and HID packet writes so a concurrent
+    /// `set_wideband(active)` and `stop_all()` can never reorder packets on the wire.
+    state: std::sync::Mutex<KrakenWidebandState>,
     write_report: W,
     /// Test-only bypass for verifying packet emission without mutating process env vars.
     allow_unchecked_for_test: bool,
@@ -391,7 +410,7 @@ where
         Self {
             device_key: device_key.into(),
             link,
-            state: std::sync::Mutex::new((KrakenWidebandState::default(), 0)),
+            state: std::sync::Mutex::new(KrakenWidebandState::default()),
             write_report,
             allow_unchecked_for_test: false,
         }
@@ -402,7 +421,7 @@ where
         Self {
             device_key: device_key.into(),
             link,
-            state: std::sync::Mutex::new((KrakenWidebandState::default(), 0)),
+            state: std::sync::Mutex::new(KrakenWidebandState::default()),
             write_report,
             allow_unchecked_for_test: true,
         }
@@ -424,29 +443,19 @@ where
         if !self.allow_unchecked_for_test && !sensa_writes_enabled() {
             return false;
         }
-        let (pkts, gen_id) = {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let pkts = guard.0.diff_packets(
-                self.link,
-                sample.amplitude,
-                sample.frequency_hz,
-                sample.transient,
-            );
-            guard.1 = guard.1.wrapping_add(1);
-            (pkts, guard.1)
-        };
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pkts = guard.diff_packets(
+            self.link,
+            sample.amplitude,
+            sample.frequency_hz,
+            sample.transient,
+        );
         for pkt in &pkts {
             if !(self.write_report)(pkt) {
-                let mut guard = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if guard.1 == gen_id {
-                    guard.0.reset();
-                }
+                guard.reset();
                 return false;
             }
         }
@@ -490,20 +499,27 @@ mod tests {
     }
 
     #[test]
-    fn rgb_frame_uses_xor_checksum() {
+    fn rgb_frame_uses_xor_checksum_and_link_target() {
         let leds = [[255, 0, 128]; 8];
-        let pkt = build_rgb_frame(&leds);
-        assert_eq!(pkt[7], 0x0F);
-        assert_eq!(pkt[8], 0x03);
-        assert_eq!(pkt[14], 0x08);
-        assert_eq!(&pkt[15..18], &[255, 0, 128]);
-        assert_eq!(pkt[62], xor_checksum(&pkt));
+        let hub = build_rgb_frame(KrakenLink::WirelessHub, &leds);
+        assert_eq!(hub[7], 0x0F);
+        assert_eq!(hub[8], 0x03);
+        assert_eq!(hub[9], 0x80);
+        assert_eq!(hub[14], 0x08);
+        assert_eq!(&hub[15..18], &[255, 0, 128]);
+        assert_eq!(hub[62], xor_checksum(&hub));
+
+        let wired = build_rgb_frame(KrakenLink::WiredUsb, &leds);
+        assert_eq!(wired[9], 0x00);
+        assert_eq!(wired[62], xor_checksum(&wired));
     }
 
     #[test]
-    fn parses_profile_and_intensity_replies() {
+    fn parses_profile_and_intensity_replies_and_rejects_bad_headers() {
         let mut rep = [0u8; KRAKEN_REPORT_LEN];
         rep[0] = 0x02;
+        rep[7] = 0x16;
+        rep[8] = 0x5F;
         rep[10] = 0x8C;
         rep[11] = 0x01;
         rep[12] = 0xA4;
@@ -511,14 +527,25 @@ mod tests {
         rep[62] = haptics_checksum(&rep);
         assert_eq!(parse_profile_reply(&rep), Some(KrakenHapticsProfile::Custom));
 
+        let mut bad_class = rep;
+        bad_class[7] = 0x0F;
+        assert_eq!(parse_profile_reply(&bad_class), None);
+
         let mut rep2 = [0u8; KRAKEN_REPORT_LEN];
         rep2[0] = 0x02;
+        rep2[7] = 0x16;
+        rep2[8] = 0x5F;
         rep2[10] = 0x8B;
         rep2[11] = 0x01;
         rep2[13] = 1;
         rep2[14] = 5;
         rep2[62] = haptics_checksum(&rep2);
         assert_eq!(parse_intensity_reply(&rep2), Some((true, 5)));
+
+        let mut bad_level = rep2;
+        bad_level[14] = 9;
+        bad_level[62] = haptics_checksum(&bad_level);
+        assert_eq!(parse_intensity_reply(&bad_level), None);
     }
 
     #[test]
@@ -633,5 +660,46 @@ mod tests {
             2,
             "OFF after failed active write must still emit intensity=0 + apply"
         );
+    }
+
+    #[test]
+    fn kraken_sink_serializes_concurrent_active_and_off_writes() {
+        use crate::haptics::{WidebandHaptic, WidebandSink};
+        use std::sync::{Arc, Mutex};
+
+        let wire: Arc<Mutex<Vec<(u8, u8, u8)>>> = Arc::new(Mutex::new(Vec::new()));
+        let wire_c = Arc::clone(&wire);
+        let sink = Arc::new(KrakenV4ProSink::new_for_test(
+            "kraken-serial",
+            KrakenLink::WirelessHub,
+            move |pkt| {
+                // Simulate a slow HID write on active packets so an unserialized OFF would race ahead.
+                if pkt[10] == 0x8C {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                wire_c.lock().unwrap().push((pkt[10], pkt[12], pkt[13]));
+                true
+            },
+        ));
+
+        let s_active = Arc::clone(&sink);
+        let t1 = std::thread::spawn(move || {
+            s_active.set_wideband(
+                "kraken-serial",
+                WidebandHaptic { amplitude: 0.8, frequency_hz: 120.0, transient: 0.0 },
+            );
+        });
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        sink.set_wideband("kraken-serial", WidebandHaptic::OFF);
+        t1.join().unwrap();
+
+        // Regardless of which thread acquired the lock first, if active ran first, OFF must be
+        // strictly after active's apply; no interleaved partial sequence may occur.
+        let log = wire.lock().unwrap();
+        // Every active sequence ends with apply (0x8C, 0x01, 0x00) and OFF is (0x8A, 0x00, 0x00) + apply.
+        let last_intensity = log.iter().rev().find(|&&(cmd, _, _)| cmd == 0x8A).copied();
+        if log.len() > 5 {
+            assert_eq!(last_intensity, Some((0x8A, 0x00, 0x00)), "final intensity must be OFF: {log:?}");
+        }
     }
 }

@@ -92,8 +92,8 @@ pub fn pulse(device: &str, rumble: Rumble, ms: u64) -> bool {
 /// Play a pattern on `device`: each step holds its strengths for its duration, then the motors
 /// stop. Runs on its own thread; a newer pulse or pattern supersedes it mid-way.
 pub fn play(device: &str, steps: Vec<(Rumble, u64)>) -> bool {
-    let generation = bump(device);
     let Some((first, _)) = steps.first() else { return false };
+    let generation = bump(device);
     if !set(device, *first) {
         return false;
     }
@@ -277,6 +277,9 @@ pub fn soft_clip(x: f32, knee: f32) -> f32 {
         x
     } else {
         let y = (x - k) / (1.0 - k);
+        if !y.is_finite() {
+            return 1.0;
+        }
         (k + (1.0 - k) * (y / (1.0 + y))).clamp(0.0, 1.0)
     }
 }
@@ -314,7 +317,7 @@ pub fn log_frequency_crossover(hz: f32) -> (f32, f32) {
 pub fn stereo_rms(left: f32, right: f32) -> f32 {
     let l = clean_pos(left);
     let r = clean_pos(right);
-    let rms = ((l * l + r * r) * 0.5).sqrt();
+    let rms = l.hypot(r) * std::f32::consts::FRAC_1_SQRT_2;
     rms.max(l.max(r) * 0.85)
 }
 
@@ -366,20 +369,25 @@ impl HapticGamutState {
         let mono_tex = stereo_rms(txl, txr);
         let mono_stiff = stereo_rms(stl, str_);
 
-        // Amplitude-weighted dominant frequency across stereo channels.
+        // Amplitude-weighted dominant frequency across stereo channels (f64 to avoid overflow).
         let fl = clean_pos(intent.freq_left_hz);
         let fr = clean_pos(intent.freq_right_hz);
-        let mut fw = 0.0_f32;
-        let mut wt = 0.0_f32;
+        let mut fw = 0.0_f64;
+        let mut wt = 0.0_f64;
         if fl > 0.0 && al > 0.0 {
-            fw += fl * al;
-            wt += al;
+            fw += f64::from(fl) * f64::from(al);
+            wt += f64::from(al);
         }
         if fr > 0.0 && ar > 0.0 {
-            fw += fr * ar;
-            wt += ar;
+            fw += f64::from(fr) * f64::from(ar);
+            wt += f64::from(ar);
         }
-        let dom_hz = if wt > 0.0 { fw / wt } else { fl.max(fr) };
+        let dom_hz = if wt > 0.0 {
+            let ratio = (fw / wt) as f32;
+            if ratio.is_finite() { ratio } else { fl.max(fr) }
+        } else {
+            fl.max(fr)
+        };
 
         // Perceptual frequency equalization (clamped so noise never blows up).
         let sens = vibrotactile_sensitivity(dom_hz);
@@ -676,5 +684,35 @@ mod tests {
         let _ = st.map(hit, TactileProfile::DualErmGamepad, 1.0);
         assert_eq!(st.est_vel_low, vel_after_first);
         assert_eq!(st.last_secs, Some(2.0));
+    }
+
+    #[test]
+    fn soft_clip_and_stereo_rms_handle_huge_finite_inputs() {
+        let sc = soft_clip(1.0e38, 0.72);
+        assert!(sc.is_finite() && (sc - 1.0).abs() < 1e-6, "got {sc}");
+        let rms = stereo_rms(1.0e20, 1.0e20);
+        assert!(rms.is_finite() && rms > 0.0, "got {rms}");
+
+        let mut g = HapticGamutState::default();
+        let m = g.map(
+            TactileIntent {
+                amp_left: 1.0e30,
+                amp_right: 1.0e30,
+                freq_left_hz: 1.0e20,
+                freq_right_hz: 120.0,
+                ..Default::default()
+            },
+            TactileProfile::KRAKEN_V4_PRO,
+            0.1,
+        );
+        assert!(m.wideband.amplitude.is_finite() && m.wideband.amplitude <= 1.0);
+        assert!(m.rumble.low.is_finite() && m.rumble.high.is_finite());
+    }
+
+    #[test]
+    fn empty_play_does_not_clobber_active_generation() {
+        let g0 = bump("test-empty-play-dev");
+        assert!(!play("test-empty-play-dev", Vec::new()));
+        assert!(current("test-empty-play-dev", g0), "empty play() must not bump generation");
     }
 }

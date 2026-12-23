@@ -233,9 +233,9 @@ pub struct ChromaFrame {
 pub struct ChromaAnimation {
     pub device: ChromaDevice,
     pub frames: Vec<ChromaFrame>,
-    /// Cumulative end timestamps (seconds) for fast frame lookup.
-    frame_ends: Vec<f32>,
-    total_duration_secs: f32,
+    /// Cumulative end timestamps (seconds, f64 to avoid precision stall on long animations).
+    frame_ends: Vec<f64>,
+    total_duration_secs: f64,
 }
 
 impl ChromaAnimation {
@@ -285,7 +285,7 @@ impl ChromaAnimation {
 
         let mut frames = Vec::with_capacity(frame_count);
         let mut frame_ends = Vec::with_capacity(frame_count);
-        let mut elapsed = 0.0_f32;
+        let mut elapsed = 0.0_f64;
         let mut cursor = CHROMA_HEADER_LEN;
 
         for _ in 0..frame_count {
@@ -312,7 +312,7 @@ impl ChromaAnimation {
                 cursor += 4;
                 colors.push(colorref_to_rgb(word));
             }
-            elapsed += duration_secs;
+            elapsed += f64::from(duration_secs);
             frame_ends.push(elapsed);
             frames.push(ChromaFrame { duration_secs, colors });
         }
@@ -332,7 +332,7 @@ impl ChromaAnimation {
         }
         let led_count = device.led_count();
         let mut frame_ends = Vec::with_capacity(frames.len());
-        let mut elapsed = 0.0_f32;
+        let mut elapsed = 0.0_f64;
         for f in &mut frames {
             if f.colors.len() != led_count {
                 return None;
@@ -343,7 +343,7 @@ impl ChromaAnimation {
                 MIN_FRAME_DURATION_SECS
             };
             f.duration_secs = d;
-            elapsed += d;
+            elapsed += f64::from(d);
             frame_ends.push(elapsed);
         }
         Some(Self {
@@ -375,7 +375,7 @@ impl ChromaAnimation {
 
     /// Total duration of one pass in seconds.
     pub fn total_duration_secs(&self) -> f32 {
-        self.total_duration_secs
+        self.total_duration_secs as f32
     }
 
     /// Grid dimensions `(rows, cols)` of this animation.
@@ -398,13 +398,14 @@ impl ChromaAnimation {
         if self.total_duration_secs <= 0.0 {
             return if looping { 0 } else { count - 1 };
         }
-        let t = if elapsed_secs >= self.total_duration_secs {
+        let elapsed = f64::from(elapsed_secs);
+        let t = if elapsed >= self.total_duration_secs {
             if !looping {
                 return count - 1;
             }
-            elapsed_secs % self.total_duration_secs
+            elapsed % self.total_duration_secs
         } else {
-            elapsed_secs
+            elapsed
         };
         // Binary search on cumulative frame end timestamps.
         let idx = self.frame_ends.partition_point(|&end| end <= t);
@@ -413,7 +414,7 @@ impl ChromaAnimation {
 
     /// Whether a non-looping playback has finished at `elapsed_secs`.
     pub fn is_finished(&self, elapsed_secs: f32, looping: bool) -> bool {
-        !looping && (!elapsed_secs.is_finite() || elapsed_secs >= self.total_duration_secs)
+        !looping && (!elapsed_secs.is_finite() || f64::from(elapsed_secs) >= self.total_duration_secs)
     }
 
     /// Sample frame at `elapsed_secs`, resampled (if needed) to `(dst_rows, dst_cols)`.
