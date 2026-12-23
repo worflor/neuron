@@ -28,7 +28,7 @@ impl CustodyToken {
 }
 
 enum Link {
-    Hidpp(crate::hidpp::ColourLink),
+    Hidpp(Box<crate::hidpp::ColourLink>),
     Via(crate::via::ColourLink),
     Lamp(Box<crate::lamparray::ColourLink>),
 }
@@ -63,7 +63,7 @@ fn held<'a>(slot: &'a mut Slot, dev: &Device, def: &LightingDef) -> Result<&'a m
     if slot.link.is_none() {
         let t = dev.lighting_transport()?;
         slot.link = Some(match def.protocol {
-            Protocol::Hidpp => Link::Hidpp(crate::hidpp::take_lighting(t, &dev.def)?),
+            Protocol::Hidpp => Link::Hidpp(Box::new(crate::hidpp::take_lighting(t, &dev.def)?)),
             Protocol::Via | Protocol::Vialrgb => Link::Via(crate::via::take_lighting(t, def)?),
             Protocol::Lamparray => Link::Lamp(Box::new(crate::lamparray::take_lighting(t, def)?)),
             Protocol::Legacy | Protocol::Matrix => anyhow::bail!("a Razer lighting block has no family link"),

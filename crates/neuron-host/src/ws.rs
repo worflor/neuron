@@ -19,7 +19,7 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 const MAX_FRAME: usize = 16 << 20; // 16 MiB — obs frames are tiny; this is a hostile-length guard.
 
@@ -36,20 +36,30 @@ pub enum WsIn {
 
 pub struct WsStream {
     sock: TcpStream,
-    mask_seed: u64,
+    mask_pool: [u8; 256],
+    mask_pos: usize,
     /// Bytes of a message whose fragments are still arriving (see [`WsStream::poll`]). Empty
     /// between messages; a control frame may legally arrive mid-message and leaves it untouched.
     partial: Vec<u8>,
+    msg_deadline: Option<Instant>,
+    fragments_seen: usize,
 }
 
 impl WsStream {
-    /// Connect and perform the upgrade handshake to `host` at `path`
-    /// (obs-websocket lives at `/`). We don't verify `Sec-WebSocket-Accept`:
-    /// it guards against a confused cache/proxy sitting between client and
-    /// server, which cannot exist on a loopback connection to OBS — a 101 with
-    /// an `upgrade: websocket` header is conclusive here. Documented, not
-    /// silently skipped.
+    /// Connect and perform the RFC 6455 upgrade handshake to `host` at `path`
+    /// (obs-websocket lives at `/`), verifying `HTTP/1.1 101`, `Upgrade: websocket`,
+    /// and the RFC 6455 `Sec-WebSocket-Accept` hash derived from our OS-CSPRNG nonce.
     pub fn connect(addr: &str, host: &str, path: &str) -> io::Result<WsStream> {
+        if !path.starts_with('/')
+            || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            || host.is_empty()
+            || host.bytes().any(|b| b < 0x21 || b == 0x7f)
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid websocket host or path",
+            ));
+        }
         // Bound the CONNECT itself, not just the post-connect I/O. `TcpStream::connect` blocks with
         // no timeout: pointed at an unreachable OBS host (a remote box that's off, a firewall
         // dropping SYN), it hangs for the OS default (~21s on Windows) — and `obs_run` only rechecks
@@ -74,13 +84,9 @@ impl WsStream {
         // overwritten per-call by `poll` below.
         sock.set_read_timeout(Some(Duration::from_millis(750))).ok();
         sock.set_write_timeout(Some(Duration::from_millis(750))).ok();
-        // The Sec-WebSocket-Key is a per-connection nonce, not a secret; the
-        // RFC only asks that it vary. Time + address entropy is ample.
-        let seed = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64)
-            ^ (&raw const sock as u64);
-        let key = crate::crypto::base64(&seed.to_le_bytes()[..]);
+        // RFC 6455 Section 4.1 requires a 16-byte unpredictable nonce from OS CSPRNG.
+        let nonce = os_random_16()?;
+        let key = crate::crypto::base64(&nonce);
         let req = format!(
             "GET {path} HTTP/1.1\r\n\
              Host: {host}\r\n\
@@ -92,10 +98,29 @@ impl WsStream {
         sock.write_all(req.as_bytes())?;
 
         // Read response headers up to the blank line.
+        let hs_start = Instant::now();
+        let hs_deadline = hs_start + Duration::from_millis(750);
+        sock.set_read_timeout(Some(Duration::from_millis(750))).ok();
+        let mut last_timeout_update = hs_start;
         let mut head = Vec::new();
         let mut b = [0u8; 1];
         while !head.ends_with(b"\r\n\r\n") {
-            let n = sock.read(&mut b)?;
+            let now = Instant::now();
+            let Some(rem) = hs_deadline.checked_duration_since(now) else {
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "websocket handshake exceeded total wall-clock deadline",
+                ));
+            };
+            if now.saturating_duration_since(last_timeout_update) >= Duration::from_millis(15) {
+                sock.set_read_timeout(Some(rem.max(Duration::from_millis(1)))).ok();
+                last_timeout_update = now;
+            }
+            let n = match sock.read(&mut b) {
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
             if n == 0 {
                 return Err(io::Error::new(ErrorKind::UnexpectedEof, "eof during handshake"));
             }
@@ -105,25 +130,65 @@ impl WsStream {
             }
         }
         let head = String::from_utf8_lossy(&head);
-        let ok = head.starts_with("HTTP/1.1 101")
-            && head.to_ascii_lowercase().contains("upgrade: websocket");
+        let lower = head.to_ascii_lowercase();
+        let expected_accept = crate::crypto::ws_accept_key(&key);
+        let accept_ok = head.lines().any(|l| {
+            l.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("sec-websocket-accept")
+                    && v.trim() == expected_accept
+            })
+        });
+        let upgrade_ok = head.lines().any(|l| {
+            l.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("upgrade")
+                    && v.trim().eq_ignore_ascii_case("websocket")
+            })
+        });
+        let connection_ok = head.lines().any(|l| {
+            l.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("connection")
+                    && v.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+            })
+        });
+        let ok = lower.starts_with("http/1.1 101") && upgrade_ok && connection_ok && accept_ok;
         if !ok {
             return Err(io::Error::new(
                 ErrorKind::ConnectionRefused,
                 "not a websocket upgrade (is this obs-websocket?)",
             ));
         }
+        let mut mask_pool = [0u8; 256];
+        os_random_fill(&mut mask_pool)?;
         Ok(WsStream {
             sock,
-            mask_seed: seed,
+            mask_pool,
+            mask_pos: 0,
             partial: Vec::new(),
+            msg_deadline: None,
+            fragments_seen: 0,
         })
     }
 
     /// Send one text message as a single masked frame.
+    /// Draw 4 cryptographically unpredictable RFC 6455 masking bytes from a 256-byte
+    /// OS CSPRNG buffer (refilled from `/dev/urandom` or `BCryptGenRandom` once every 64 frames).
+    fn next_mask(&mut self) -> io::Result<u32> {
+        if self.mask_pos + 4 > self.mask_pool.len() {
+            os_random_fill(&mut self.mask_pool)?;
+            self.mask_pos = 0;
+        }
+        let i = self.mask_pos;
+        self.mask_pos += 4;
+        Ok(u32::from_le_bytes([
+            self.mask_pool[i],
+            self.mask_pool[i + 1],
+            self.mask_pool[i + 2],
+            self.mask_pool[i + 3],
+        ]))
+    }
+
     pub fn send_text(&mut self, text: &str) -> io::Result<()> {
-        self.mask_seed = self.mask_seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-        let mask = (self.mask_seed >> 16) as u32;
+        let mask = self.next_mask()?;
         let frame = encode_text_frame(text.as_bytes(), mask);
         self.sock.write_all(&frame)
     }
@@ -135,14 +200,18 @@ impl WsStream {
     pub fn poll(&mut self, idle: Duration) -> io::Result<WsIn> {
         // Each frame must complete within `frame_budget` of its first byte; a fragmented message
         // gets a longer whole-message budget. Control frames at a boundary arm neither.
+        const MAX_FRAGMENTS_PER_MSG: usize = 256;
+        const MAX_CONTROL_FRAMES_PER_POLL: usize = 16;
         let frame_budget = idle.max(Duration::from_millis(50));
-        let mut msg_deadline: Option<Instant> = None;
+        let mut control_frames_seen: usize = 0;
         loop {
-            let wait = match msg_deadline {
+            let wait = match self.msg_deadline {
                 Some(deadline) => {
                     let rem = deadline.saturating_duration_since(Instant::now());
                     if rem.is_zero() {
                         self.partial.clear();
+                    self.fragments_seen = 0;
+                    self.msg_deadline = None;
                         return Err(io::Error::new(ErrorKind::TimedOut, "incomplete websocket message"));
                     }
                     rem
@@ -152,10 +221,29 @@ impl WsStream {
             self.sock.set_read_timeout(Some(wait))?;
             let mut b0 = [0u8; 1];
             match self.sock.read(&mut b0) {
-                Ok(0) => return Ok(WsIn::Closed),
+                Ok(0) => {
+                    self.reset_partial();
+                    return Ok(WsIn::Closed);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    self.partial.clear();
+                    self.fragments_seen = 0;
+                    self.msg_deadline = None;
+                    return Ok(WsIn::Closed);
+                }
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    if msg_deadline.is_some() || !self.partial.is_empty() {
+                    if self.msg_deadline.is_some() || !self.partial.is_empty() {
                         self.partial.clear();
+                        self.fragments_seen = 0;
+                        self.msg_deadline = None;
                         return Err(io::Error::new(ErrorKind::TimedOut, "incomplete websocket message"));
                     }
                     return Ok(WsIn::Idle);
@@ -167,40 +255,68 @@ impl WsStream {
             // TimedOut instead of hanging poll() indefinitely.
             let frame_deadline = Instant::now() + frame_budget;
             let fin_op = b0[0];
+            let fin = fin_op & 0x80 != 0;
             let opcode = fin_op & 0x0f;
+            let is_control = (opcode & 0x08) != 0;
             let mut b1 = [0u8; 1];
             self.read_exact_until(&mut b1, frame_deadline)?;
             let masked = b1[0] & 0x80 != 0;
-            let len = self.read_len((b1[0] & 0x7f) as usize, frame_deadline)?;
-            if len > MAX_FRAME {
-                return Err(io::Error::new(ErrorKind::InvalidData, "frame too large"));
+            if masked {
+                self.reset_partial();
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "RFC 6455 §5.1 forbids masked server-to-client frames",
+                ));
             }
-            let mask = if masked {
-                let mut m = [0u8; 4];
-                self.read_exact_until(&mut m, frame_deadline)?;
-                Some(m)
-            } else {
-                None
-            };
-            let mut payload = vec![0u8; len];
-            self.read_exact_until(&mut payload, frame_deadline)?;
-            if let Some(m) = mask {
-                for (i, byte) in payload.iter_mut().enumerate() {
-                    *byte ^= m[i & 3];
+            let len = self.read_len((b1[0] & 0x7f) as usize, frame_deadline)?;
+            if is_control {
+                if !fin || len > 125 {
+                    self.reset_partial();
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "RFC 6455 §5.5 requires control frames to have FIN=1 and len <= 125",
+                    ));
+                }
+                control_frames_seen += 1;
+                if control_frames_seen > MAX_CONTROL_FRAMES_PER_POLL {
+                    self.partial.clear();
+                    self.fragments_seen = 0;
+                    self.msg_deadline = None;
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "too many WebSocket control frames in a single poll",
+                    ));
+                }
+            } else if opcode == 0x0 || (opcode == 0x1 && !fin) {
+                self.fragments_seen += 1;
+                if self.fragments_seen > MAX_FRAGMENTS_PER_MSG {
+                    self.reset_partial();
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "too many WebSocket fragments in a single message",
+                    ));
                 }
             }
-            // RFC 6455 fragmentation. A message is FIN=1 in ONE frame, or a FIN=0 data frame
-            // followed by continuation frames (opcode 0x0) with FIN=1 on the last. OBS fragments
-            // large payloads (a big scene list), so ignoring the FIN bit meant returning the first
-            // fragment AS IF it were the whole message — truncated JSON handed to the parser — and
-            // silently DROPPING every continuation frame. Control frames (ping/pong/close) may be
-            // interleaved between fragments and must not disturb the partial message.
-            let fin = fin_op & 0x80 != 0;
+            if len > MAX_FRAME {
+                self.partial.clear(); self.fragments_seen = 0; self.msg_deadline = None; return Err(io::Error::new(ErrorKind::InvalidData, "frame too large"));
+            }
+            // Incremental chunked allocation prevents a stalled peer from pinning MAX_FRAME upfront.
+            let mut payload = Vec::with_capacity(len.min(64 * 1024));
+            let mut remaining = len;
+            let mut scratch = [0u8; 8192];
+            while remaining > 0 {
+                let want = remaining.min(scratch.len());
+                self.read_exact_until(&mut scratch[..want], frame_deadline)?;
+                payload.extend_from_slice(&scratch[..want]);
+                remaining -= want;
+            }
             match opcode {
                 0x1 | 0x0 => {
                     if opcode == 0x1 && !self.partial.is_empty() {
                         // a new data frame while a message is still open: the peer broke framing.
                         self.partial.clear();
+                    self.fragments_seen = 0;
+                    self.msg_deadline = None;
                         return Err(io::Error::new(
                             ErrorKind::InvalidData,
                             "interleaved data frame inside a fragmented message",
@@ -219,18 +335,27 @@ impl WsStream {
                     self.partial.extend_from_slice(&payload);
                     if self.partial.len() > MAX_FRAME {
                         self.partial.clear();
+                    self.fragments_seen = 0;
+                    self.msg_deadline = None;
                         return Err(io::Error::new(
                             ErrorKind::InvalidData,
                             "fragmented message too large",
                         ));
                     }
                     if fin {
-                        let msg = String::from_utf8_lossy(&self.partial).into_owned();
-                        self.partial.clear();
-                        return Ok(WsIn::Text(msg));
+                        let msg = std::str::from_utf8(&self.partial)
+                            .map(str::to_owned)
+                            .map_err(|_| {
+                                io::Error::new(
+                                    ErrorKind::InvalidData,
+                                    "RFC 6455 §5.6 requires valid UTF-8 in text frames",
+                                )
+                            });
+                        self.reset_partial();
+                        return Ok(WsIn::Text(msg?));
                     }
                     // more fragments to come — keep reading, within the message budget.
-                    msg_deadline.get_or_insert_with(|| Instant::now() + frame_budget * 10);
+                    self.msg_deadline.get_or_insert_with(|| Instant::now() + frame_budget.saturating_mul(10));
                 }
                 0x2 => {
                     // A BINARY data frame is a data frame: opening one while a text message is
@@ -242,6 +367,8 @@ impl WsStream {
                     // encoding would be worse than ignoring it.
                     if !self.partial.is_empty() {
                         self.partial.clear();
+                    self.fragments_seen = 0;
+                    self.msg_deadline = None;
                         return Err(io::Error::new(
                             ErrorKind::InvalidData,
                             "binary frame inside a fragmented text message",
@@ -254,14 +381,15 @@ impl WsStream {
                     // in `partial` would make a future reuse of the struct splice a dead session's
                     // fragment onto the next message.
                     self.partial.clear();
+                    self.fragments_seen = 0;
+                    self.msg_deadline = None;
                     return Ok(WsIn::Closed);
                 }
                 0x9 => {
                     // ping → pong (echo payload). Then loop for the next frame. Deliberately does
                     // NOT touch `partial`: a control frame between fragments is legal.
-                    self.mask_seed =
-                        self.mask_seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                    let pong = encode_frame(0xA, &payload, (self.mask_seed >> 16) as u32);
+                    let mask = self.next_mask()?;
+                    let pong = encode_frame(0xA, &payload, mask);
                     self.sock.write_all(&pong)?;
                 }
                 // pong (0xA) and anything reserved — obs sends none of these meaningfully.
@@ -270,20 +398,33 @@ impl WsStream {
         }
     }
 
+    fn reset_partial(&mut self) {
+        self.partial.clear();
+        self.fragments_seen = 0;
+        self.msg_deadline = None;
+    }
+
     fn read_exact_until(&mut self, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
         while !buf.is_empty() {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 self.partial.clear();
+                    self.fragments_seen = 0;
+                    self.msg_deadline = None;
                 return Err(io::Error::new(ErrorKind::TimedOut, "incomplete websocket frame"));
             }
             self.sock.set_read_timeout(Some(rem))?;
             match self.sock.read(buf) {
-                Ok(0) => return Err(io::Error::new(ErrorKind::UnexpectedEof, "eof mid-frame")),
+                Ok(0) => {
+                    self.reset_partial();
+                    return Err(io::Error::new(ErrorKind::UnexpectedEof, "eof mid-frame"));
+                }
                 Ok(n) => buf = &mut buf[n..],
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     self.partial.clear();
+                    self.fragments_seen = 0;
+                    self.msg_deadline = None;
                     return Err(io::Error::new(ErrorKind::TimedOut, "incomplete websocket frame"));
                 }
                 Err(e) => return Err(e),
@@ -297,12 +438,21 @@ impl WsStream {
             126 => {
                 let mut b = [0u8; 2];
                 self.read_exact_until(&mut b, deadline)?;
-                Ok(u16::from_be_bytes(b) as usize)
+                let v = u16::from_be_bytes(b) as usize;
+                if v < 126 {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "non-minimal ws 16-bit length"));
+                }
+                Ok(v)
             }
             127 => {
                 let mut b = [0u8; 8];
                 self.read_exact_until(&mut b, deadline)?;
-                decode_len64(u64::from_be_bytes(b))
+                let raw = u64::from_be_bytes(b);
+                let len = decode_len64(raw)?;
+                if u16::try_from(raw).is_ok() {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "non-minimal ws 64-bit length"));
+                }
+                Ok(len)
             }
             n => Ok(n),
         }
@@ -314,6 +464,60 @@ fn decode_len64(raw: u64) -> io::Result<usize> {
         return Err(io::Error::new(ErrorKind::InvalidData, "frame length MSB set"));
     }
     usize::try_from(raw).map_err(|_| io::Error::new(ErrorKind::InvalidData, "frame too large"))
+}
+
+/// Fill `out` with cryptographically secure random bytes from the OS CSPRNG
+/// (`/dev/urandom` on Unix, `BCryptGenRandom` on Windows). Fails closed on OS RNG error.
+fn os_random_fill(out: &mut [u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut f = std::fs::File::open("/dev/urandom")?;
+        f.read_exact(out)
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut core::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        for chunk in out.chunks_mut(u32::MAX as usize) {
+            // SAFETY: `chunk` is a valid mutable byte slice of length `<= u32::MAX`.
+            let status = unsafe {
+                BCryptGenRandom(
+                    core::ptr::null_mut(),
+                    chunk.as_mut_ptr(),
+                    chunk.len() as u32,
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                )
+            };
+            if status != 0 {
+                return Err(io::Error::other(format!(
+                    "BCryptGenRandom failed with NTSTATUS {status:#x}"
+                )));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = out;
+        Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "no OS CSPRNG available on this target",
+        ))
+    }
+}
+
+fn os_random_16() -> io::Result<[u8; 16]> {
+    let mut out = [0u8; 16];
+    os_random_fill(&mut out)?;
+    Ok(out)
 }
 
 fn encode_text_frame(payload: &[u8], mask: u32) -> Vec<u8> {
@@ -337,7 +541,20 @@ fn encode_frame(op: u8, payload: &[u8], mask: u32) -> Vec<u8> {
         out.extend_from_slice(&(n as u64).to_be_bytes());
     }
     out.extend_from_slice(&m);
-    out.extend(payload.iter().enumerate().map(|(i, b)| b ^ m[i & 3]));
+    let start = out.len();
+    out.extend_from_slice(payload);
+    let mask64 = u64::from_ne_bytes([m[0], m[1], m[2], m[3], m[0], m[1], m[2], m[3]]);
+    let body = &mut out[start..];
+    let mut chunks = body.chunks_exact_mut(8);
+    for chunk in &mut chunks {
+        let word = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        chunk.copy_from_slice(&(word ^ mask64).to_ne_bytes());
+    }
+    for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+        *b ^= m[i & 3];
+    }
     out
 }
 
@@ -457,9 +674,12 @@ mod tests {
         (
             WsStream {
                 sock: client,
-                mask_seed: 0x1234_5678,
+                mask_pool: [0x5A; 256],
+            mask_pos: 0,
                 partial: Vec::new(),
-            },
+            msg_deadline: None,
+            fragments_seen: 0,
+        },
             server,
         )
     }

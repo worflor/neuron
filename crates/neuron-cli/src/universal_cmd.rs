@@ -1,0 +1,936 @@
+// SPDX-FileCopyrightText: 2026 Woflo Labs
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+//! `neuron universal` — protocol-agnostic peripheral discovery and capability inspection.
+//!
+//! Runs Neuron's [`UniversalDeviceRouter`] over live OS HID/BLE candidates (read-only by default:
+//! never writes to hardware) and reports deduplicated physical units, transport link precedence,
+//! classified protocol hints, capabilities, lighting `ZoneGeometry`, and OS/BLE battery telemetry.
+
+use anyhow::Result;
+use clap::Subcommand;
+use serde::Serialize;
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use neuron::midi_transport;
+use neuron::opentrack::{self, OpenTrackTracker, OpenTrackTriggerConfig, OPENTRACK_DEFAULT_PORT};
+use neuron::router::{DescriptorProbeHint, SchemaSource, UniversalDeviceRouter, UniversalSession};
+use neuron::transport;
+use neuron::universal_bridge::{project_to_triggers, UniversalInputEvent};
+
+use crate::out;
+
+#[derive(Subcommand)]
+pub enum UniversalCmd {
+    /// Discover and classify all connected USB/BLE/I2C HID peripherals through the universal spine
+    List {
+        /// Open live HID backends via UniversalSession::reconcile and expand Logitech HID++ receivers
+        #[arg(long)]
+        live: bool,
+    },
+    /// Show all built-in universal & fringe peripheral protocol families supported by this build
+    Protocols,
+    /// List connected OS-native USB-MIDI ports and inferred controller profiles
+    Midi,
+    /// Stream live OpenTrack UDP and OS-native MIDI input (ALSA rawmidi on Linux, WinMM on Windows) events onto Neuron's Trigger::Input spine
+    Watch {
+        /// Optional loopback OpenTrack UDP port to listen on (0 disables)
+        #[arg(long, default_value_t = OPENTRACK_DEFAULT_PORT)]
+        opentrack_port: u16,
+        /// Stop cleanly after N seconds (0 = run until Ctrl-C)
+        #[arg(long, default_value_t = 0)]
+        duration_secs: u64,
+    },
+    /// Capture a zero-PII read-only JSON hardware fixture (descriptors, HidP_* maps, hints)
+    Capture {
+        /// Optional USB VID filter in hex (e.g. 0x046d or 046d)
+        #[arg(long)]
+        vid: Option<String>,
+        /// Optional USB PID filter in hex (e.g. 0xc548 or c548)
+        #[arg(long)]
+        pid: Option<String>,
+    },
+    /// Headlessly pair a Nintendo Wii Remote / Wii U Pro / Balance Board via reversed-MAC binary PIN
+    PairWiimote {
+        /// Use temporary 1+2 guest pairing instead of red Sync button permanent bonding
+        #[arg(long)]
+        guest: bool,
+    },
+    /// Write a Bluetooth host MAC (AA:BB:CC:DD:EE:FF) to a USB-connected Sony DualShock 3 (0xF5)
+    PairDs3 {
+        /// Host Bluetooth adapter MAC address (e.g. AA:BB:CC:DD:EE:FF)
+        host_mac: String,
+    },
+}
+
+#[derive(Serialize)]
+struct UniversalDeviceRow {
+    name: String,
+    vid: String,
+    pid: String,
+    transport: String,
+    dialect: &'static str,
+    schema_source: &'static str,
+    hints: Vec<String>,
+    capabilities: Vec<&'static str>,
+    capabilities_state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    feature_report_bytes: Option<u16>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    known_capabilities: Vec<&'static str>,
+    battery_percent: Option<u8>,
+    standby_links: usize,
+}
+
+#[derive(Serialize)]
+struct ProtocolFamilyRow {
+    id: &'static str,
+    transport: &'static str,
+    status: &'static str,
+    coverage: &'static str,
+}
+
+const EXP_MOCK: &str = "experimental (mock-tested)";
+const EXP_SRC: &str = "experimental (source-derived)";
+
+const SUPPORTED_FAMILIES: &[ProtocolFamilyRow] = &[
+    ProtocolFamilyRow { id: "hid-generic", transport: "USB / BLE HOGP / I2C", status: EXP_MOCK, coverage: "Self-describing USB HID 1.11 (HOTAS, foot pedals, gamepads, trackballs)" },
+    ProtocolFamilyRow { id: "lamparray", transport: "USB / BLE HID (0x59/0x01)", status: EXP_SRC, coverage: "USB-IF HUTRR 84 3D Spatial LampArray lighting" },
+    ProtocolFamilyRow { id: "via-vial", transport: "USB HID (0xFF60)", status: EXP_SRC, coverage: "QMK VIA / Vial Raw HID keyboards, encoders, VialRGB" },
+    ProtocolFamilyRow { id: "hidpp", transport: "USB / Bolt / Unifying / BLE", status: EXP_SRC, coverage: "Logitech HID++ 2.0 (DPI, SmartShift, battery, multi-slot receivers)" },
+    ProtocolFamilyRow { id: "razer", transport: "USB / Dongle (91B feature)", status: "proven (Naga V2 Pro / BW Chroma V2); extensions experimental", coverage: "Razer mice, keyboards, keypads, audio sidecars" },
+    ProtocolFamilyRow { id: "hall-effect", transport: "USB HID (0xFF53/54/55, 0xA9)", status: EXP_MOCK, coverage: "Wooting V1/V2 analog & ARM actuation; Keychron/Lemokey HE VIA" },
+    ProtocolFamilyRow { id: "streamdeck", transport: "USB HID (0x0FD9)", status: EXP_MOCK, coverage: "Elgato Stream Deck Mini/Orig/V2/MK.2/XL/Plus/Plus XL/Neo/Pedal" },
+    ProtocolFamilyRow { id: "elgato-light", transport: "LAN HTTP JSON (:9123)", status: EXP_MOCK, coverage: "Elgato Key Light, Key Light Air/Mini, Ring Light, Light Strip" },
+    ProtocolFamilyRow { id: "ddcci", transport: "VESA DDC/CI (I2C 0x37)", status: EXP_MOCK, coverage: "Universal monitor brightness, contrast, KVM input (0x60 & LG 0xF4/0x50), volume & power" },
+    ProtocolFamilyRow { id: "ch57x-macropad", transport: "USB HID (0x1189/0x514C)", status: EXP_MOCK, coverage: "CH57x/WCH 3/6/12-key + rotary-knob programmable macro pads" },
+    ProtocolFamilyRow { id: "compx", transport: "USB HID (0xFF02:0x0002)", status: EXP_MOCK, coverage: "Compx 17B 0x08 wireless mice (Pulsar X2, VGN, ATK/VXE, Zaopin, LAMZU, Ajazz, Redragon)" },
+    ProtocolFamilyRow { id: "corsair-bragi", transport: "USB HID (0x1B1C FF42)", status: EXP_MOCK, coverage: "Corsair Bragi unified USB & Slipstream multi-slot mice, keyboards & headsets" },
+    ProtocolFamilyRow { id: "steelseries", transport: "USB HID (0x1038 FFC0)", status: EXP_MOCK, coverage: "SteelSeries Aerox/Prime wireless battery & Rival 110/106 polling/DPI/RGB" },
+    ProtocolFamilyRow { id: "dualsense", transport: "USB 0x02 / BT 0x31+CRC32", status: EXP_MOCK, coverage: "Sony DualSense & Edge adaptive triggers, rumble, lightbar" },
+    ProtocolFamilyRow { id: "status-beacon", transport: "USB HID", status: EXP_MOCK, coverage: "ThingM blink(1), Luxafor Flag, Kuando Busylight Alpha/Omega" },
+    ProtocolFamilyRow { id: "hid-haptics", transport: "USB / BLE HID (0x0E / 0x0F)", status: EXP_MOCK, coverage: "USB-IF HUTRR 63 SimpleHapticsController & PID rumble" },
+    ProtocolFamilyRow { id: "plover-steno", transport: "USB / BLE HID (0xFF50/0x4C56)", status: EXP_MOCK, coverage: "Plover HID 64-key steno chord tracker" },
+    ProtocolFamilyRow { id: "multiaxis", transport: "USB HID (0x01/0x08)", status: EXP_MOCK, coverage: "3Dconnexion SpaceMouse 6-DoF (+ Rel->Abs descriptor quirk)" },
+    ProtocolFamilyRow { id: "radial", transport: "USB / BLE HID (0x01/0x0E)", status: EXP_MOCK, coverage: "Surface Dial / HUTRR 72 Radial Controllers" },
+    ProtocolFamilyRow { id: "hid-sensor", transport: "USB / I2C HID (Page 0x20)", status: EXP_MOCK, coverage: "Ambient Light (0x41) & Human Presence (0x11) sensors" },
+    ProtocolFamilyRow { id: "wled", transport: "LAN UDP (4048 DDP / 21324 DRGB)", status: EXP_MOCK, coverage: "Zero-cloud WLED LED strips & 2D matrices" },
+    ProtocolFamilyRow { id: "opentrack", transport: "Loopback UDP (4242)", status: EXP_MOCK, coverage: "Vendor-agnostic 6-DoF head/gaze triggers" },
+    ProtocolFamilyRow { id: "tourbox", transport: "USB CDC / BLE GATT (fff0)", status: EXP_MOCK, coverage: "TourBox Neo, Lite, and Elite (+ 94B haptic detent config)" },
+    ProtocolFamilyRow { id: "midi", transport: "USB-MIDI 1.0 / SysEx", status: EXP_MOCK, coverage: "Launchpad X 8x8 RGB, MIDI Fighter Twister, X-Touch Mini, nanoKONTROL2" },
+    ProtocolFamilyRow { id: "artnet4", transport: "LAN UDP (6454 ArtDmx/ArtSync)", status: EXP_MOCK, coverage: "Art-Net 4 DMX512 stage & studio multi-universe lighting" },
+    ProtocolFamilyRow { id: "hid-ups", transport: "USB HID (Page 0x84 / 0x85)", status: EXP_MOCK, coverage: "USB-IF Power Device / UPS battery, load, voltage & AC-loss triggers (APC/CyberPower/Eaton)" },
+    ProtocolFamilyRow { id: "hid-telephony", transport: "USB HID (Page 0x0B / 0x08)", status: EXP_MOCK, coverage: "USB-IF Telephony headsets & speakerphones: HookSwitch/Mute + busylight LED sync (Jabra/Poly/Yealink)" },
+    ProtocolFamilyRow { id: "osc", transport: "LAN / Loopback UDP (OSC 1.0)", status: EXP_MOCK, coverage: "Open Sound Control 1.0 binary messages & bundles (X32/XR18, TotalMix, TouchOSC, VRChat, DAWs)" },
+    ProtocolFamilyRow { id: "lifx-lan", transport: "LAN UDP (:56700 binary)", status: EXP_MOCK, coverage: "Zero-cloud LIFX bulbs/strips/beams (49B SetColor & 42B SetLightPower stack frames)" },
+    ProtocolFamilyRow { id: "govee-lan", transport: "LAN UDP (:4003 JSON)", status: EXP_MOCK, coverage: "Zero-cloud Govee LAN desk strips, light bars & lamps (turn, brightness, colorwc)" },
+    ProtocolFamilyRow { id: "uvc-camera", transport: "USB UVC 1.5 (V4L2 / Win KS)", status: EXP_MOCK, coverage: "Webcam exposure, white balance, focus, zoom & PTZ presets (Logitech/Elgato/generic UVC)" },
+    ProtocolFamilyRow { id: "mcu-hui", transport: "USB-MIDI 1.0 (MCU & HUI)", status: EXP_MOCK, coverage: "Motorized 14-bit faders, touch-lockout, V-Pot LED rings & 2x56 LCD scribble strips" },
+    ProtocolFamilyRow { id: "hid-digitizer", transport: "USB HID (Page 0x0D)", status: EXP_MOCK, coverage: "Pen tablets & digitizers: active-area affine mapping, pressure curves, barrel/eraser edges (Wacom/Huion/XP-Pen)" },
+    ProtocolFamilyRow { id: "mqtt", transport: "LAN TCP (:1883 MQTT 3.1.1)", status: EXP_MOCK, coverage: "Zero-dep binary MQTT 3.1.1 local bridge & Home Assistant Auto-Discovery" },
+    ProtocolFamilyRow { id: "visca-ip", transport: "LAN UDP (:52381 / :1259)", status: EXP_MOCK, coverage: "Sony VISCA-over-IP & raw PTZ camera pan/tilt/zoom/presets (studio & conference rooms)" },
+    ProtocolFamilyRow { id: "sim-telemetry", transport: "LAN / Loopback UDP", status: EXP_MOCK, coverage: "Forza Data Out (311/323/331B), F1 24/25 (:20777) & Logitech G29/G920 7B HID shift LEDs" },
+    ProtocolFamilyRow { id: "flight-panel", transport: "USB HID (0x06A3)", status: EXP_MOCK, coverage: "Logitech/Saitek Pro Flight Switch, Multi (12B) & Radio (22B) panels + 7-seg LCDs" },
+    ProtocolFamilyRow { id: "standing-desk", transport: "UART / BLE GATT", status: EXP_MOCK, coverage: "Jiecang/Jarvis UART + Linak/Idasen & Uplift V3 BLE desks: mm height, presets & safety bounds" },
+    ProtocolFamilyRow { id: "scpi", transport: "LAN TCP (:5025 ASCII)", status: EXP_MOCK, coverage: "SCPI lab bench PSUs & meters with software OVP/OCP guardrails (Rigol/Siglent/Keysight)" },
+    ProtocolFamilyRow { id: "shelly-rpc", transport: "LAN HTTP (:80 JSON-RPC)", status: EXP_MOCK, coverage: "Shelly Gen2/3/4 smart plugs & relays: wattage/temp telemetry & relay control" },
+    ProtocolFamilyRow { id: "pulse8-cec", transport: "USB-CDC 38400 (0x2548:0x1002)", status: EXP_MOCK, coverage: "Pulse-Eight HDMI-CEC bridge: conference-room TV remote input, wake & standby" },
+    ProtocolFamilyRow { id: "hid-braille", transport: "USB HID (Page 0x41)", status: EXP_MOCK, coverage: "Refreshable Braille displays (ISO/TR 11548-1 8-dot) & Perkins chorded input" },
+    ProtocolFamilyRow { id: "xkeys", transport: "USB HID (0x05F3, 36B out)", status: EXP_MOCK, coverage: "P.I. Engineering X-keys XK-4/12/16/24/24M-RGB/60/80 & X-blox RGBx2 keypads" },
+    ProtocolFamilyRow { id: "hid-pos-scanner", transport: "USB HID (Page 0x8C/0x02)", status: EXP_MOCK, coverage: "Non-keyboard-wedge POS barcode & QR scanners (55B USB-IF & 64B Honeywell/Youjie)" },
+    ProtocolFamilyRow { id: "workplace-ambient", transport: "Policy + Mute/Presence Spine", status: EXP_MOCK, coverage: "Split mic-mute vs Teams/social presence lighting resolver & offline IT WorkplacePolicy" },
+    ProtocolFamilyRow { id: "semantic-display", transport: "LAN HTTP/MQTT (:80 / :8080)", status: EXP_MOCK, coverage: "Symbolic pixel clocks & desk displays (Ulanzi TC001 AWTRIX 3, Divoom Pixoo-64, LaMetric TIME)" },
+    ProtocolFamilyRow { id: "yeelight-lan", transport: "LAN TCP (:55443 JSON-RPC)", status: EXP_MOCK, coverage: "Yeelight Monitor Light Bar Pro & LAN ambient fixtures (RGB, CT, brightness, Music Mode)" },
+    ProtocolFamilyRow { id: "nanoleaf-lan", transport: "LAN HTTP (:16021) / UDP (:60222)", status: EXP_MOCK, coverage: "Nanoleaf Shapes, Lines, Canvas & 4D local state & External Control v2 streaming" },
+    ProtocolFamilyRow { id: "twinkly-lan", transport: "LAN UDP (:5555 / :7777 v3)", status: EXP_MOCK, coverage: "Twinkly zero-cloud discovery & Gen2 v3 fragmented real-time RGB/RGBW streaming" },
+    ProtocolFamilyRow { id: "oem-ram-rgb", transport: "USB HID (RAM-only, PID-gated)", status: EXP_MOCK, coverage: "Dell AlienFX AW-ELC (0x187C:0550/0551), Lenovo Legion ITE (0x048D), UltraSharp/ThinkVision VCP" },
+    ProtocolFamilyRow { id: "razer-pro", transport: "USB HID (0x1532, 90B feature)", status: EXP_MOCK, coverage: "Razer Pro Type Ergo (02C4), Pro Click V2/Vertical, Chroma ARGB Hub (6x80), Cooling Pad (0F43)" },
+    ProtocolFamilyRow { id: "fringe-corp-hid", transport: "USB HID (Zero Kernel Driver)", status: EXP_MOCK, coverage: "Contour ShuttlePRO v2, Olympus/Philips transcription pedals & SpeechMike, Loupedeck, Kensington" },
+    ProtocolFamilyRow { id: "co2mini", transport: "USB HID (0x04D9:0xA052)", status: EXP_MOCK, coverage: "Holtek/ZyAura CO2Mini air-quality sensor (CO2 ppm, Temp, RH) + AirQualityBand triggers" },
+    ProtocolFamilyRow { id: "aranet4-ble", transport: "BLE GATT 0xFCE0 / Adv 0x0702", status: EXP_MOCK, coverage: "Aranet4 wireless CO2, temperature, humidity & barometric pressure sensor" },
+    ProtocolFamilyRow { id: "turing-screen", transport: "USB CDC (0x1A86:0x5722)", status: EXP_MOCK, coverage: "Turing / UsbMonitor 3.5-inch USB-C IPS sub-display (RGB565 bitmap, brightness, orientation)" },
+    ProtocolFamilyRow { id: "tesmart-kvm", transport: "LAN TCP (:5000) / RS-232", status: EXP_MOCK, coverage: "TESMart HDMI/DP hardware KVM switching & active-port query (pairs with KvmSwitchPlan)" },
+    ProtocolFamilyRow { id: "kasa-tasmota", transport: "LAN TCP (:9999) / HTTP", status: EXP_MOCK, coverage: "Local TP-Link Kasa XOR-autokey & Tasmota/ESPHome smart plugs" },
+    ProtocolFamilyRow { id: "blackmagic-speed-editor", transport: "USB HID (0x1EDB:0xDA0E)", status: EXP_MOCK, coverage: "DaVinci Resolve Speed Editor auth, weighted jog/shuttle wheel, 6KRO keys, 21 LEDs & battery" },
+    ProtocolFamilyRow { id: "elgato-wave3", transport: "USB UAC IF-3 (0x0FD9:0x0070)", status: EXP_MOCK, coverage: "Elgato Wave:3 16-byte config block (mute, Clipguard, HP volume, mute-ring RGB, mix)" },
+    ProtocolFamilyRow { id: "quadcast2-mute", transport: "USB HID (0x03F0:*)", status: EXP_MOCK, coverage: "HyperX QuadCast 2 tap-to-mute state feeding workplace MicMuteState arbitration" },
+    ProtocolFamilyRow { id: "nzxt-hue2", transport: "USB HID (0x1E71:*)", status: EXP_MOCK, coverage: "NZXT Hue 2 / Smart Device V2 / Kraken 2024 Elite RAM-only GRB direct ARGB channels" },
+    ProtocolFamilyRow { id: "hyperx-wireless", transport: "USB HID (0x03F0:*)", status: EXP_MOCK, coverage: "HyperX Pulsefire Haste 2 / 2 S wireless battery, mV & charge telemetry" },
+    ProtocolFamilyRow { id: "asus-rog-wireless", transport: "USB HID (0x0B05:*)", status: EXP_MOCK, coverage: "ASUS ROG wireless mice/keyboards/OMNI receiver battery with FF AA wake-NAK retry" },
+    ProtocolFamilyRow { id: "dct-usb-relay", transport: "USB HID (0x16C0:0x05DF)", status: EXP_MOCK, coverage: "DCT Tech 1-8 channel driverless USB HID relay boards (policy-gated)" },
+    ProtocolFamilyRow { id: "delcom-indicator", transport: "USB HID (0x0FC5:0xB080)", status: EXP_MOCK, coverage: "Delcom USB HID visual status indicators (policy-gated)" },
+    ProtocolFamilyRow { id: "patlite-lr6", transport: "USB HID (0x191A:0x8003)", status: EXP_MOCK, coverage: "Patlite LR6-USB 5-tier industrial signal tower + buzzer" },
+    ProtocolFamilyRow { id: "trmnl-byos", transport: "Local HTTP BYOS", status: EXP_MOCK, coverage: "TRMNL OG/X e-ink desk badges & always-readable room status signs" },
+    ProtocolFamilyRow { id: "open-desk", transport: "TCP (:6742) / MQTT / HTTPS", status: EXP_MOCK, coverage: "Clean-room OpenRGB SDK, HA MQTT Discovery, Hue CLIP v2, circadian, polling policy & WCAG 3 Hz" },
+    ProtocolFamilyRow { id: "stream-dock-crt", transport: "USB HID (0xFFA0 512/1024B)", status: EXP_MOCK, coverage: "Mirabox / HotSpot / Stream Dock CRT LCD decks (wake, brightness, clear, keepalive, key events)" },
+    ProtocolFamilyRow { id: "foot-pedal", transport: "USB HID (0x05F3:0x00FF)", status: EXP_MOCK, coverage: "VEC Infinity & 3-pedal USB foot switches (zero-alloc edge tracker + UVC/Audio/ChatMix rescue)" },
+    ProtocolFamilyRow { id: "nintendo-wii", transport: "BT HID + Win32 Binary PIN", status: EXP_MOCK, coverage: "Wii Remote (RVL-CNT-01/TR), Wii U Pro (0x0120), Balance Board 3-pt calibration & headless pairing" },
+    ProtocolFamilyRow { id: "nintendo-switch", transport: "USB 0x80 / BT HID 0x01/0x30", status: EXP_MOCK, coverage: "Switch Pro, Joy-Con L/R, NSO SNES/N64/Genesis: 6-axis IMU, SPI calibration & HD Rumble" },
+    ProtocolFamilyRow { id: "legacy-surfaces", transport: "USB HID", status: EXP_MOCK, coverage: "3DConnexion SpaceMouse (split/combined 6-DoF), Griffin PowerMate, Contour ShuttlePRO/Xpress, Steam Controller" },
+    ProtocolFamilyRow { id: "retro-bus", transport: "PS/2 / RS-232 / USB HID", status: EXP_MOCK, coverage: "PS/2 Set 2 & IntelliMouse/Explorer/TrackPoint, Microsoft/MSC serial mice, Kensington & Elecom 8-btn trackballs" },
+    ProtocolFamilyRow { id: "remote-control", transport: "HDMI-CEC / IR / USB HID", status: EXP_MOCK, coverage: "Pulse-Eight USB-CEC framing, NEC/RC-5/RC-6 MCE IR, Apple IR receiver, Flirc & Logitech presenters" },
+    ProtocolFamilyRow { id: "retro-adapters", transport: "USB HID Multi-Port / 0xF5", status: EXP_MOCK, coverage: "GameCube 4-Port USB Adapter (WUP-028/Mayflash), DualShock 3 USB-to-BT pairing & SIXAXIS, dongle-chain normalizer" },
+    ProtocolFamilyRow { id: "bench-fitness", transport: "USB HID / BLE GATT", status: EXP_MOCK, coverage: "FNIRSI FNB48/C1/FNB58 USB-C PD meters, DCTTech/HIDRelay, BLE FTMS/HR/Cycling Power, legacy Wacom" },
+    ProtocolFamilyRow { id: "pos-rhythm-scales", transport: "USB HID / ESC-POS / VFD", status: EXP_MOCK, coverage: "GHL 6-fret wake/HID, HORI Taiko drum, USB-IF 0x8D scales, PCsensor foot pedals, ESC/POS printers & 2x20 VFDs" },
+    ProtocolFamilyRow { id: "physical-world", transport: "BLE Adv / GATT / Serial / CAN", status: EXP_MOCK, coverage: "Kitchen scales (Decent), BTHome v2, RuuviTag RAWv2, BLE ESS, OBD-II ELM327, GRBL v1.1, Victron VE.Direct & RGB threshold engine" },
+];
+
+pub fn run(action: UniversalCmd) -> Result<()> {
+    match action {
+        UniversalCmd::List { live } => run_list(live),
+        UniversalCmd::Protocols => run_protocols(),
+        UniversalCmd::Midi => run_midi(),
+        UniversalCmd::Watch { opentrack_port, duration_secs } => run_watch(opentrack_port, duration_secs),
+        UniversalCmd::Capture { vid, pid } => run_capture(vid.as_deref(), pid.as_deref()),
+        UniversalCmd::PairWiimote { guest } => run_pair_wiimote(guest),
+        UniversalCmd::PairDs3 { host_mac } => run_pair_ds3(&host_mac),
+    }
+}
+
+fn capabilities_state_for(
+    dialect: &str,
+    hints: &[DescriptorProbeHint],
+    capabilities: &[&'static str],
+    schema_source: SchemaSource,
+) -> &'static str {
+    let has_protocol_hint = hints.iter().any(|h| *h != DescriptorProbeHint::GenericHid);
+    if dialect != "hid-generic" {
+        "probed"
+    } else if has_protocol_hint {
+        "unqueried"
+    } else if !capabilities.is_empty() {
+        "descriptor"
+    } else if schema_source == SchemaSource::CapsOnly {
+        "unavailable"
+    } else {
+        "none"
+    }
+}
+
+fn known_capabilities_for(vid: u16, pid: u16) -> Vec<&'static str> {
+    neuron::registry::builtin_def(vid, pid)
+        .map(|d| {
+            d.capabilities()
+                .into_iter()
+                .map(neuron::registry::Capability::label)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn run_list(live: bool) -> Result<()> {
+    let candidates = transport::enumerate_candidates()?;
+    let mut session = UniversalSession::default();
+    let probed: Vec<_> = if live {
+        let os_devices = transport::enumerate().unwrap_or_default();
+        let open_for_cand = |cand: &neuron::router::CandidateEndpoint| {
+            let exact = os_devices.iter().find(|d| {
+                let path_s = d.path.as_os_str().to_string_lossy();
+                path_s == cand.link.os_unit_key
+                    || neuron::transport::path_instance(&path_s) == cand.link.os_unit_key
+            });
+            let picked = exact.or_else(|| {
+                let mut matches = os_devices.iter().filter(|d| {
+                    d.vid == cand.link.vid
+                        && d.pid == cand.link.pid
+                        && d.usage_page == cand.usage_page
+                        && d.usage == cand.usage
+                });
+                let first = matches.next()?;
+                matches.next().is_none().then_some(first)
+            });
+            picked.and_then(|d| transport::open_path(&d.path).ok())
+        };
+        let mut out = Vec::new();
+        let diff = session.reconcile(&candidates, |c, hints| {
+            UniversalDeviceRouter::open_live_backend(c, hints, open_for_cand)
+        });
+        for key in &diff.added {
+            let Some(unit) = session.unit(key) else {
+                continue;
+            };
+            let Some(backend) = session.backend(key) else {
+                continue;
+            };
+            let desc = backend.describe();
+            let hints = session.hints(key).unwrap_or(&[]);
+            let primary = neuron::router::select_best_candidate_for(&candidates, &unit.active_link);
+            let schema_source = neuron::router::schema_source_for(primary);
+            let feature_report_bytes = primary.map(|c| c.feature_len).filter(|&n| n > 0);
+            let capabilities_state =
+                capabilities_state_for(desc.dialect, hints, &desc.capabilities, schema_source);
+            let known_capabilities =
+                known_capabilities_for(unit.active_link.vid, unit.active_link.pid);
+            out.push(UniversalDeviceRow {
+                name: desc.name.unwrap_or_else(|| {
+                    format!("{:04x}:{:04x}", unit.active_link.vid, unit.active_link.pid)
+                }),
+                vid: format!("{:#06x}", unit.active_link.vid),
+                pid: format!("{:#06x}", unit.active_link.pid),
+                transport: format!("{:?}", unit.active_link.kind),
+                dialect: desc.dialect,
+                schema_source: schema_source.as_str(),
+                hints: hints.iter().copied().map(hint_label).collect(),
+                capabilities: desc.capabilities,
+                capabilities_state,
+                feature_report_bytes,
+                known_capabilities,
+                battery_percent: session.read_battery(key).map(|b| b.percent),
+                standby_links: unit.standby_links.len(),
+            });
+            // Expand any Logitech Bolt/Unifying/Lightspeed receiver paired child slots.
+            if unit.active_link.vid == neuron::hidpp::HIDPP_VID
+                && neuron::hidpp::is_receiver_pid(unit.active_link.pid)
+            {
+                if let Some(d) = os_devices.iter().find(|d| {
+                    d.vid == unit.active_link.vid
+                        && d.pid == unit.active_link.pid
+                        && (d.usage_page == 0xFF00 || d.usage_page == 0xFF43)
+                }) {
+                    if let Ok(t) = transport::open_path(&d.path) {
+                        for child in UniversalDeviceRouter::expand_hidpp_receiver(t, unit) {
+                            let cdesc = child.backend.describe();
+                            let capabilities_state = capabilities_state_for(
+                                cdesc.dialect,
+                                &child.hints,
+                                &cdesc.capabilities,
+                                child.schema_source,
+                            );
+                            let known_capabilities = known_capabilities_for(
+                                child.unit.active_link.vid,
+                                child.unit.active_link.pid,
+                            );
+                            out.push(UniversalDeviceRow {
+                                name: cdesc.name.unwrap_or_else(|| {
+                                    format!(
+                                        "{:04x}:{:04x}",
+                                        child.unit.active_link.vid, child.unit.active_link.pid
+                                    )
+                                }),
+                                vid: format!("{:#06x}", child.unit.active_link.vid),
+                                pid: format!("{:#06x}", child.unit.active_link.pid),
+                                transport: format!("{:?}", child.unit.active_link.kind),
+                                dialect: cdesc.dialect,
+                                schema_source: child.schema_source.as_str(),
+                                hints: child.hints.iter().copied().map(hint_label).collect(),
+                                capabilities: cdesc.capabilities,
+                                capabilities_state,
+                                feature_report_bytes: (child.feature_report_bytes > 0)
+                                    .then_some(child.feature_report_bytes),
+                                known_capabilities,
+                                battery_percent: child.backend.read_battery().map(|b| b.percent),
+                                standby_links: child.unit.standby_links.len(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        return out::emit(&out, || {
+            if out.is_empty() {
+                println!("No universal HID/BLE peripherals discovered.");
+                return;
+            }
+            for row in &out {
+                let batt = row
+                    .battery_percent
+                    .map(|p| format!("  battery={p}%"))
+                    .unwrap_or_default();
+                let standby = if row.standby_links > 0 {
+                    format!("  (+{} standby)", row.standby_links)
+                } else {
+                    String::new()
+                };
+                println!(
+                    "{} ({}:{})  [{}]  dialect={}  hints=[{}]  caps=[{}]{}{}",
+                    row.name,
+                    row.vid,
+                    row.pid,
+                    row.transport,
+                    row.dialect,
+                    row.hints.join(","),
+                    row.capabilities.join(","),
+                    batt,
+                    standby,
+                );
+            }
+        });
+    } else {
+        // Strictly read-only discovery: classify & deduplicate without issuing hardware writes.
+        UniversalDeviceRouter::route(&candidates, |_, _| None)
+    };
+
+    let rows: Vec<UniversalDeviceRow> = probed
+        .iter()
+        .map(|dev| {
+            let desc = dev.backend.describe();
+            let battery = dev.backend.read_battery().map(|b| b.percent);
+            let capabilities_state = capabilities_state_for(
+                desc.dialect,
+                &dev.hints,
+                &desc.capabilities,
+                dev.schema_source,
+            );
+            let known_capabilities =
+                known_capabilities_for(dev.unit.active_link.vid, dev.unit.active_link.pid);
+            UniversalDeviceRow {
+                name: desc.name.unwrap_or_else(|| {
+                    format!("{:04x}:{:04x}", dev.unit.active_link.vid, dev.unit.active_link.pid)
+                }),
+                vid: format!("{:#06x}", dev.unit.active_link.vid),
+                pid: format!("{:#06x}", dev.unit.active_link.pid),
+                transport: format!("{:?}", dev.unit.active_link.kind),
+                dialect: desc.dialect,
+                schema_source: dev.schema_source.as_str(),
+                hints: dev.hints.iter().copied().map(hint_label).collect(),
+                capabilities: desc.capabilities,
+                capabilities_state,
+                feature_report_bytes: (dev.feature_report_bytes > 0).then_some(dev.feature_report_bytes),
+                known_capabilities,
+                battery_percent: battery,
+                standby_links: dev.unit.standby_links.len(),
+            }
+        })
+        .collect();
+
+    out::emit(&rows, || {
+        if rows.is_empty() {
+            println!("No universal HID/BLE peripherals discovered.");
+            return;
+        }
+        for row in &rows {
+            let bat = row
+                .battery_percent
+                .map_or_else(String::new, |p| format!("  battery={p}%"));
+            let caps = if row.capabilities.is_empty() {
+                row.capabilities_state.to_string()
+            } else {
+                format!("[{}] ({})", row.capabilities.join(","), row.capabilities_state)
+            };
+            let known = if row.known_capabilities.is_empty() {
+                String::new()
+            } else {
+                format!(" known={} (builtin,unqueried)", row.known_capabilities.len())
+            };
+            let feat_tx = row
+                .feature_report_bytes
+                .map_or_else(String::new, |n| format!(" feature-transport={n}B"));
+            println!(
+                "{} ({}:{}) [{}] schema={} hints=[{}] caps={caps}{feat_tx}{known}{bat}",
+                row.name,
+                row.vid,
+                row.pid,
+                row.transport,
+                row.schema_source,
+                row.hints.join(","),
+            );
+        }
+    })
+}
+
+fn run_protocols() -> Result<()> {
+    out::emit(&SUPPORTED_FAMILIES, || {
+        for fam in SUPPORTED_FAMILIES {
+            println!("{:<24} {:<30} [{}]  {}", fam.id, fam.transport, fam.status, fam.coverage);
+        }
+    })
+}
+
+fn hint_label(h: DescriptorProbeHint) -> String {
+    format!("{h:?}")
+}
+
+#[derive(Serialize)]
+struct MidiPortRow {
+    id: String,
+    name: String,
+    direction: String,
+    profile: String,
+}
+
+fn run_midi() -> Result<()> {
+    let ports = midi_transport::enumerate_midi_ports()?;
+    let rows: Vec<MidiPortRow> = ports
+        .into_iter()
+        .map(|p| MidiPortRow {
+            id: p.id,
+            name: p.name,
+            direction: format!("{:?}", p.direction),
+            profile: format!("{:?}", p.profile),
+        })
+        .collect();
+    out::emit(&rows, || {
+        if rows.is_empty() {
+            println!("No OS-native MIDI ports discovered.");
+            return;
+        }
+        for r in &rows {
+            println!("{:<14} {:<8} {:<20} {}", r.id, r.direction, r.profile, r.name);
+        }
+    })
+}
+
+#[cfg(any(target_os = "linux", windows))]
+struct OpenMidiPort {
+    id: String,
+    name: String,
+    #[cfg(target_os = "linux")]
+    port: midi_transport::RawMidiPort,
+    #[cfg(windows)]
+    port: midi_transport::WinMidiInPort,
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn open_midi_in(info: &midi_transport::MidiPortInfo) -> Option<OpenMidiPort> {
+    #[cfg(target_os = "linux")]
+    let port = midi_transport::RawMidiPort::open(info.dev_path.as_deref()?).ok()?;
+    #[cfg(windows)]
+    let port = {
+        if info.direction != midi_transport::MidiPortDirection::Input {
+            return None;
+        }
+        midi_transport::WinMidiInPort::open_by_id(&info.id).ok()?
+    };
+    Some(OpenMidiPort {
+        id: info.id.clone(),
+        name: info.name.clone(),
+        port,
+    })
+}
+
+fn run_watch(opentrack_port: u16, duration_secs: u64) -> Result<()> {
+    #[cfg(not(any(target_os = "linux", windows)))]
+    if opentrack_port == 0 {
+        anyhow::bail!("no watch sources enabled: pass --opentrack-port <PORT> on this platform");
+    }
+    let ot_sock = if opentrack_port > 0 {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), opentrack_port);
+        Some(opentrack::bind_listener(addr)?)
+    } else {
+        None
+    };
+    let mut ot_tracker = OpenTrackTracker::try_new(OpenTrackTriggerConfig::default())?;
+    let deadline = (duration_secs > 0).then(|| Instant::now() + Duration::from_secs(duration_secs));
+
+    if !out::json() {
+        println!(
+            "Watching universal peripheral streams (opentrack_udp={}, midi={})...",
+            if opentrack_port > 0 { format!("127.0.0.1:{opentrack_port}") } else { "off".into() },
+            if cfg!(target_os = "linux") {
+                "alsa"
+            } else if cfg!(windows) {
+                "winmm"
+            } else {
+                "off"
+            },
+        );
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    let mut midi_ports: Vec<OpenMidiPort> = Vec::new();
+    #[cfg(any(target_os = "linux", windows))]
+    let mut last_midi_scan: Option<Instant> = None;
+
+    let mut buf = [0u8; 128];
+    loop {
+        if let Some(end) = deadline {
+            if Instant::now() >= end {
+                break;
+            }
+        }
+        if let Some(sock) = &ot_sock {
+            const MAX_UDP_PACKETS_PER_TICK: usize = 256;
+            for _ in 0..MAX_UDP_PACKETS_PER_TICK {
+                if let Some(end) = deadline {
+                    if Instant::now() >= end {
+                        break;
+                    }
+                }
+                match sock.recv_from(&mut buf) {
+                    Ok((n, _)) => {
+                        if let Some(events) = ot_tracker.apply_packet(&buf[..n]) {
+                            for ev in events {
+                                for trig in project_to_triggers(&UniversalInputEvent::OpenTrack(ev), None) {
+                                    if out::json() {
+                                        let line = serde_json::to_string(&serde_json::json!({
+                                            "source": "opentrack",
+                                            "trigger": trig,
+                                        }))?;
+                                        println!("{line}");
+                                    } else {
+                                        println!("opentrack -> {ev:?} => {}", trig.describe());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionReset) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            if last_midi_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                last_midi_scan = Some(Instant::now());
+                let discovered = midi_transport::enumerate_midi_ports().unwrap_or_default();
+                midi_ports.retain(|open| {
+                    discovered.iter().any(|info| info.id == open.id && info.name == open.name)
+                });
+                for info in &discovered {
+                    if !midi_ports.iter().any(|open| open.id == info.id && open.name == info.name) {
+                        if let Some(open) = open_midi_in(info) {
+                            midi_ports.push(open);
+                        }
+                    }
+                }
+            }
+            midi_ports.retain_mut(|open| {
+                #[cfg(windows)]
+                {
+                    let dropped = open.port.take_dropped_count();
+                    if dropped > 0 && !out::json() {
+                        eprintln!("warning: midi[{}] dropped {dropped} queued short message(s)", open.name);
+                    }
+                }
+                match open.port.poll_messages() {
+                Ok(msgs) => {
+                    for msg in msgs {
+                        for trig in project_to_triggers(&UniversalInputEvent::Midi(msg.clone()), None) {
+                            if out::json() {
+                                if let Ok(line) = serde_json::to_string(&serde_json::json!({
+                                    "source": "midi",
+                                    "port": open.name.as_str(),
+                                    "trigger": trig,
+                                })) {
+                                    println!("{line}");
+                                }
+                            } else {
+                                println!("midi[{}] -> {msg:?} => {}", open.name, trig.describe());
+                            }
+                        }
+                    }
+                    true
+                }
+                Err(_) => false, // Evict unplugged / broken MIDI handle cleanly
+            }});
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct CaptureFixture {
+    schema_version: u32,
+    os: &'static str,
+    arch: &'static str,
+    devices: Vec<CapturedDevice>,
+}
+
+#[derive(Serialize)]
+struct CapturedDevice {
+    name: Option<String>,
+    vid: String,
+    pid: String,
+    transport: String,
+    dialect: &'static str,
+    serial_hash: Option<String>,
+    bt_mac_hash: Option<String>,
+    standby_links: usize,
+    usage_page: String,
+    usage: String,
+    input_len: u16,
+    output_len: u16,
+    feature_len: u16,
+    hints: Vec<String>,
+    capabilities: Vec<&'static str>,
+    report_map: Option<ReportMapSummary>,
+}
+
+#[derive(Serialize)]
+struct ReportLengthRow {
+    report_id: u8,
+    bytes: u16,
+}
+
+#[derive(Serialize)]
+struct VendorPipeSummary {
+    usage_page: String,
+    report_id: u8,
+    input_bytes: u16,
+    output_bytes: u16,
+    feature_bytes: u16,
+}
+
+#[derive(Serialize)]
+struct ReportMapSummary {
+    uses_report_ids: bool,
+    total_fields: usize,
+    input_reports: Vec<ReportLengthRow>,
+    output_reports: Vec<ReportLengthRow>,
+    feature_reports: Vec<ReportLengthRow>,
+    vendor_pipes: Vec<VendorPipeSummary>,
+}
+
+fn parse_hex_u16_filter(flag: &str, raw: &str) -> Result<u16> {
+    let hex = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or(raw.trim());
+    if hex.is_empty() || hex.len() > 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("invalid --{flag} hex value '{raw}' (expected 1..=4 hex digits)");
+    }
+    Ok(u16::from_str_radix(hex, 16)?)
+}
+
+fn summarize_report_map(map: &neuron::transport::hid_schema::CompiledReportMap) -> ReportMapSummary {
+    use neuron::transport::hid_schema::ReportKind;
+    let total_fields: usize = map.fields.values().map(Vec::len).sum();
+    let collect_kind = |k: ReportKind| -> Vec<ReportLengthRow> {
+        map.report_bytes
+            .iter()
+            .filter(|((rk, _), _)| *rk == k)
+            .map(|((_, rid), &bytes)| ReportLengthRow {
+                report_id: *rid,
+                bytes,
+            })
+            .collect()
+    };
+    let vendor_pipes = map
+        .vendor_pipes
+        .iter()
+        .map(|vp| VendorPipeSummary {
+            usage_page: format!("{:#06x}", vp.usage_page),
+            report_id: vp.report_id,
+            input_bytes: vp.input_bytes,
+            output_bytes: vp.output_bytes,
+            feature_bytes: vp.feature_bytes,
+        })
+        .collect();
+    ReportMapSummary {
+        uses_report_ids: map.uses_report_ids,
+        total_fields,
+        input_reports: collect_kind(ReportKind::Input),
+        output_reports: collect_kind(ReportKind::Output),
+        feature_reports: collect_kind(ReportKind::Feature),
+        vendor_pipes,
+    }
+}
+
+fn run_capture(vid_filter: Option<&str>, pid_filter: Option<&str>) -> Result<()> {
+    let want_vid = vid_filter
+        .map(|v| parse_hex_u16_filter("vid", v))
+        .transpose()?;
+    let want_pid = pid_filter
+        .map(|p| parse_hex_u16_filter("pid", p))
+        .transpose()?;
+
+    let candidates = transport::enumerate_candidates()?;
+    let probed = UniversalDeviceRouter::route(&candidates, |_, _| None);
+
+    let mut devices = Vec::new();
+    for dev in &probed {
+        let link = &dev.unit.active_link;
+        if want_vid.is_some_and(|v| v != link.vid) || want_pid.is_some_and(|p| p != link.pid) {
+            continue;
+        }
+        let desc = dev.backend.describe();
+        let primary = neuron::router::select_best_candidate_for(&candidates, link);
+        let (usage_page, usage, input_len, output_len, feature_len, report_map) = match primary {
+            Some(c) => (
+                c.usage_page,
+                c.usage,
+                c.input_len,
+                c.output_len,
+                c.feature_len,
+                c.report_map.as_deref().map(summarize_report_map),
+            ),
+            None => (0, 0, 0, 0, 0, None),
+        };
+        devices.push(CapturedDevice {
+            name: desc.name,
+            vid: format!("{:#06x}", link.vid),
+            pid: format!("{:#06x}", link.pid),
+            transport: format!("{:?}", link.kind),
+            dialect: desc.dialect,
+            serial_hash: link
+                .serial
+                .as_deref()
+                .map(|v| neuron::router::redact_identifier_sha256("serial", v)),
+            bt_mac_hash: link
+                .bt_mac
+                .as_deref()
+                .map(|v| neuron::router::redact_identifier_sha256("bt_mac", v)),
+            standby_links: dev.unit.standby_links.len(),
+            usage_page: format!("{usage_page:#06x}"),
+            usage: format!("{usage:#06x}"),
+            input_len,
+            output_len,
+            feature_len,
+            hints: dev.hints.iter().copied().map(hint_label).collect(),
+            capabilities: desc.capabilities,
+            report_map,
+        });
+    }
+
+    let fixture = CaptureFixture {
+        schema_version: 1,
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        devices,
+    };
+
+    out::emit(&fixture, || {
+        println!(
+            "Captured {} zero-PII device fixture(s) on {}/{} (pass --json for machine-readable fixture).",
+            fixture.devices.len(),
+            fixture.os,
+            fixture.arch,
+        );
+        for d in &fixture.devices {
+            let fields = d.report_map.as_ref().map_or(0, |r| r.total_fields);
+            println!(
+                "  {}:{} [{}] dialect={} usage={}:{} fields={} hints=[{}]",
+                d.vid,
+                d.pid,
+                d.transport,
+                d.dialect,
+                d.usage_page,
+                d.usage,
+                fields,
+                d.hints.join(","),
+            );
+        }
+    })
+}
+
+
+#[derive(Serialize)]
+struct PairWiimoteRow {
+    device_name: String,
+    mac: String,
+    bonded: bool,
+    hid_service_enabled: bool,
+}
+
+fn run_pair_wiimote(guest: bool) -> Result<()> {
+    let mode = if guest {
+        neuron::nintendo::WiimotePairMode::GuestOneTwo
+    } else {
+        neuron::nintendo::WiimotePairMode::BondSync
+    };
+    let outcomes = neuron::nintendo::pair_wiimote_headless(mode)?;
+    let rows: Vec<PairWiimoteRow> = outcomes
+        .into_iter()
+        .map(|o| PairWiimoteRow {
+            device_name: o.device_name,
+            mac: format!(
+                "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                o.device_mac_msb[0],
+                o.device_mac_msb[1],
+                o.device_mac_msb[2],
+                o.device_mac_msb[3],
+                o.device_mac_msb[4],
+                o.device_mac_msb[5],
+            ),
+            bonded: o.bonded,
+            hid_service_enabled: o.hid_service_enabled,
+        })
+        .collect();
+    out::emit(&rows, || {
+        if rows.is_empty() {
+            println!("No discoverable Nintendo Wii/Wii U controllers found. Press the red Sync button and retry.");
+            return;
+        }
+        for r in &rows {
+            println!(
+                "{} ({}) bonded={} hid_service={}",
+                r.device_name, r.mac, r.bonded, r.hid_service_enabled
+            );
+        }
+    })?;
+    let failed = rows.iter().filter(|r| !r.bonded || !r.hid_service_enabled).count();
+    if failed > 0 {
+        anyhow::bail!("{failed} of {} discovered Nintendo controller(s) failed to complete pairing or HID service activation", rows.len());
+    }
+    Ok(())
+}
+
+fn parse_mac_hex(input: &str) -> Result<[u8; 6]> {
+    let sep = if input.contains(':') && !input.contains('-') {
+        ':'
+    } else if input.contains('-') && !input.contains(':') {
+        '-'
+    } else {
+        anyhow::bail!("expected 6-byte MAC address (AA:BB:CC:DD:EE:FF or AA-BB-CC-DD-EE-FF), got '{input}'");
+    };
+    let parts: Vec<&str> = input.split(sep).collect();
+    if parts.len() != 6 {
+        anyhow::bail!("expected 6-byte MAC address (AA:BB:CC:DD:EE:FF), got '{input}'");
+    }
+    let mut mac = [0u8; 6];
+    for (slot, part) in mac.iter_mut().zip(parts) {
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            anyhow::bail!("invalid 2-digit hex octet '{part}' in MAC '{input}'");
+        }
+        *slot = u8::from_str_radix(part, 16)
+            .map_err(|_| anyhow::anyhow!("invalid hex octet '{part}' in MAC '{input}'"))?;
+    }
+    Ok(mac)
+}
+
+#[derive(Serialize)]
+struct PairDs3Result {
+    path: String,
+    host_mac: String,
+    report_id: &'static str,
+    status: &'static str,
+}
+
+fn run_pair_ds3(host_mac: &str) -> Result<()> {
+    let mac = parse_mac_hex(host_mac)?;
+    let devices = transport::enumerate()?;
+    let mut matches: Vec<_> = devices
+        .iter()
+        .filter(|d| neuron::retro_adapters::is_known_dualshock3(d.vid, d.pid))
+        .collect();
+    if matches.is_empty() {
+        anyhow::bail!("no USB-connected DualShock 3 (0x054C:0x0268) found");
+    }
+    // Prefer interfaces that actually expose HID Feature reports (`0xF5`), and reject
+    // ambiguous multi-controller setups rather than silently writing to the wrong controller.
+    let with_feature: Vec<_> = matches.iter().copied().filter(|d| d.feature_len > 0).collect();
+    if !with_feature.is_empty() {
+        matches = with_feature;
+    }
+    if matches.len() > 1 {
+        anyhow::bail!(
+            "found {} USB-connected DualShock 3 interfaces; disconnect extra controllers so only one is attached during pairing",
+            matches.len()
+        );
+    }
+    let ds3 = matches[0];
+    neuron::ambient_workplace::active_workplace_policy_arc()
+        .enforce_hardware_write(ds3.vid)?;
+    let dev = transport::open_path(&ds3.path)?;
+    let backend = neuron::retro_adapters::DualShock3Backend::new(dev.into());
+    backend.pair_to_host_bt_mac(mac)?;
+    let res = PairDs3Result {
+        path: ds3.path.as_os_str().to_string_lossy().into_owned(),
+        host_mac: host_mac.to_ascii_uppercase(),
+        report_id: "0xF5",
+        status: "written",
+    };
+    out::emit(&res, || {
+        println!(
+            "Wrote Bluetooth host MAC {} to DualShock 3 ({}) via Feature Report 0xF5.",
+            res.host_mac, res.path
+        );
+    })
+}

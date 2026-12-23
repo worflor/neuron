@@ -443,10 +443,10 @@ static RAZER: RazerDialect = RazerDialect;
 
 /// The Consumer-Control usage pair the razer-audio family's control pipe rides (Seiren V3 Mini,
 /// hardware-verified 2026-07-08) — distinct from `razer_report`'s mouse/keyboard vendor placement.
-const AUDIO_USAGE_PAGE: u16 = 0x000C;
-const AUDIO_USAGE: u16 = 0x0001;
+pub(crate) const AUDIO_USAGE_PAGE: u16 = 0x000C;
+pub(crate) const AUDIO_USAGE: u16 = 0x0001;
 /// The razer-audio family's feature-report length — a 64-byte envelope, not `razer_report`'s 91.
-const AUDIO_FEATURE_LEN: u16 = 64;
+pub(crate) const AUDIO_FEATURE_LEN: u16 = 64;
 /// The razer-audio envelope's HID report id (buf[0]) — `razer_report`'s is 0x00.
 const AUDIO_REPORT_ID: u8 = 0x07;
 /// The razer-audio envelope's total buffer length.

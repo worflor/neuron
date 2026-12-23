@@ -115,7 +115,7 @@ pub fn descriptor_shapes(hex: &str) -> Result<Vec<CollectionShape>> {
 
 #[cfg(windows)]
 #[path = "research_windows.rs"]
-mod windows;
+pub(super) mod windows;
 
 pub(super) fn platform_metadata(path: &DevicePath) -> Result<Metadata> {
     #[cfg(windows)]

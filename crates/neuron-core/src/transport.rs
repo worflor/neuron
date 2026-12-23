@@ -294,8 +294,12 @@ static WIRE_LOCKS: LazyLock<Mutex<HashMap<DevicePath, Arc<WireLock>>>> =
 /// each other's request/reply conversations (see the module-level locking contract).
 pub(crate) fn wire_lock_for(path: &DevicePath) -> Arc<WireLock> {
     let mut locks = WIRE_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    #[cfg(windows)]
+    let key = DevicePath(OsString::from(path.0.to_string_lossy().to_ascii_lowercase()));
+    #[cfg(not(windows))]
+    let key = path.clone();
     locks
-        .entry(path.clone())
+        .entry(key)
         .or_insert_with(|| Arc::new(WireLock::for_path(path)))
         .clone()
 }
@@ -323,10 +327,9 @@ pub struct WireLock {
     local: Mutex<()>,
     #[cfg(windows)]
     os: Option<windows_hid::OsWireMutex>,
-    /// The `flock(2)`-based kernel half on Linux — see `transport/hidraw.rs::OsWireFlock`. Same
-    /// role as `os` above, just a different OS primitive.
-    #[cfg(target_os = "linux")]
-    os: Option<hidraw::OsWireFlock>,
+    /// The `flock(2)`-based kernel half on Unix (Linux, macOS, BSD) — see `transport/unix_lock.rs`.
+    #[cfg(unix)]
+    os: Option<unix_lock::OsWireFlock>,
 }
 
 impl WireLock {
@@ -337,14 +340,14 @@ impl WireLock {
             local: Mutex::new(()),
             #[cfg(windows)]
             os: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             os: None,
         }
     }
 
     /// The full lock for a real device pipe: local mutex + the OS kernel half (Windows: a named
-    /// mutex; Linux: an `flock`) derived from the path, shared by every neuron process that opens
-    /// this pipe.
+    /// mutex; Unix/Linux/macOS/BSD: an `flock`) derived from the path, shared by every neuron
+    /// process that opens this pipe.
     fn for_path(path: &DevicePath) -> WireLock {
         #[cfg(windows)]
         {
@@ -353,14 +356,14 @@ impl WireLock {
                 os: windows_hid::OsWireMutex::for_path(path),
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             WireLock {
                 local: Mutex::new(()),
-                os: hidraw::OsWireFlock::for_path(path),
+                os: unix_lock::OsWireFlock::for_path(path),
             }
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = path;
             WireLock::new_local()
@@ -373,13 +376,17 @@ impl WireLock {
         let local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
         #[cfg(windows)]
         let os_held = self.os.as_ref().is_some_and(windows_hid::OsWireMutex::acquire);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let os_held = self.os.as_ref().is_some_and(|m| m.acquire());
+        #[cfg(any(windows, unix))]
+        if self.os.is_some() && !os_held {
+            OS_LOCK_DEGRADED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         WireGuard {
             _local: local,
             #[cfg(windows)]
             os: if os_held { self.os.as_ref() } else { None },
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             os: if os_held { self.os.as_ref() } else { None },
         }
     }
@@ -387,14 +394,15 @@ impl WireLock {
 
 /// RAII guard from [`WireLock::acquire`]. `!Send` by construction (holds a `MutexGuard`), which
 /// also guarantees the kernel mutex is released by the thread that acquired it — a Win32
-/// `ReleaseMutex` requirement (and, on Linux, keeps `flock`'s acquire/release on the one thread
+/// `ReleaseMutex` requirement (and, on Unix, keeps `flock`'s acquire/release on the one thread
 /// that logically owns the conversation, even though `flock` itself has no such requirement).
+#[must_use = "dropping WireGuard releases the cross-process wire lock immediately"]
 pub struct WireGuard<'a> {
     _local: std::sync::MutexGuard<'a, ()>,
     #[cfg(windows)]
     os: Option<&'a windows_hid::OsWireMutex>,
-    #[cfg(target_os = "linux")]
-    os: Option<&'a hidraw::OsWireFlock>,
+    #[cfg(unix)]
+    os: Option<&'a unix_lock::OsWireFlock>,
 }
 
 #[cfg(windows)]
@@ -406,7 +414,7 @@ impl Drop for WireGuard<'_> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl Drop for WireGuard<'_> {
     fn drop(&mut self) {
         if let Some(m) = self.os {
@@ -479,6 +487,7 @@ pub trait Transport {
     /// which couldn't keep the pair atomic. Cross-PROCESS too on Windows: [`WireLock`] layers a
     /// named kernel mutex under the process-local one, so a `neuron-cli` write serializes against
     /// the app's writer as well (bounded wait + graceful local-only degradation — see `WireLock`).
+    #[must_use = "WireLock must be acquired via .acquire() or transport::with_wire_lock()"]
     fn wire_lock(&self) -> Option<Arc<WireLock>> {
         None
     }
@@ -489,6 +498,14 @@ pub trait Transport {
     fn feature_layout(&self) -> Result<FeatureLayout> {
         anyhow::bail!("transport does not expose its report layout")
     }
+}
+
+/// Execute `f` while holding `t`'s cross-process [`WireLock`] (when present).
+/// Prevents silently binding `Option<Arc<WireLock>>` without calling `.acquire()`.
+pub fn with_wire_lock<R>(t: &dyn Transport, f: impl FnOnce(&dyn Transport) -> R) -> R {
+    let lock = t.wire_lock();
+    let _guard = lock.as_deref().map(WireLock::acquire);
+    f(t)
 }
 
 /// One feature-report data element: its report id, the usage of the collection around it, its own
@@ -779,6 +796,28 @@ mod windows_hid;
 
 #[cfg(target_os = "linux")]
 mod hidraw;
+#[cfg(unix)]
+mod unix_lock;
+
+#[cfg(target_os = "linux")]
+pub use hidraw::{enumerate_candidates, enumerate_candidates_in};
+
+#[cfg(windows)]
+pub use windows_hid::enumerate_candidates;
+
+static OS_LOCK_DEGRADED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Number of times cross-process `WireLock` acquisition timed out or degraded to in-process-only
+/// serialization (observable diagnostic for external lock contention or permission failures).
+#[must_use]
+pub fn os_lock_degraded_count() -> u64 {
+    OS_LOCK_DEGRADED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
+    anyhow::bail!("HID candidate enumeration is not implemented on this platform")
+}
 
 // Compiled on every platform — see the module doc for why (its tests should run in Windows CI
 // too, since the byte-level parsing logic has no OS dependency). Its only production caller is
@@ -786,6 +825,7 @@ mod hidraw;
 // not a bug.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod hid_descriptor;
+pub mod hid_schema;
 
 // Fixture format + the cross-check that re-parses captured descriptors against Windows' own caps.
 // Compiled everywhere for the same reason hid_descriptor is: the comparison is byte-level, and it

@@ -337,6 +337,30 @@ accents, phoenix, start_minimized, the CONNECTIONS settings, ...; values are typ
 secrets such as the OBS password are never read or written here). `status` gives version, run root,
 whether the app runs, the active profile and counts. `reload` signals the app.
 
+### universal
+
+Read-only discovery and capability-spine tooling across non-Razer protocols (all non-Razer protocol
+families remain experimental, mock-tested / source-derived until run on real hardware):
+
+```text
+neuron universal list [--live] [--json]
+neuron universal protocols [--json]
+neuron universal midi [--json]
+neuron universal watch [--opentrack-port 4242] [--duration-secs 0]
+neuron universal capture [--vid HEX] [--pid HEX] [--json]
+neuron universal pair-wiimote [--guest]
+neuron universal pair-ds3 <HOST_MAC>
+```
+
+`list` deduplicates attached USB/BLE/I2C HID interfaces through `UniversalDeviceRouter` without
+writing to devices; `--live` opens live backends via `UniversalSession::reconcile` (refusing
+ambiguous VID:PID matches when exact path/instance keys are unavailable) and expands Logitech
+Bolt/Unifying/Lightspeed receiver slots. `protocols` prints all 79 built-in protocol families with
+maturity labels. `midi` enumerates OS-native MIDI ports (ALSA rawmidi on Linux, WinMM on Windows).
+`watch` listens for loopback OpenTrack UDP and OS-native MIDI input. `capture` emits a zero-PII
+read-only JSON hardware fixture (hashed serial/MAC, report lengths, descriptor/`HidP_*` map
+summary, hints). `pair-wiimote` and `pair-ds3` are explicit pairing writes.
+
 ### update
 
 The running app owns its updater; these drive it through livesync and read what it shows from
