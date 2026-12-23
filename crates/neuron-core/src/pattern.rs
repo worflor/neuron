@@ -1398,12 +1398,17 @@ impl Pattern for Radial {
         let n = r * c;
         let spin = self.spin_phase as f32;
         if self.polar_dims == geom.board_dims && self.polar.len() == n {
+            let fast_wrap = (0.0..2.0).contains(&spin);
             let cells = self
                 .polar
                 .iter()
                 .map(|&(ang, intensity)| {
                     let s = ang + spin;
-                    let u = if s >= 2.0 { s - 2.0 } else if s < 0.0 { s + 2.0 } else { s };
+                    let u = if fast_wrap {
+                        if s >= 2.0 { s - 2.0 } else { s }
+                    } else {
+                        s.rem_euclid(2.0)
+                    };
                     Cell::new(u, intensity)
                 })
                 .collect();

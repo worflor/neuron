@@ -639,7 +639,10 @@ impl Prefs {
     /// app.toml ~95×/card while a card animates (idle cost stays zero — the engine blocks when empty).
     pub fn load_cached() -> Prefs {
         let path = Self::path();
-        let cell = PREFS_CACHE.get_or_init(|| Mutex::new((path.clone(), Prefs::load())));
+        let cell = PREFS_CACHE.get_or_init(|| {
+            PREFS_DIRTY.store(false, Ordering::Release);
+            Mutex::new((path.clone(), Prefs::load()))
+        });
         let mut guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if PREFS_DIRTY.swap(false, Ordering::AcqRel) || guard.0 != path {
             let fresh = Prefs::load();
@@ -1294,7 +1297,7 @@ pub fn host_chroma_paint_strength() -> u8 {
 
 pub fn set_host_chroma_paint_strength(v: u8) -> String {
     let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load_cached();
+    let mut p = Prefs::load();
     let clamped = v.clamp(0, 100);
     if p.host_chroma_paint_strength == clamped {
         return format!("chroma games strength: {clamped}%");
@@ -1312,7 +1315,7 @@ pub fn host_chroma_paint_fade_ms() -> u32 {
 
 pub fn set_host_chroma_paint_fade_ms(v: u32) -> String {
     let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load_cached();
+    let mut p = Prefs::load();
     let clamped = v.clamp(0, 2500);
     if p.host_chroma_paint_fade_ms == clamped {
         return format!("chroma games fade: {clamped} ms");
@@ -1336,7 +1339,7 @@ pub fn host_chroma_lens() -> (i16, u8, u8) {
 
 pub fn set_host_chroma_lens(hue: i16, saturation: u8, brightness: u8) -> String {
     let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load_cached();
+    let mut p = Prefs::load();
     let h = hue.clamp(-180, 180);
     let s = saturation.min(200);
     let b = brightness.min(200);
@@ -1381,7 +1384,7 @@ pub fn host_openrgb_paint_strength() -> u8 {
 
 pub fn set_host_openrgb_paint_strength(v: u8) -> String {
     let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load_cached();
+    let mut p = Prefs::load();
     let clamped = v.clamp(0, 100);
     if p.host_openrgb_paint_strength == clamped {
         return format!("openrgb tools strength: {clamped}%");
@@ -1399,7 +1402,7 @@ pub fn host_openrgb_paint_fade_ms() -> u32 {
 
 pub fn set_host_openrgb_paint_fade_ms(v: u32) -> String {
     let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load_cached();
+    let mut p = Prefs::load();
     let clamped = v.clamp(0, 2500);
     if p.host_openrgb_paint_fade_ms == clamped {
         return format!("openrgb tools fade: {clamped} ms");

@@ -160,9 +160,15 @@ impl Linear {
         debug_assert!(self.inputs == 0 || xs.len() == rows * self.inputs, "flat rows of another width");
         if self.inputs == 0 || xs.len() != rows * self.inputs {
             let in_w = xs.len() / rows;
+            if in_w == 0 || self.weight.len() < out * in_w {
+                ys.fill(0.0);
+                return;
+            }
             for r in 0..rows {
                 let row = self.apply(&xs[r * in_w..(r + 1) * in_w]);
-                ys[r * out..(r + 1) * out].copy_from_slice(&row);
+                if row.len() == out {
+                    ys[r * out..(r + 1) * out].copy_from_slice(&row);
+                }
             }
             return;
         }
@@ -201,6 +207,9 @@ fn product_flat_portable(
     ys: &mut [f64],
     rows: usize,
 ) {
+    if inputs == 0 || out == 0 || rows == 0 {
+        return;
+    }
     for (p, panel) in panels.chunks_exact(inputs * PANEL).enumerate() {
         let (at, width) = (p * PANEL, PANEL.min(out - p * PANEL));
         for t in 0..rows {
@@ -931,10 +940,15 @@ impl Learned {
     fn forward_with(&self, tokens: &[Vec<f64>], bias: &[f64]) -> Vec<Mixture> {
         let k = self.components;
         let n = tokens.len();
-        if n == 0 {
+        let width = self.embed[1].bias.len();
+        let out_w = self.head[1].bias.len();
+        if n == 0 || width == 0 || out_w == 0 || self.heads == 0 {
             return Vec::new();
         }
         let tok_w = tokens[0].len();
+        if !tokens.iter().all(|t| t.len() == tok_w) {
+            return Vec::new();
+        }
         let mut tok_flat = Vec::with_capacity(n * tok_w);
         for t in tokens {
             tok_flat.extend_from_slice(t);
@@ -947,11 +961,16 @@ impl Learned {
         gelu_in_place(&mut scratch_a);
         self.embed[1].apply_all_flat(&scratch_a, n, &mut x);
 
-        let width = self.embed[1].bias.len();
         let part = width / self.heads;
         let root = (part as f64).sqrt();
-        let biased_heads = self.heads.saturating_sub(self.open_heads);
         let bias_stride = self.bias[1].bias.len();
+        let has_bias = bias_stride >= self.blocks.len() * self.heads
+            && bias.len() >= n * n * bias_stride;
+        let biased_heads = if has_bias {
+            self.heads.saturating_sub(self.open_heads)
+        } else {
+            0
+        };
         let qkv_w = 3 * width;
 
         let mut norm_buf = vec![0.0; n * width];
@@ -1034,7 +1053,6 @@ impl Learned {
         gelu_in_place(&mut scratch_a);
         let mut outs = Vec::new();
         self.head[1].apply_all_flat(&scratch_a, n, &mut outs);
-        let out_w = self.head[1].bias.len();
 
         outs.chunks_exact(out_w).zip(tokens).map(|(out, token)| {
             // a stop without a colour starts from what its neighbours imply

@@ -254,7 +254,7 @@ impl Brain {
         let Some(centroids) = self.centroid_cache.as_ref() else {
             return ("unknown".into(), 50.0, HashMap::new());
         };
-        if obs_centroid.len() != p {
+        if p == 0 || obs_centroid.len() != p {
             return ("unknown".into(), 50.0, HashMap::new());
         }
         let all_compatible = !centroids.is_empty() && centroids.values().all(|c| c.len() == p);
@@ -508,6 +508,16 @@ impl Brain {
 
         // Median nearest-neighbor gap among established wells (symmetric upper-triangle scan)
         let p = self.pairs;
+        if p == 0 {
+            return (nearest, false);
+        }
+        let established: Vec<_> = established
+            .into_iter()
+            .filter(|(_, c)| c.len() == p)
+            .collect();
+        if established.len() < 2 {
+            return (nearest, false);
+        }
         let mut min_sq = vec![f64::MAX; established.len()];
         for i in 0..established.len() {
             let ci = established[i].1;

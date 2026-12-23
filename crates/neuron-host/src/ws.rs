@@ -73,7 +73,10 @@ impl WsStream {
         // write call is generous for a local obs-websocket peer; the write timeout persists for
         // the whole connection (later frame sends reuse it), while the read timeout is
         // overwritten per-call by `poll` below.
-        sock.set_read_timeout(Some(Duration::from_millis(750))).ok();
+        let last_read_timeout = sock
+            .set_read_timeout(Some(Duration::from_millis(750)))
+            .ok()
+            .map(|()| Duration::from_millis(750));
         sock.set_write_timeout(Some(Duration::from_millis(750))).ok();
         // The Sec-WebSocket-Key is a per-connection nonce, not a secret; the
         // RFC only asks that it vary. Time + address entropy is ample.
@@ -118,7 +121,7 @@ impl WsStream {
             sock,
             mask_seed: seed,
             partial: Vec::new(),
-            last_read_timeout: Some(Duration::from_millis(750)),
+            last_read_timeout,
         })
     }
 

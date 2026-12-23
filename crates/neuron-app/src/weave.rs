@@ -1871,7 +1871,9 @@ pub fn preset(surface: Surface) -> Material {
 /// pass the LIVE material so its swatch reflects the user's knob edits in real time.
 pub fn material_preview_rgba(m: &Material, w: usize, h: usize, t: f32) -> Vec<u8> {
     let grid = preview_field_grid(w, h, t);
-    shade_preview_from_grid(m, w, h, t, drift_phase_at(t), &grid)
+    let mut out = vec![0u8; w * h * 4];
+    shade_preview_into(m, w, h, t, drift_phase_at(t), &grid, &mut out);
+    out
 }
 
 /// Render the gallery's materials directly into caller-allocated RGBA8 buffers against one shared

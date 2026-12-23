@@ -4269,6 +4269,12 @@ pub(crate) mod win {
                                             let pp = hid_preparsed
                                                 .entry(hdev)
                                                 .or_insert_with(|| preparsed_data(hdev));
+                                            if pp.is_empty() {
+                                                let retry = preparsed_data(hdev);
+                                                if !retry.is_empty() {
+                                                    *pp = retry;
+                                                }
+                                            }
                                             // The HidP usage walk across every probed page — the
                                             // only real CPU on the pump's receive path.
                                             let _t = crate::latency::start(&crate::latency::RAW_DECODE);
@@ -4347,10 +4353,16 @@ pub(crate) mod win {
                                                     kb.MakeCode | if e0 { 0x100 } else { 0 },
                                                 ),
                                             };
-                                            let path = kbm_paths
-                                                .entry(hdev)
-                                                .or_insert_with(|| device_path(hdev))
-                                                .clone();
+                                            let path = match kbm_paths.get(&hdev) {
+                                                Some(p) if !p.is_empty() => p.clone(),
+                                                _ => {
+                                                    let p = device_path(hdev);
+                                                    if !p.is_empty() {
+                                                        kbm_paths.insert(hdev, p.clone());
+                                                    }
+                                                    p
+                                                }
+                                            };
                                             // DEVICE-SIDE REMAP SHIM: feed every raw keyboard edge
                                             // (with its source pid) to the interceptor so it can
                                             // attribute a hook-swallowed keystroke and inject the
@@ -4471,10 +4483,16 @@ pub(crate) mod win {
                                                 (0x0040, 0x0080, 4),
                                                 (0x0100, 0x0200, 5),
                                             ];
-                                            let path = kbm_paths
-                                                .entry(hdev)
-                                                .or_insert_with(|| device_path(hdev))
-                                                .clone();
+                                            let path = match kbm_paths.get(&hdev) {
+                                                Some(p) if !p.is_empty() => p.clone(),
+                                                _ => {
+                                                    let p = device_path(hdev);
+                                                    if !p.is_empty() {
+                                                        kbm_paths.insert(hdev, p.clone());
+                                                    }
+                                                    p
+                                                }
+                                            };
                                             // MOUSE-SIDE REMAP SHIM: feed middle/X button edges
                                             // (with their canonical source pid) to the
                                             // interceptor so it can attribute a hook-swallowed
