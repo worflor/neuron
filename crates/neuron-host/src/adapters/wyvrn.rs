@@ -4829,10 +4829,8 @@ mod tests {
     #[test]
     fn play_blocks_live_foreign_pid_but_evicts_crashed_pid() {
         let mut cat = HapticCatalog::new();
-        let mut entry_a = GameCatalogEntry::default();
-        entry_a.name = "GameA".into();
-        let mut entry_b = GameCatalogEntry::default();
-        entry_b.name = "GameB".into();
+        let entry_a = GameCatalogEntry { name: "GameA".into(), ..Default::default() };
+        let entry_b = GameCatalogEntry { name: "GameB".into(), ..Default::default() };
         cat.insert_game(entry_a);
         cat.insert_game(entry_b);
 

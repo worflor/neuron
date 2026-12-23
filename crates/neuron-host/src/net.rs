@@ -703,7 +703,7 @@ fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::
         503 => "Service Unavailable",
         _ => "OK",
     };
-    let conn = if resp.status == 413 || resp.status == 431 {
+    let conn = if matches!(resp.status, 400 | 403 | 413 | 415 | 431) {
         "close"
     } else {
         "keep-alive"

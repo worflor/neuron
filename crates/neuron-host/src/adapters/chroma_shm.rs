@@ -1906,16 +1906,6 @@ pub mod server {
         signal_event(SERVER_ONLINE_EVENT);
     }
 
-    /// The MEMORY half of activation: stamp the grant records into the mapped app-registry and
-    /// `SessionInfo` pages. Split out from [`activate_once`] so the exact byte layout is unit-tested
-    /// without the kernel-event signalling + timing. These are raw stores into interior-mutable
-    /// shared memory; only the single `chroma-arbiter` thread ever writes these bytes, and readers
-    /// snapshot the same pages by volatile copy (see [`ShmServer::section_bytes`]) — so no `&`/
-    /// `&mut` is ever formed into a live page and the `unsafe impl Sync` justification holds.
-    ///
-    /// # Safety
-    /// Each `(ptr, size)` must be either `(0, _)` (skipped) or the live mapped view of the named
-    /// section with at least the asserted size; `ptr` need not be aligned (`write_unaligned`).
     /// Zero `APP_REGISTRY` count on client exit so stale dead PIDs do not remain visible.
     ///
     /// # Safety
@@ -1940,8 +1930,13 @@ pub mod server {
         write_grants(appreg, sessinfo, &[(pid, sess)]);
     }
 
+    /// The MEMORY half of activation: stamp grant records into the mapped `APP_REGISTRY` and
+    /// `SessionInfo` pages (split out from [`activate_grants`] so the exact byte layout is
+    /// unit-tested without kernel-event signalling + timing).
+    ///
     /// # Safety
-    /// Each `(ptr, size)` must be either `(0, _)` or a live mapped view of the named section.
+    /// Each `(ptr, size)` must be either `(0, _)` (skipped) or the live mapped view of the named
+    /// section with at least the asserted size; `ptr` need not be aligned (`write_unaligned`).
     #[allow(clippy::cast_ptr_alignment)]
     unsafe fn write_grants(appreg: (usize, usize), sessinfo: (usize, usize), grants: &[(u32, u32)]) {
         let (ap, ap_size) = appreg;
