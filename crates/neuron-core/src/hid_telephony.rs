@@ -47,6 +47,52 @@ pub struct TelephonyLedState {
     pub hold: bool,
 }
 
+/// One Output report carrying one or more USB-IF LED (`0x08`) telephony indicators.
+#[derive(Debug, Clone)]
+struct TelephonyLedReport {
+    report_id: u8,
+    wire_len: usize,
+    led_mute: Option<BitField>,
+    led_mic: Option<BitField>,
+    led_off_hook: Option<BitField>,
+    led_ring: Option<BitField>,
+    led_hold: Option<BitField>,
+}
+
+impl TelephonyLedReport {
+    fn encode(&self, state: TelephonyLedState) -> Vec<u8> {
+        let mut buf = vec![0u8; self.wire_len];
+        if self.report_id != 0 {
+            buf[0] = self.report_id;
+        }
+        if let Some(f) = self.led_mute {
+            let _ = f.write_u32(&mut buf, u32::from(state.mute));
+        }
+        if let Some(f) = self.led_mic {
+            let _ = f.write_u32(&mut buf, u32::from(state.mute));
+        }
+        if let Some(f) = self.led_off_hook {
+            let _ = f.write_u32(&mut buf, u32::from(state.off_hook));
+        }
+        if let Some(f) = self.led_ring {
+            let _ = f.write_u32(&mut buf, u32::from(state.ring));
+        }
+        if let Some(f) = self.led_hold {
+            let _ = f.write_u32(&mut buf, u32::from(state.hold));
+        }
+        buf
+    }
+
+    fn encode_hid(&self, state: TelephonyLedState) -> Vec<u8> {
+        let raw = self.encode(state);
+        if self.report_id == 0 {
+            crate::transport::hid_schema::frame_hid_write(0, &raw, raw.len() + 1, true)
+        } else {
+            raw
+        }
+    }
+}
+
 /// Pre-resolved USB-IF Telephony (`0x0B`) + LED (`0x08`) controller (zero allocations on decode).
 #[derive(Debug, Clone)]
 pub struct HidTelephonyController {
@@ -54,13 +100,7 @@ pub struct HidTelephonyController {
     phone_mute: Option<BitField>,
     flash: Option<BitField>,
     redial: Option<BitField>,
-    led_report_id: Option<u8>,
-    led_wire_len: usize,
-    led_mute: Option<BitField>,
-    led_mic: Option<BitField>,
-    led_off_hook: Option<BitField>,
-    led_ring: Option<BitField>,
-    led_hold: Option<BitField>,
+    led_reports: Vec<TelephonyLedReport>,
 }
 
 impl HidTelephonyController {
@@ -87,38 +127,22 @@ impl HidTelephonyController {
         let flash = find_in(USAGE_TEL_FLASH);
         let redial = find_in(USAGE_TEL_REDIAL);
 
-        let mut led_report_id = None;
-        let mut led_wire_len = 0usize;
-        let mut led_mute = None;
-        let mut led_mic = None;
-        let mut led_off_hook = None;
-        let mut led_ring = None;
-        let mut led_hold = None;
-
+        let mut led_reports = Vec::new();
         for (&(kind, rid), fields) in &map.fields {
             if kind != ReportKind::Output {
-                continue;
-            }
-            let has_tel_led = fields.iter().any(|f| {
-                !f.constant
-                    && f.usage_page == PAGE_LED
-                    && matches!(
-                        f.usage,
-                        USAGE_LED_MUTE
-                            | USAGE_LED_OFF_HOOK
-                            | USAGE_LED_RING
-                            | USAGE_LED_HOLD
-                            | USAGE_LED_MICROPHONE
-                    )
-            });
-            if !has_tel_led {
                 continue;
             }
             let Some(wlen) = map.wire_report_len(ReportKind::Output, rid) else {
                 continue;
             };
-            led_report_id = Some(rid);
-            led_wire_len = wlen;
+            if wlen == 0 {
+                continue;
+            }
+            let mut led_mute = None;
+            let mut led_mic = None;
+            let mut led_off_hook = None;
+            let mut led_ring = None;
+            let mut led_hold = None;
             for &f in fields {
                 if f.constant || f.usage_page != PAGE_LED {
                     continue;
@@ -132,10 +156,30 @@ impl HidTelephonyController {
                     _ => {}
                 }
             }
-            break;
+            if led_mute.is_some()
+                || led_mic.is_some()
+                || led_off_hook.is_some()
+                || led_ring.is_some()
+                || led_hold.is_some()
+            {
+                led_reports.push(TelephonyLedReport {
+                    report_id: rid,
+                    wire_len: wlen,
+                    led_mute,
+                    led_mic,
+                    led_off_hook,
+                    led_ring,
+                    led_hold,
+                });
+            }
         }
 
-        if hook_switch.is_none() && phone_mute.is_none() && led_report_id.is_none() {
+        if hook_switch.is_none()
+            && phone_mute.is_none()
+            && flash.is_none()
+            && redial.is_none()
+            && led_reports.is_empty()
+        {
             return None;
         }
 
@@ -144,13 +188,7 @@ impl HidTelephonyController {
             phone_mute,
             flash,
             redial,
-            led_report_id,
-            led_wire_len,
-            led_mute,
-            led_mic,
-            led_off_hook,
-            led_ring,
-            led_hold,
+            led_reports,
         })
     }
 
@@ -172,47 +210,48 @@ impl HidTelephonyController {
         }
     }
 
-    /// Encode a [`TelephonyLedState`] Output report (driving both `0x08/0x09` Mute and
-    /// `0x08/0x21` Microphone LEDs when present, covering both HUT 1.6 and Teams-certified headsets).
+    /// Encode the first matching [`TelephonyLedState`] Output report (driving both `0x08/0x09`
+    /// Mute and `0x08/0x21` Microphone LEDs when present, covering both HUT 1.6 and
+    /// Teams-certified headsets). For headsets that split LEDs across multiple report IDs, prefer
+    /// [`Self::encode_led_reports`].
     #[must_use]
     pub fn encode_leds(&self, state: TelephonyLedState) -> Option<Vec<u8>> {
-        let rid = self.led_report_id?;
-        if self.led_wire_len == 0 {
-            return None;
-        }
-        let mut buf = vec![0u8; self.led_wire_len];
-        if rid != 0 {
-            buf[0] = rid;
-        }
-        if let Some(f) = self.led_mute {
-            let _ = f.write_u32(&mut buf, u32::from(state.mute));
-        }
-        if let Some(f) = self.led_mic {
-            let _ = f.write_u32(&mut buf, u32::from(state.mute));
-        }
-        if let Some(f) = self.led_off_hook {
-            let _ = f.write_u32(&mut buf, u32::from(state.off_hook));
-        }
-        if let Some(f) = self.led_ring {
-            let _ = f.write_u32(&mut buf, u32::from(state.ring));
-        }
-        if let Some(f) = self.led_hold {
-            let _ = f.write_u32(&mut buf, u32::from(state.hold));
-        }
-        Some(buf)
+        self.led_reports.first().map(|r| r.encode(state))
     }
 
-    /// Encode a [`TelephonyLedState`] Output report framed for Windows `hidapi` (always prepending
-    /// a `0x00` Report ID byte when the descriptor uses unnumbered `rid == 0` reports).
+    /// Encode the first matching [`TelephonyLedState`] Output report framed for Windows/Linux HID
+    /// writes (prepending `0x00` for unnumbered `rid == 0` reports).
     #[must_use]
     pub fn encode_leds_hid(&self, state: TelephonyLedState) -> Option<Vec<u8>> {
-        let rid = self.led_report_id?;
-        let raw = self.encode_leds(state)?;
-        if rid == 0 {
-            Some(crate::transport::hid_schema::frame_hid_write(0, &raw, raw.len() + 1, true))
-        } else {
-            Some(raw)
-        }
+        self.led_reports.first().map(|r| r.encode_hid(state))
+    }
+
+    /// Encode one Output report per distinct LED Report ID (covers both single-report headsets and
+    /// devices such as `0x1532:0x0529` that split Mute/Off-Hook/Ring/Mic across separate IDs).
+    #[must_use]
+    pub fn encode_led_reports(&self, state: TelephonyLedState) -> Vec<Vec<u8>> {
+        self.led_reports.iter().map(|r| r.encode(state)).collect()
+    }
+
+    /// Encode one Output report per distinct LED Report ID framed for Windows/Linux HID writes.
+    #[must_use]
+    pub fn encode_led_reports_hid(&self, state: TelephonyLedState) -> Vec<Vec<u8>> {
+        self.led_reports.iter().map(|r| r.encode_hid(state)).collect()
+    }
+
+    /// True if at least one telephony input control was discovered.
+    #[must_use]
+    pub fn has_input(&self) -> bool {
+        self.hook_switch.is_some()
+            || self.phone_mute.is_some()
+            || self.flash.is_some()
+            || self.redial.is_some()
+    }
+
+    /// True if at least one telephony LED output report was discovered.
+    #[must_use]
+    pub fn has_leds(&self) -> bool {
+        !self.led_reports.is_empty()
     }
 }
 
@@ -235,12 +274,12 @@ impl HidTelephonyBackend {
     }
 
     pub fn write_leds(&self, state: TelephonyLedState) -> anyhow::Result<()> {
-        let pkt = if crate::transport::hid_schema::prefix_zero_for_unnumbered_platform() {
-            self.controller.encode_leds_hid(state)
+        let pkts = if crate::transport::hid_schema::prefix_zero_for_unnumbered_platform() {
+            self.controller.encode_led_reports_hid(state)
         } else {
-            self.controller.encode_leds(state)
+            self.controller.encode_led_reports(state)
         };
-        if let Some(pkt) = pkt {
+        for pkt in pkts {
             self.transport.write_output(&pkt)?;
         }
         Ok(())
@@ -259,10 +298,17 @@ impl HidTelephonyBackend {
 
 impl CapabilityBackend for HidTelephonyBackend {
     fn describe(&self) -> HardwareDescriptor {
+        let mut capabilities = Vec::new();
+        if self.controller.has_input() {
+            capabilities.push("telephony-input");
+        }
+        if self.controller.has_leds() {
+            capabilities.push("telephony-leds");
+        }
         HardwareDescriptor {
             dialect: "hid-telephony",
             name: self.name.clone(),
-            capabilities: vec!["telephony-input", "telephony-leds"],
+            capabilities,
             zones: Vec::new(),
         }
     }
@@ -306,5 +352,59 @@ mod tests {
             })
             .expect("leds");
         assert_eq!(leds, vec![0x02, 0b0000_0011]);
+        assert_eq!(ctl.encode_led_reports(TelephonyLedState { mute: true, off_hook: true, ring: false, hold: false }), vec![vec![0x02, 0b0000_0011]]);
+    }
+
+    #[test]
+    fn hid_telephony_encodes_split_led_report_ids_like_0529() {
+        use crate::transport::hid_schema::{PreparsedField, PreparsedLinkNode};
+        let links = [PreparsedLinkNode {
+            usage_page: PAGE_TELEPHONY,
+            usage: USAGE_TEL_HEADSET,
+            parent: 0,
+            collection_type: 0x01,
+            is_alias: false,
+        }];
+        let field = |kind, report_id, usage_page, usage, bit_offset| PreparsedField {
+            kind,
+            report_id,
+            usage_page,
+            usage,
+            bit_offset,
+            bit_size: 1,
+            logical_min: 0,
+            logical_max: 1,
+            physical_min: 0,
+            physical_max: 0,
+            unit_exponent: 0,
+            unit: 0,
+            bit_field: 0x22,
+            link_collection: 0,
+        };
+        let map = CompiledReportMap::from_preparsed_records(
+            &links,
+            &[
+                field(ReportKind::Input, 10, PAGE_TELEPHONY, USAGE_TEL_PHONE_MUTE, 0),
+                field(ReportKind::Input, 10, PAGE_TELEPHONY, USAGE_TEL_HOOK_SWITCH, 1),
+                field(ReportKind::Input, 10, PAGE_TELEPHONY, USAGE_TEL_FLASH, 2),
+                field(ReportKind::Output, 9, PAGE_LED, USAGE_LED_MUTE, 0),
+                field(ReportKind::Output, 23, PAGE_LED, USAGE_LED_OFF_HOOK, 0),
+                field(ReportKind::Output, 26, PAGE_LED, USAGE_LED_RING, 0),
+                field(ReportKind::Output, 33, PAGE_LED, USAGE_LED_MICROPHONE, 0),
+            ],
+        );
+        let ctl = HidTelephonyController::discover(&map).expect("split telephony");
+        assert!(ctl.has_input() && ctl.has_leds());
+        let reports = ctl.encode_led_reports(TelephonyLedState {
+            mute: true,
+            off_hook: false,
+            ring: true,
+            hold: false,
+        });
+        assert_eq!(reports, vec![vec![9, 1], vec![23, 0], vec![26, 1], vec![33, 1]]);
+        let st = ctl.decode_input(&[10, 0b0000_0101]);
+        assert_eq!(st.phone_mute, Some(true));
+        assert_eq!(st.hook_switch, Some(false));
+        assert_eq!(st.flash, Some(true));
     }
 }
