@@ -1509,7 +1509,7 @@ fn session_loop(weak: &slint::Weak<AppWindow>) {
         }
         std::thread::sleep(std::time::Duration::from_millis(4));
     }
-    let _ = WB_STATE.compare_exchange(WB_OPEN, WB_CLOSING, SeqCst, SeqCst);
+    let _ = WB_STATE.compare_exchange(WB_OPEN, WB_CLOSING, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
     // Clear active selection/overlays before leaving so canvas_thread drops out of its 30fps
     // animation loop and returns to blocking rx.recv() when idle.
     let _ = tx.send(Cmd::Deselect);
