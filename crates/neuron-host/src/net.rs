@@ -2029,7 +2029,7 @@ fn orgb_client_run(
                 } else {
                     continue;
                 }
-                if let Err(e) = stream.write_all(&encode_update_leds(dev_idx, &cols)) {
+                if let Err(e) = stream.write_all(&encode_update_leds(dev_idx, cols)) {
                     set_err(last_error, &e.to_string());
                     failed = true;
                     stream_failed = true;

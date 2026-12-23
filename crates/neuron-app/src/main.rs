@@ -706,8 +706,8 @@ fn main() {
     {
         // ONE pipeline: the engine drains a single `Note` channel carrying confirmations, macro
         // notifies, AND the beacon's ask announcement (only the answer wheel stays a separate
-        // surface). `confirm::set_sink` stays PURE — it still speaks `Confirmation`; a tiny forwarder
-        // thread maps each into a `Note::Confirm`, so the core never learns the engine's enum.
+        // surface). `confirm::set_callback` keeps core pure (it still speaks `Confirmation`) and
+        // maps directly into `note_tx.try_send(Note::Confirm(c))` with no extra forwarder thread.
         let (note_tx, note_rx) = std::sync::mpsc::sync_channel::<notifs::Note>(notifs::NOTE_QUEUE_CAP);
         notifs::set_note_sink(note_tx.clone()); // backs post_macro / post_ask / clear_ask
         neuron::confirm::set_callback(Some(std::sync::Arc::new(move |c| {

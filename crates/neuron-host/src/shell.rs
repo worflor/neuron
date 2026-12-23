@@ -30,13 +30,14 @@
 //!   in under a second, a fault storm escalates and the shell gives up loudly
 //!   rather than spinning — spectral radius < 1, enforced at construction.
 //!
-//! The shell also owns the sweep cadence: expired leases are pruned every
-//! [`SWEEP_PERIOD`] and each release is published on the bus as
-//! `host.layer.released` — teardown stays observable even when nobody is
-//! resolving frames.
+//! The shell also owns lease expiry: it blocks until a command arrives or
+//! the earliest [`Lease::Heartbeat`](crate::arbiter::Lease::Heartbeat) deadline
+//! (`arbiter.next_expiry()`), then prunes expired leases and publishes each
+//! release on the bus as `host.layer.released` — teardown stays observable
+//! even when nobody is resolving frames, with zero idle wakeups.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -346,7 +347,10 @@ fn serve(
             Some(deadline) => {
                 let wait = deadline.saturating_duration_since(Instant::now());
                 if wait.is_zero() {
-                    Err(RecvTimeoutError::Timeout)
+                    rx.try_recv().map_err(|e| match e {
+                        TryRecvError::Empty => RecvTimeoutError::Timeout,
+                        TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+                    })
                 } else {
                     rx.recv_timeout(wait)
                 }

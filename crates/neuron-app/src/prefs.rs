@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// The persisted lighting state for ONE device — the applied effect/layer stack plus the chosen stream
@@ -514,8 +514,8 @@ impl Default for Prefs {
 static PREFS_TRANSACTION: Mutex<()> = Mutex::new(());
 static LIGHTING_SNAPSHOT: OnceLock<Mutex<std::collections::BTreeMap<String, DeviceLight>>> = OnceLock::new();
 
-static PREFS_CACHE: OnceLock<Mutex<(PathBuf, Arc<Prefs>)>> = OnceLock::new();
-static PREFS_DIRTY: AtomicBool = AtomicBool::new(true);
+static PREFS_CACHE: OnceLock<Mutex<(PathBuf, u64, Arc<Prefs>)>> = OnceLock::new();
+static PREFS_GEN: AtomicU64 = AtomicU64::new(0);
 
 impl Prefs {
     /// The prefs file path (in the run root, like the rest of the config).
@@ -623,34 +623,47 @@ impl Prefs {
 
     /// Persist the prefs back to `app.toml`. Returns a status line.
     pub fn save(&self) -> Result<(), String> {
+        let gen = PREFS_GEN.load(Ordering::Acquire);
         let path = Self::path();
         let body = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
         neuron::salvage::atomic_write(&path, body.as_bytes()).map_err(|e| e.to_string())?;
         *LIGHTING_SNAPSHOT.get_or_init(|| Mutex::new(BTreeMap::new()))
             .lock().unwrap_or_else(std::sync::PoisonError::into_inner) = self.lighting.clone();
-        let snap = Arc::new(self.clone());
-        let cell = PREFS_CACHE.get_or_init(|| Mutex::new((path.clone(), Arc::clone(&snap))));
-        let mut guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = (path, snap);
-        PREFS_DIRTY.store(false, Ordering::Release);
-        drop(guard);
+        if PREFS_GEN.load(Ordering::Acquire) == gen {
+            let snap = Arc::new(self.clone());
+            let cell = PREFS_CACHE.get_or_init(|| Mutex::new((path.clone(), gen, Arc::clone(&snap))));
+            let mut guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if PREFS_GEN.load(Ordering::Acquire) == gen {
+                *guard = (path, gen, snap);
+            }
+        }
         Ok(())
     }
 
-    /// Like [`load`](Self::load), but CACHED — reloads from disk only after a `save` flips the dirty
-    /// flag. The notification engine reads prefs every animation tick; this stops it re-parsing
-    /// app.toml ~95×/card while a card animates (idle cost stays zero — the engine blocks when empty).
+    /// Like [`load`](Self::load), but CACHED — reloads from disk only after `invalidate_cache()`
+    /// bumps `PREFS_GEN` or the run-dir path changes. The `Arc<Prefs>` snapshot is cloned out
+    /// before releasing the mutex so `f` runs lock-free (no re-entrancy deadlock or stall).
     pub fn with_cached<R>(f: impl FnOnce(&Prefs) -> R) -> R {
-        let path = Self::path();
-        let cell = PREFS_CACHE.get_or_init(|| {
-            PREFS_DIRTY.store(false, Ordering::Release);
-            Mutex::new((path.clone(), Arc::new(Prefs::load())))
-        });
-        let mut guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if PREFS_DIRTY.swap(false, Ordering::AcqRel) || guard.0 != path {
-            *guard = (path, Arc::new(Prefs::load()));
-        }
-        f(&guard.1)
+        let snap = {
+            let cell = PREFS_CACHE.get_or_init(|| {
+                let gen = PREFS_GEN.load(Ordering::Acquire);
+                let path = Self::path();
+                Mutex::new((path, gen, Arc::new(Prefs::load())))
+            });
+            let path = Self::path();
+            let gen = PREFS_GEN.load(Ordering::Acquire);
+            let mut guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.0 != path || guard.1 != gen {
+                let load_gen = PREFS_GEN.load(Ordering::Acquire);
+                let load_path = Self::path();
+                let loaded = Arc::new(Prefs::load());
+                *guard = (load_path, load_gen, Arc::clone(&loaded));
+                loaded
+            } else {
+                Arc::clone(&guard.2)
+            }
+        };
+        f(&snap)
     }
 
     pub fn load_cached() -> Prefs {
@@ -1710,21 +1723,24 @@ pub fn device_light_snapshot(pid: u16) -> Option<DeviceLight> {
 /// Refresh off the UI thread, serialized with every preference read/modify/write transaction.
 pub fn refresh_lighting_snapshot() {
     let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let gen = PREFS_GEN.load(Ordering::Acquire);
+    let path = Prefs::path();
     let fresh = Prefs::load();
     *LIGHTING_SNAPSHOT.get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock().unwrap_or_else(std::sync::PoisonError::into_inner) = fresh.lighting.clone();
-    let path = Prefs::path();
-    let snap = Arc::new(fresh);
-    let cell = PREFS_CACHE.get_or_init(|| Mutex::new((path.clone(), Arc::clone(&snap))));
-    let mut guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    *guard = (path, snap);
-    PREFS_DIRTY.store(false, Ordering::Release);
-    drop(guard);
+    if PREFS_GEN.load(Ordering::Acquire) == gen {
+        let snap = Arc::new(fresh);
+        let cell = PREFS_CACHE.get_or_init(|| Mutex::new((path.clone(), gen, Arc::clone(&snap))));
+        let mut guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if PREFS_GEN.load(Ordering::Acquire) == gen {
+            *guard = (path, gen, snap);
+        }
+    }
 }
 
 /// Mark the in-memory prefs cache stale so the next cached read reloads `app.toml` from disk.
 pub fn invalidate_cache() {
-    PREFS_DIRTY.store(true, Ordering::Release);
+    PREFS_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Persist a device's lighting state (upsert by pid), preserving every sibling pref. Pid `0` is a

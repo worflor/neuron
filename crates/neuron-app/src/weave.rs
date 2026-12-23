@@ -1889,7 +1889,14 @@ pub fn material_previews_with<T>(
     mut make_buf: impl FnMut() -> T,
     mut as_mut_rgba: impl FnMut(&mut T) -> &mut [u8],
 ) -> Vec<T> {
-    if mats.is_empty() {
+    if mats.is_empty()
+        || w == 0
+        || h == 0
+        || w.checked_mul(h).and_then(|px| px.checked_mul(4)).is_none()
+        || w.checked_add(2)
+            .and_then(|gw| h.checked_add(2).and_then(|gh| gw.checked_mul(gh)))
+            .is_none()
+    {
         return Vec::new();
     }
     let grid = preview_field_grid(w, h, t);

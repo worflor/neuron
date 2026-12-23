@@ -221,13 +221,15 @@ impl Brain {
         let Some(centroids) = self.centroid_cache.as_ref() else {
             return ("unknown".into(), 50.0);
         };
-        if obs_centroid.len() != self.pairs || centroids.is_empty()
-            || centroids.values().any(|c| c.len() != self.pairs)
+        let p = self.pairs;
+        if p == 0
+            || obs_centroid.len() != p
+            || centroids.is_empty()
+            || centroids.values().any(|c| c.len() != p)
         {
             return ("unknown".into(), 50.0);
         }
 
-        let p = self.pairs;
         let mut best_name = String::new();
         let mut best_sq = f64::MAX;
 
@@ -243,7 +245,11 @@ impl Brain {
             }
         }
 
-        (best_name, (best_sq / p as f64).sqrt())
+        if best_name.is_empty() {
+            ("unknown".into(), 50.0)
+        } else {
+            (best_name, (best_sq / p as f64).sqrt())
+        }
     }
 
     /// Single-pass fused equivalent of `nearest_well` + `well_profile`: computes each well's
@@ -280,7 +286,7 @@ impl Brain {
             }
         }
 
-        if all_compatible {
+        if all_compatible && !best_name.is_empty() {
             (best_name, (best_sq / p as f64).sqrt(), profile)
         } else {
             ("unknown".into(), 50.0, profile)

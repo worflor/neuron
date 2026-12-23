@@ -129,6 +129,9 @@ impl Linear {
     fn apply(&self, x: &[f64]) -> Vec<f64> {
         let out = self.bias.len();
         if self.inputs == 0 || x.len() != self.inputs {
+            if x.is_empty() {
+                return Vec::new();
+            }
             return self.bias.iter().zip(self.weight.chunks_exact(x.len())).map(|(b, row)| b + dot(row, x)).collect();
         }
         let mut y = vec![0.0; out];
@@ -252,6 +255,9 @@ unsafe fn product_flat_avx2(
     rows: usize,
 ) {
     use std::arch::x86_64::{__m256d, _mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd};
+    if inputs == 0 || out == 0 || rows == 0 {
+        return;
+    }
     let expected_panels = out
         .div_ceil(PANEL)
         .checked_mul(PANEL)
@@ -1739,7 +1745,7 @@ fn norm_flat(xs: &[f64], rows: usize, width: usize, scale: &Linear, out: &mut Ve
         out.clear();
         return;
     };
-    if total == 0 || xs.len() < total {
+    if total == 0 || xs.len() < total || scale.weight.len() < width || scale.bias.len() < width {
         out.clear();
         return;
     }
