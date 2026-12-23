@@ -706,7 +706,7 @@ enum Cmd {
     /// Commit the live stroke AS an exact analytical shape (screen coords).
     EndAsShape(neuron::shapes::Shape),
     /// Copy desktop + ink (auto-cropped to selection or all strokes + padding) to the clipboard.
-    CopyBoard(std::sync::mpsc::Sender<Result<(), &'static str>>),
+    CopyBoard(std::sync::mpsc::Sender<Result<Option<usize>, &'static str>>),
     /// Discard the live stroke entirely (a command-stroke's ghost trail must vanish unkept).
     DropLive,
     /// LIVE command feedback: underglow what the in-flight command stroke would act on —
@@ -730,6 +730,8 @@ enum Cmd {
     /// pen change while strokes are selected applies to all of them, seamlessly).
     RebrushSelection(Brush),
     ResizeSelection(f32),
+    /// Atomic preset apply on selected ink: one undo entry for brush+width+color.
+    ApplyPenSelection(Pen),
     Deselect,
     /// Drop the selection if one exists; reply whether it did (a blank command-stroke over
     /// nothing unselects, and the status must be truthful about it).
@@ -2565,10 +2567,10 @@ fn command_stroke(
             post_status(
                 weak,
                 if n == 0 {
-                    "\u{301c} nothing under the wave".into()
+                    "~ nothing under the wave".into()
                 } else {
                     format!(
-                        "\u{301c} tidied {n} stroke{}",
+                        "~ tidied {n} stroke{}",
                         if n == 1 { "" } else { "s" }
                     )
                 },
@@ -2586,7 +2588,7 @@ fn command_stroke(
                     "nothing inside loop".into()
                 } else {
                     format!(
-                        "selected {n} stroke{} \u{00b7} hold to drag \u{00b7} scribble to delete \u{00b7} tap = undo \u{00b7} 2\u{00d7}click = unselect",
+                        "selected {n} stroke{} \u{00b7} drag \u{00b7} scribble delete \u{00b7} tap undo \u{00b7} 2\u{00d7}click clear",
                         if n == 1 { "" } else { "s" }
                     )
                 },
@@ -2606,7 +2608,7 @@ fn command_stroke(
                 if dropped {
                     "unselected".into()
                 } else {
-                    "command not read \u{2014} scribble/slash delete \u{00b7} loop selects \u{00b7} \u{301c} tidies".into()
+                    "command not read \u{00b7} scribble/slash delete \u{00b7} loop selects \u{00b7} ~ tidies".into()
                 },
             );
         }
@@ -3169,7 +3171,12 @@ mod imp {
                             }
                         }
                         Cmd::CopyBoard(reply) => {
-                            let target_strokes: Vec<&Stroke> = if !selected.is_empty() {
+                            let copied_sel = if !selected.is_empty() {
+                                Some(selected.iter().filter(|&&i| strokes.get(i).is_some()).count())
+                            } else {
+                                None
+                            };
+                            let target_strokes: Vec<&Stroke> = if copied_sel.is_some() {
                                 selected
                                     .iter()
                                     .filter_map(|&i| strokes.get(i))
@@ -3279,7 +3286,7 @@ mod imp {
                                         clipped.left.saturating_sub(vx.saturating_add(x0)),
                                         clipped.top.saturating_sub(vy.saturating_add(y0)),
                                     );
-                                    neuron::screenshot::copy_pixels_to_clipboard(&pixels)
+                                    neuron::screenshot::copy_pixels_to_clipboard(&pixels).map(|()| copied_sel)
                                 })
                             };
                             let _ = reply.send(res);
@@ -3434,8 +3441,10 @@ mod imp {
                             let mut prev_batch = Vec::with_capacity(selected.len());
                             for &i in &selected {
                                 if let Some(s) = strokes.get_mut(i) {
-                                    prev_batch.push((i, s.clone()));
-                                    s.color = c;
+                                    if s.color != c {
+                                        prev_batch.push((i, s.clone()));
+                                        s.color = c;
+                                    }
                                 }
                             }
                             if !prev_batch.is_empty() {
@@ -3449,8 +3458,10 @@ mod imp {
                             let mut prev_batch = Vec::with_capacity(selected.len());
                             for &i in &selected {
                                 if let Some(s) = strokes.get_mut(i) {
-                                    prev_batch.push((i, s.clone()));
-                                    s.brush = brush;
+                                    if s.brush != brush {
+                                        prev_batch.push((i, s.clone()));
+                                        s.brush = brush;
+                                    }
                                 }
                             }
                             if !prev_batch.is_empty() {
@@ -3462,8 +3473,30 @@ mod imp {
                             let mut prev_batch = Vec::with_capacity(selected.len());
                             for &i in &selected {
                                 if let Some(s) = strokes.get_mut(i) {
-                                    prev_batch.push((i, s.clone()));
-                                    s.width = width;
+                                    if (s.width - width).abs() > f32::EPSILON {
+                                        prev_batch.push((i, s.clone()));
+                                        s.width = width;
+                                    }
+                                }
+                            }
+                            if !prev_batch.is_empty() {
+                                history.push(super::UndoOp::ReplaceBatch(prev_batch));
+                                full = true;
+                            }
+                        }
+                        Cmd::ApplyPenSelection(pen) => {
+                            let mut prev_batch = Vec::with_capacity(selected.len());
+                            for &i in &selected {
+                                if let Some(s) = strokes.get_mut(i) {
+                                    if s.brush != pen.brush
+                                        || (s.width - pen.width).abs() > f32::EPSILON
+                                        || s.color != pen.color
+                                    {
+                                        prev_batch.push((i, s.clone()));
+                                        s.brush = pen.brush;
+                                        s.width = pen.width;
+                                        s.color = pen.color;
+                                    }
                                 }
                             }
                             if !prev_batch.is_empty() {
@@ -5067,14 +5100,6 @@ mod imp {
         let t = t.clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     }
-    /// back-ease-out: retained for easing helpers.
-    #[allow(dead_code)]
-    fn ease_back(t: f32) -> f32 {
-        let t = t.clamp(0.0, 1.0) - 1.0;
-        let s = 1.70158;
-        1.0 + t * t * ((s + 1.0) * t + s)
-    }
-
     /// One RIPPLE ring poured through the directed-intent material (accent = the pen colour) — the
     /// shared base every ping's animation builds on. `rr` = radius, `band` = half-width, `amp` =
     /// brightness; `d` runs across the band, the gradient is radial, so the ring IS the ink's glass.
@@ -6052,10 +6077,8 @@ mod palette {
                                     luma_round = 0;
                                     if let Some(slot) = st.presets.get(i).copied() {
                                         st.pen = slot;
-                                        // a preset is the whole pen — selected ink takes all of it.
-                                        super::canvas_send(Cmd::RebrushSelection(slot.brush));
-                                        super::canvas_send(Cmd::ResizeSelection(slot.width));
-                                        super::canvas_send(Cmd::RecolorSelection(slot.color));
+                                        // a preset is the whole pen — one atomic undo entry for selected ink.
+                                        super::canvas_send(Cmd::ApplyPenSelection(slot));
                                         save_snapshot = Some((st.pen, st.presets.clone(), st.swatches));
                                         status_msg = Some(format!(
                                             "preset {} \u{00b7} {} #{:06X} w{:.1}",
@@ -6080,7 +6103,7 @@ mod palette {
                                     let veiled = st.veiled;
                                     super::canvas_send(Cmd::Visible(!veiled));
                                     status_msg = Some(if veiled {
-                                        "ink veiled \u{2014} still there; unveil (or any stroke) brings it back".into()
+                                        "ink veiled \u{00b7} any stroke brings it back".into()
                                     } else {
                                         "ink unveiled".into()
                                     });
@@ -6094,9 +6117,9 @@ mod palette {
                                         super::canvas_send(Cmd::LaserLift);
                                     }
                                     status_msg = Some(if on {
-                                        "laser ON \u{2014} hold to point, tap to ping, hold-in-place for the ping wheel".into()
+                                        "laser \u{00b7} hold to point \u{00b7} tap to ping \u{00b7} hold still for wheel".into()
                                     } else {
-                                        "laser off \u{2014} back to ink".into()
+                                        "laser off \u{00b7} back to ink".into()
                                     });
                                 }
                                 Item::Luma => {
@@ -6113,11 +6136,6 @@ mod palette {
                                         &library,
                                         luma_round,
                                     );
-                                    let taste_tag = if luma_model().knows_the_person() {
-                                        " (taste)"
-                                    } else {
-                                        ""
-                                    };
                                     let mut st = state
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6129,7 +6147,7 @@ mod palette {
                                                 Some((st.pen, st.presets.clone(), st.swatches));
                                             super::warm_ink_triads(next.to_vec());
                                             status_msg = Some(format!(
-                                                "luma tuned {n} swatch{}{taste_tag} \u{2014} presets pinned",
+                                                "palette tuned \u{00b7} {n} swatch{}",
                                                 if n == 1 { "" } else { "es" }
                                             ));
                                         }
@@ -6140,15 +6158,12 @@ mod palette {
                                                 Some((st.pen, st.presets.clone(), st.swatches));
                                             super::warm_ink_triads(next.to_vec());
                                             status_msg = Some(format!(
-                                                "luma \u{00b7} palette fits \u{2014} variant {v}/3{taste_tag}"
+                                                "palette variant {v}/3"
                                             ));
                                         }
                                         CurateKind::Unchanged => {
                                             luma_round = 0;
-                                            status_msg = Some(
-                                                "luma \u{00b7} palette already balanced (all active/preset inks pinned)"
-                                                    .into(),
-                                            );
+                                            status_msg = Some("palette balanced".into());
                                         }
                                     }
                                 }
@@ -6159,7 +6174,11 @@ mod palette {
                                     status_msg = match rrx
                                         .recv_timeout(std::time::Duration::from_millis(800))
                                     {
-                                        Ok(Ok(())) => Some("copied board to clipboard".into()),
+                                        Ok(Ok(Some(n))) => Some(format!(
+                                            "copied {n} selected stroke{}",
+                                            if n == 1 { "" } else { "s" }
+                                        )),
+                                        Ok(Ok(None)) => Some("copied board".into()),
                                         Ok(Err(e)) => Some(format!("copy: {e}")),
                                         Err(_) => Some("copy timed out".into()),
                                     };
@@ -6408,7 +6427,7 @@ mod palette {
                 SetTextColor(dc, rgb(0x8590a0));
                 let hints: [&str; 2] = if st.laser {
                     [
-                        "hold point \u{00b7} tap ping \u{00b7} still wheel",
+                        "hold point \u{00b7} tap ping \u{00b7} hold still wheel",
                         "laser mode \u{2014} no ink kept",
                     ]
                 } else {
@@ -6639,7 +6658,7 @@ mod palette {
                         Item::Laser => {
                             let on = st.laser;
                             FrameRect(dc, r, if on { accent } else { line });
-                            SelectObject(dc, font.cast());
+                            SelectObject(dc, if on { font.cast() } else { small.cast() });
                             SetTextColor(
                                 dc,
                                 if on {
@@ -6685,7 +6704,7 @@ mod palette {
                             };
                             SelectObject(
                                 dc,
-                                if *it == Item::Veil {
+                                if is_veil_on {
                                     font.cast()
                                 } else {
                                     small.cast()
