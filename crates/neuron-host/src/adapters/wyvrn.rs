@@ -1033,10 +1033,71 @@ struct RawCommand {
     external_command_id: String,
     #[serde(rename = "Chroma_Events", alias = "chroma_events", default)]
     chroma_events: Vec<RawChromaEvent>,
-    #[serde(rename = "Haptic_Events", alias = "haptic_events", default)]
+    #[serde(rename = "Haptic_Events", alias = "haptic_events", default, deserialize_with = "de_flatten_haptic_events")]
     haptic_events: Vec<RawHapticEvent>,
     #[serde(rename = "Interrupts_Commands", alias = "interrupts_commands", default)]
     interrupts_commands: Option<serde_json::Value>,
+}
+
+fn de_haptic_loop<'de, D>(de: D) -> Result<Option<i32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(de)?;
+    Ok(match v {
+        serde_json::Value::Bool(true) => Some(-1),
+        serde_json::Value::Bool(false) => Some(1),
+        serde_json::Value::Number(n) => n.as_i64().map(|k| k.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32),
+        serde_json::Value::String(s) if s.trim().eq_ignore_ascii_case("infinity") => Some(-1),
+        serde_json::Value::String(s) => s.trim().parse::<i32>().ok(),
+        _ => None,
+    })
+}
+
+fn de_flatten_haptic_events<'de, D>(de: D) -> Result<Vec<RawHapticEvent>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(de)?;
+    let mut out = Vec::new();
+    let Some(items) = v.as_array() else { return Ok(out) };
+    for item in items {
+        if out.len() >= MAX_EVENTS_PER_COMMAND {
+            break;
+        }
+        match item {
+            serde_json::Value::Object(_) => {
+                if let Ok(ev) = serde_json::from_value::<RawHapticEvent>(item.clone()) {
+                    out.push(ev);
+                }
+            }
+            serde_json::Value::Array(inner) => {
+                for sub in inner {
+                    if out.len() >= MAX_EVENTS_PER_COMMAND {
+                        break;
+                    }
+                    if let Ok(ev) = serde_json::from_value::<RawHapticEvent>(sub.clone()) {
+                        out.push(ev);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn de_chroma_loop<'de, D>(de: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(de)?;
+    Ok(match v {
+        serde_json::Value::Bool(b) => b,
+        serde_json::Value::Number(n) => n.as_i64().is_some_and(|k| k == -1 || k > 1),
+        serde_json::Value::String(s) => s.trim().eq_ignore_ascii_case("infinity"),
+        _ => false,
+    })
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1045,8 +1106,8 @@ struct RawChromaEvent {
     chroma_effect: String,
     #[serde(rename = "Animation", alias = "animation", default)]
     animation: Option<String>,
-    #[serde(rename = "Loop", alias = "loop", default)]
-    loop_mode: Option<String>,
+    #[serde(rename = "Loop", alias = "loop", default, deserialize_with = "de_chroma_loop")]
+    loop_mode: bool,
     #[serde(rename = "Interrupt", alias = "interrupt", default)]
     interrupt: Option<bool>,
     #[serde(rename = "OnlyWhenIdle", alias = "onlyWhenIdle", default)]
@@ -1081,7 +1142,7 @@ struct RawHapticEvent {
     mixing: Option<String>,
     #[serde(rename = "Priority", alias = "priority", default)]
     priority: Option<String>,
-    #[serde(rename = "Loop", alias = "loop", default)]
+    #[serde(rename = "Loop", alias = "loop", default, deserialize_with = "de_haptic_loop")]
     loop_count: Option<i32>,
     #[serde(rename = "Targeting", alias = "targeting", default)]
     targeting: Vec<RawHapticTarget>,
@@ -1329,10 +1390,7 @@ fn normalize_command(raw: RawCommand) -> WyvrnCommandSpec {
             });
             ChromaEventSpec {
                 chroma_effect: effect,
-                looping: ce
-                    .loop_mode
-                    .as_deref()
-                    .is_some_and(|l| l.trim().eq_ignore_ascii_case("infinity")),
+                looping: ce.loop_mode,
                 interrupt_self: ce.interrupt.unwrap_or(true),
                 only_when_idle: ce.only_when_idle.unwrap_or(false),
                 priority: ce
@@ -4489,5 +4547,73 @@ mod tests {
         eprintln!(
             "REAL MARVEL RIVALS PASS: index={idx_ms}ms, load={mr_ms}ms, 1150 cmds, 5086 chroma, 1207 haps, haptics={head:?}"
         );
+
+        // Sweep EVERY indexed game in the official 261-game catalog through lazy load + evict!
+        let mut swept_games = 0usize;
+        let mut swept_cmds = 0usize;
+        let mut swept_chroma = 0usize;
+        let mut swept_haps = 0usize;
+        let mut full_cat = HapticCatalog::index_from_dir_cancellable(root, None).unwrap();
+        let names: Vec<String> = full_cat.game_dirs.values().map(|(n, _)| n.clone()).collect();
+        let mut skipped = Vec::new();
+        for name in &names {
+            if full_cat.ensure_game_loaded(name, None) {
+                if let Some(g) = full_cat.game(name) {
+                    swept_games += 1;
+                    swept_cmds += g.config.external_commands.len();
+                    swept_chroma += g.chroma_assets.len();
+                    swept_haps += g.haps_assets.len();
+                }
+                full_cat.evict_lazy(name);
+            } else {
+                skipped.push(name.clone());
+            }
+        }
+        if !skipped.is_empty() {
+            eprintln!("SKIPPED GAMES ({}): {skipped:?}", skipped.len());
+        }
+        assert!(full_cat.games.is_empty(), "evict_lazy must leave 0 games cached in RAM");
+        assert_eq!(swept_games, 260, "expected 100% (260/260) of official Razer catalog games loaded!");
+        eprintln!(
+            "FULL 261-GAME SWEEP PASS: games={swept_games}, cmds={swept_cmds}, chroma={swept_chroma}, haps={swept_haps}, cached_after_evict={}",
+            full_cat.games.len()
+        );
+    }
+
+    #[test]
+    fn parses_real_world_config_quirks_from_official_catalog() {
+        let cfg = WyvrnConfig::parse_json(
+            r#"{
+              "ExternalCommands": [
+                {
+                  "External_Command_ID": "ScreamerIdle",
+                  "Chroma_Events": [{ "Chroma_Effect": "Idle_Keyboard", "Loop": -1 }]
+                },
+                {
+                  "External_Command_ID": "MechaOnce",
+                  "Chroma_Events": [{ "Chroma_Effect": "Once_Keyboard", "Loop": 1 }]
+                },
+                {
+                  "External_Command_ID": "MechaMulti",
+                  "Chroma_Events": [{ "Chroma_Effect": "Multi_Keyboard", "Loop": 10 }]
+                },
+                {
+                  "External_Command_ID": "Zipline",
+                  "Haptic_Events": [{ "Haptic_Effect": "Zip", "Loop": "infinity", "Mixing": "Merge" }]
+                },
+                {
+                  "External_Command_ID": "NestedHaptic",
+                  "Haptic_Events": [[{ "Haptic_Effect": "Nested", "Loop": 0, "Mixing": "Merge" }]]
+                }
+              ]
+            }"#,
+        )
+        .unwrap();
+        assert!(cfg.resolve("ScreamerIdle").unwrap().chroma_events[0].looping);
+        assert!(!cfg.resolve("MechaOnce").unwrap().chroma_events[0].looping);
+        assert!(cfg.resolve("MechaMulti").unwrap().chroma_events[0].looping);
+        assert_eq!(cfg.resolve("Zipline").unwrap().haptic_events[0].loop_count, -1);
+        assert_eq!(cfg.resolve("NestedHaptic").unwrap().haptic_events.len(), 1);
+        assert_eq!(cfg.resolve("NestedHaptic").unwrap().haptic_events[0].haptic_effect, "Nested");
     }
 }

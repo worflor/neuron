@@ -618,7 +618,9 @@ fn evaluate_perception(p: &HapsPerception, t: f32) -> (f32, f32, f32) {
                     let raw = eval_curve(fc, local_t, len);
                     let hz = match p.frequency_range {
                         Some(fr) if fr.max > fr.min && fr.min.is_finite() && fr.max.is_finite() => {
-                            (fr.min + raw.clamp(0.0, 1.0) * (fr.max - fr.min)).clamp(0.0, 2000.0)
+                            let scale = if fr.max <= 1.0 { 1000.0 } else { 1.0 };
+                            ((fr.min + raw.clamp(0.0, 1.0) * (fr.max - fr.min)) * scale)
+                                .clamp(0.0, 2000.0)
                         }
                         _ => raw.clamp(0.0, 2000.0),
                     };
@@ -1495,5 +1497,23 @@ mod tests {
         let sample = v6.evaluate(0.0);
         assert!((sample.amplitude - 0.5).abs() < 1e-3, "got {sample:?}");
         assert!((sample.frequency_hz - 65.0).abs() < 1.0, "expected ~65 Hz, got {sample:?}");
+
+        // Verify normalized sub-unit frequency_range ({ min: 0.03, max: 0.05 } -> 30..50 Hz).
+        let v6_sub = HapsFile::parse_json(
+            r#"{
+              "version": "6",
+              "vibration": {
+                "frequency_range": { "min": 0.03, "max": 0.05 },
+                "melodies": [{ "notes": [{
+                  "position": 0.0, "length": 1.0,
+                  "amplitude": { "keyframes": [{ "position": 0.0, "value": 0.5 }, { "position": 1.0, "value": 0.5 }] },
+                  "pitch": { "keyframes": [{ "position": 0.0, "value": 0.5 }, { "position": 1.0, "value": 0.5 }] }
+                }] }]
+              }
+            }"#,
+        )
+        .unwrap();
+        let s_sub = v6_sub.evaluate(0.0);
+        assert!((s_sub.frequency_hz - 40.0).abs() < 1.0, "expected ~40 Hz, got {s_sub:?}");
     }
 }
