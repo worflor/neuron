@@ -1287,7 +1287,10 @@ impl WyvrnPump {
                             stiffness_l: head.left.stiffness,
                             stiffness_r: head.right.stiffness,
                         };
-                        let mapped = wb_gamut.map(intent, neuron::haptics::TactileProfile::KRAKEN_V4_PRO, now_secs);
+                        let gain = haptics_intensity();
+                        let mut mapped = wb_gamut.map(intent, active_wideband_profile(), now_secs);
+                        mapped.wideband.amplitude = (mapped.wideband.amplitude * gain).clamp(0.0, 1.0);
+                        mapped.wideband.transient = (mapped.wideband.transient * gain).clamp(0.0, 1.0);
                         let silent = mapped.wideband.amplitude <= 0.005 && mapped.wideband.transient <= 0.005;
                         if !silent || !active_wb.is_empty() {
                             if silent {
@@ -2027,10 +2030,14 @@ pub fn test_haptics_pulse() -> String {
     if !wb.is_empty() {
         if neuron::sensa::sensa_writes_enabled() {
             let gen = SENSA_TEST_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            let gain = haptics_intensity().max(0.15);
             let pulse = neuron::haptics::WidebandHaptic {
-                amplitude: 0.45,
-                frequency_hz: 110.0,
-                transient: 0.5,
+                amplitude: (0.45 * gain).clamp(0.0, 1.0),
+                frequency_hz: match active_wideband_profile() {
+                    neuron::haptics::TactileProfile::WidebandLra { resonant_hz, .. } => f32::from(resonant_hz),
+                    _ => 110.0,
+                },
+                transient: (0.5 * gain).clamp(0.0, 1.0),
             };
             for dev in &wb {
                 let _ = neuron::haptics::set_wideband(dev, pulse);
@@ -3433,5 +3440,42 @@ mod tests {
             ),
             "explicit remote scene must survive subsequent local board mirror updates"
         );
+    }
+}
+
+static HAPTICS_PROFILE_IDX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static HAPTICS_INTENSITY_PERMILLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1000);
+
+pub fn set_haptics_profile(idx: i32) {
+    let clamped = match idx {
+        1 => 1,
+        2 => 2,
+        _ => 0,
+    };
+    HAPTICS_PROFILE_IDX.store(clamped, Ordering::Release);
+}
+
+pub fn haptics_profile_idx() -> i32 {
+    match HAPTICS_PROFILE_IDX.load(Ordering::Acquire) {
+        1 => 1,
+        2 => 2,
+        _ => 0,
+    }
+}
+
+pub fn set_haptics_intensity(scale: f32) {
+    let clamped = if scale.is_finite() { scale.clamp(0.0, 1.0) } else { 1.0 };
+    HAPTICS_INTENSITY_PERMILLE.store((clamped * 1000.0).round() as u32, Ordering::Release);
+}
+
+pub fn haptics_intensity() -> f32 {
+    (HAPTICS_INTENSITY_PERMILLE.load(Ordering::Acquire) as f32 / 1000.0).clamp(0.0, 1.0)
+}
+
+fn active_wideband_profile() -> neuron::haptics::TactileProfile {
+    match HAPTICS_PROFILE_IDX.load(Ordering::Acquire) {
+        1 => neuron::haptics::TactileProfile::WidebandLra { min_hz: 45, max_hz: 200, resonant_hz: 110 },
+        2 => neuron::haptics::TactileProfile::WidebandLra { min_hz: 30, max_hz: 280, resonant_hz: 105 },
+        _ => neuron::haptics::TactileProfile::KRAKEN_V4_PRO,
     }
 }

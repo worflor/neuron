@@ -6276,6 +6276,24 @@ pub fn install(app: &AppWindow) -> SharedRt {
             }
         });
     });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_host_haptics_profile(move |idx| {
+            crate::host::set_haptics_profile(idx);
+            if let Some(app) = w.upgrade() {
+                app.global::<State>().set_host_haptics_profile(crate::host::haptics_profile_idx());
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_host_haptics_intensity(move |val| {
+            crate::host::set_haptics_intensity(val);
+            if let Some(app) = w.upgrade() {
+                app.global::<State>().set_host_haptics_intensity(crate::host::haptics_intensity());
+            }
+        });
+    });
     // VISITORS — how external paint (games via Chroma, tools via OpenRGB) combines with your own
     // lighting. Two independent lanes, one universal hands-off list, one "my lighting always wins"
     // switch. Each persists then pushes the live policy via `apply_protocol_prefs` (which refreshes
@@ -8543,6 +8561,14 @@ fn audio_rows() -> Vec<DeviceRow> {
     out
 }
 
+type Spatial3dEntry = (Vec<(i32, i32, i32)>, (i32, i32, i32));
+
+fn visual_spatial_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, Spatial3dEntry>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Spatial3dEntry>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 /// Render the emergent procedural hardware blueprint for the selected device from its live
 /// pipeline metadata (zero per-PID lookup tables) and push it into `State.selected-device-visual`.
 fn refresh_selected_device_visual(app: &AppWindow, row: Option<&DeviceRow>) {
@@ -8580,7 +8606,7 @@ fn refresh_selected_device_visual(app: &AppWindow, row: Option<&DeviceRow>) {
     } else {
         -1.0
     };
-    let spec = neuron::device_visual::HardwareVisualSpec {
+    let mut spec = neuron::device_visual::HardwareVisualSpec {
         kind,
         rows: u8::try_from(row.led_rows.max(0)).unwrap_or(u8::MAX),
         cols: u8::try_from(row.led_cols.max(0)).unwrap_or(u8::MAX),
@@ -8603,6 +8629,14 @@ fn refresh_selected_device_visual(app: &AppWindow, row: Option<&DeviceRow>) {
         frame: Vec::new(),
         ..Default::default()
     };
+    if let Some((positions_um, bounds_um)) = visual_spatial_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(row.id.as_str())
+        .cloned()
+    {
+        spec.apply_spatial_3d(&positions_um, bounds_um);
+    }
     let dna = neuron::device_visual::compute_morphology(&spec);
     const W: u32 = 320;
     const H: u32 = 136;
@@ -9545,6 +9579,17 @@ fn apply_scanned_devices(
             .unwrap_or_default()
     };
     let (prev_id, prev_dialect) = (prev.0, prev.1);
+    {
+        let mut cache = visual_spatial_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.clear();
+        for d in &devs {
+            if let Some(sp) = &d.spatial_3d {
+                cache.insert(d.instance.clone(), sp.clone());
+            }
+        }
+    }
     let mut rows: Vec<DeviceRow> = devs
         .iter()
         .map(|d| DeviceRow {
@@ -9887,6 +9932,7 @@ pub fn refresh_rules(app: &AppWindow, sh: &SharedRt) {
             kind: r.kind.into(),
             removable: false,
             every: false,
+            fair_play: r.fair_play,
         }
     };
     let mut base: Vec<RuleRow> = base_views.into_iter().map(view_row).collect();
@@ -9933,6 +9979,7 @@ pub fn refresh_rules(app: &AppWindow, sh: &SharedRt) {
             kind: trigger_kind_str(&r.trigger).into(),
             removable: true,
             every: *every,
+            fair_play: r.trigger.is_game_event() && r.action.is_feedback(),
         };
         if r.layer.is_some() {
             hyper.push(row);
@@ -13232,7 +13279,7 @@ pub fn refresh_host_status(app: &AppWindow) {
     } else {
         "".into()
     });
-    st.set_host_chroma_setup_status(s.chroma_setup_status.clone().into());
+    st.set_host_chroma_setup_status(s.chroma_setup_status.as_str().into());
     st.set_host_chroma_setup_busy(s.chroma_setup_busy);
     st.set_host_chroma_roster(s.chroma_shm_roster.join(" · ").into());
 
@@ -13283,9 +13330,9 @@ pub fn refresh_host_status(app: &AppWindow) {
         .surface_owners
         .iter()
         .map(|row| SurfaceOwnerRow {
-            surface: row.surface.clone().into(),
-            winner: row.winner.clone().into(),
-            runner_up: row.runner_up.clone().into(),
+            surface: row.surface.as_str().into(),
+            winner: row.winner.as_str().into(),
+            runner_up: row.runner_up.as_str().into(),
             live: row.live,
         })
         .collect();

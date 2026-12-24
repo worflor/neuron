@@ -600,7 +600,7 @@ component RuleLine inherits Rectangle {
             if root.r.removable : HorizontalLayout {
                 alignment: end;
                 spacing: 2px;
-                if root.r.kind == "game" : VerticalLayout { alignment: center; Pill { text: "FAIR-PLAY"; tint: Theme.text-faint; } }
+                if root.r.fair-play : VerticalLayout { alignment: center; Pill { text: "FAIR-PLAY"; tint: Theme.text-faint; } }
                 // live on every profile, not only the active one
                 if root.r.every : VerticalLayout { alignment: center; Pill { text: "ALL"; tint: Theme.text-faint; } }
                 // ↑ dead on the first editable row, ↓ dead on the last — a boundary move reads gated.
@@ -613,7 +613,7 @@ component RuleLine inherits Rectangle {
             if !root.r.removable : HorizontalLayout {
                 alignment: end;
                 spacing: 4px;
-                if root.r.kind == "game" : VerticalLayout { alignment: center; Pill { text: "FAIR-PLAY"; tint: Theme.text-faint; } }
+                if root.r.fair-play : VerticalLayout { alignment: center; Pill { text: "FAIR-PLAY"; tint: Theme.text-faint; } }
                 VerticalLayout { alignment: center; Pill { text: "TOML"; tint: Theme.text-faint; } }
             }
         }

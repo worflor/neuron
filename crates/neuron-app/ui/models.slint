@@ -217,6 +217,7 @@ export struct RuleRow {
     kind: string,       // "input" | "gesture" | "radial" | "app" | "mic" | "hold" | "cast"
     removable: bool,    // authored on the bind page -> editable; toml-sourced -> read-only
     every: bool,        // lives on every profile, shown while a profile is active
+    fair-play: bool,    // true iff game-event trigger AND feedback-only action
 }
 
 // A saved profile card. The captured values ride as separate readout fields (data as the hero,

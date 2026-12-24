@@ -105,6 +105,8 @@ pub struct DeviceState {
     /// Matrix dimensions from `DeviceDef::lighting` (0 when non-matrix / unlit).
     pub led_rows: u8,
     pub led_cols: u8,
+    /// Optional HUTRR 84 Spatial3D LED coordinates & micrometer bounds for procedural blueprint projection.
+    pub spatial_3d: Option<(Vec<(i32, i32, i32)>, (i32, i32, i32))>,
 }
 
 /// One live lighting stream's controls, owned PER-DEVICE in [`AppRuntime::anim`]: the stop flag its
@@ -2298,6 +2300,7 @@ pub struct RuleView {
     pub action: String,
     pub layer: String,
     pub kind: &'static str,
+    pub fair_play: bool,
 }
 
 fn rule_view(r: &Rule) -> RuleView {
@@ -2307,6 +2310,7 @@ fn rule_view(r: &Rule) -> RuleView {
         action: r.action.describe(),
         layer: r.layer.clone().unwrap_or_else(|| "base".into()),
         kind: trigger_kind(&r.trigger),
+        fair_play: r.trigger.is_game_event() && r.action.is_feedback(),
     }
 }
 
@@ -2467,6 +2471,7 @@ fn learning_row(i: &transport::HidDeviceInfo, family: &str, instance: String) ->
         lit_by_lamparray: false,
         led_rows: 0,
         led_cols: 0,
+        spatial_3d: None,
     }
 }
 
@@ -2523,6 +2528,7 @@ fn placeholder_row(
         lit_by_lamparray: false,
         led_rows: 0,
         led_cols: 0,
+        spatial_3d: None,
     }
 }
 
@@ -3107,6 +3113,7 @@ fn read_device_state(
         lit_by_lamparray: def.lit_by_lamparray,
         led_rows: def.lighting.as_ref().map_or(0, |l| l.rows),
         led_cols: def.lighting.as_ref().map_or(0, |l| l.cols),
+        spatial_3d: None,
     };
     // Park this device's host lighting writer for the whole getter sweep —
     // without the gate, streaming frames clobber every getter's pending reply

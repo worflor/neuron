@@ -9,7 +9,7 @@ import { SensePicker, SenseOffers, RollButton, RollDrawer } from "../widgets/col
 import { ListView } from "std-widgets.slint";
 import { DeviceRender } from "../widgets/render.slint";
 import { State } from "../state.slint";
-import { EffectTileMeta, EffectParam, LightingStackRow, PaletteChip, SurfaceOwnerRow } from "../models.slint";
+import { EffectTileMeta, EffectParam, LightingStackRow, PaletteChip } from "../models.slint";
 
 // LIGHTING — ONE spatial surface. The render IS the page: the live device picture is the calm centre,
 // the truth, and the paint surface. Everything orbits it.
@@ -2257,28 +2257,65 @@ export component LightingPanel inherits VerticalLayout {
                 }
             }
 
-            // HAPTICS & SENSA — connected wideband / ERM tactile sinks + safe test pulse.
-            if State.host-haptics-line != "" : HorizontalLayout {
-                spacing: 10px;
-                VerticalLayout { alignment: center; horizontal-stretch: 0; Lamp { lit: State.host-haptics-active; } }
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 2px;
-                    SubLabel { text: "HAPTICS & SENSA"; }
-                    Mono {
-                        text: State.host-haptics-line;
-                        color: Theme.text-faint;
-                        font-size: Theme.fs-small;
-                        wrap: word-wrap;
+            // HAPTICS & SENSA — connected wideband / ERM tactile sinks, profile + intensity, and safe test pulse.
+            if State.host-haptics-line != "" : VerticalLayout {
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout { alignment: center; horizontal-stretch: 0; Lamp { lit: State.host-haptics-active; } }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        SubLabel { text: "HAPTICS & SENSA"; }
+                        Mono {
+                            text: State.host-haptics-line;
+                            color: Theme.text-faint;
+                            font-size: Theme.fs-small;
+                            wrap: word-wrap;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Button {
+                            text: "test pulse";
+                            enabled: !State.writes-paused && State.host-haptics-available;
+                            clicked => { State.test-haptics-pulse(); }
+                        }
                     }
                 }
-                VerticalLayout {
-                    alignment: center;
-                    horizontal-stretch: 0;
-                    Button {
-                        text: "test pulse";
+                HorizontalLayout {
+                    spacing: 6px;
+                    padding-left: 18px;
+                    for p[i] in ["balanced", "controlled", "dynamic"] : Button {
+                        text: p;
+                        primary: State.host-haptics-profile == i;
                         enabled: !State.writes-paused && State.host-haptics-available;
-                        clicked => { State.test-haptics-pulse(); }
+                        clicked => {
+                            State.host-haptics-profile = i;
+                            State.set-host-haptics-profile(i);
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Mono {
+                        vertical-alignment: center;
+                        text: Math.round(State.host-haptics-intensity * 100) + "%";
+                        color: Theme.text-faint;
+                        font-size: Theme.fs-small;
+                    }
+                    Slider {
+                        width: 110px;
+                        compact: true;
+                        minimum: 0;
+                        maximum: 100;
+                        step: 5;
+                        wheel: false;
+                        value: Math.round(State.host-haptics-intensity * 100);
+                        enabled: !State.writes-paused && State.host-haptics-available;
+                        changed(v) => {
+                            State.host-haptics-intensity = v / 100.0;
+                            State.set-host-haptics-intensity(v / 100.0);
+                        }
                     }
                 }
             }
