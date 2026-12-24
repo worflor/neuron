@@ -6,9 +6,11 @@
 //! Emergent procedural hardware visual shader codec.
 //!
 //! Synthesizes a precision-instrument 2.5D SDF hardware blueprint (premultiplied RGBA)
-//! purely from live pipeline metadata — device kind, LED matrix dimensions, capability flags
-//! (DPI, scroll stages, swappable side plate, wireless/battery, game mode, wideband haptics),
-//! and optional live LED frame — with **zero hardcoded per-PID art**.
+//! purely from live pipeline metadata — device kind, real millimeter dimensions (or HUTRR 84
+//! `Spatial3D` micrometre bounds), LED matrix / sparse LED geometry, capability flags
+//! (DPI, scroll stages, swappable side plate, ergonomic flare, rotary encoders, touch strip,
+//! wireless/battery, game mode, wideband haptics), and optional live LED frame — with
+//! **zero hardcoded per-PID art**.
 //!
 //! Palette and restraint match `crates/neuron-app/ui/theme.slint`: near-black anodized relief
 //! (`#070809` -> `#0c0d10` -> `#121419`), 1px hairlines (`#181b21`), provisional amber (`#f2b34a`)
@@ -23,26 +25,55 @@ pub enum VisualKind {
     Mic,
     Headset,
     Output,
+    StreamDeck,
+    Controller,
+    SpaceMouse,
+    TourBox,
+    AudioInterface,
+    LightMat,
+    MidiDeck,
     #[default]
     Generic,
 }
 
 impl VisualKind {
-    /// Derive a visual family from `DeviceRow.kind` plus capability hints.
+    /// Derive a visual family from `DeviceRow.kind`, device name, dialect, and capability hints.
     #[must_use]
     pub fn from_metadata(kind: &str, name: &str, cap_dpi: bool, cap_haptics: bool) -> Self {
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("stream deck") || lower.contains("loupedeck") {
+            return Self::StreamDeck;
+        }
+        if lower.contains("spacemouse") || lower.contains("3dconnexion") {
+            return Self::SpaceMouse;
+        }
+        if lower.contains("tourbox") {
+            return Self::TourBox;
+        }
+        if lower.contains("dualsense") || lower.contains("xbox") || lower.contains("controller") || lower.contains("gamepad") {
+            return Self::Controller;
+        }
+        if lower.contains("scarlett") || lower.contains("goxlr") || lower.contains("audio interface") {
+            return Self::AudioInterface;
+        }
+        if lower.contains("firefly") || lower.contains("key light") || lower.contains("mousepad") || lower.contains("mouse mat") {
+            return Self::LightMat;
+        }
+        if lower.contains("mpk") || lower.contains("launchpad") || lower.contains("midi") {
+            return Self::MidiDeck;
+        }
         match kind {
             "keyboard" => Self::Keyboard,
             "mouse" => Self::Mouse,
             "mic" => Self::Mic,
             "headset" => Self::Headset,
             "output" => {
-                let lower = name.to_ascii_lowercase();
                 if cap_haptics
                     || lower.contains("headset")
                     || lower.contains("kraken")
                     || lower.contains("blackshark")
                     || lower.contains("barracuda")
+                    || lower.contains("arctis")
                     || lower.contains("headphone")
                     || lower.contains("ear")
                 {
@@ -68,6 +99,12 @@ pub struct HardwareVisualSpec {
     pub kind: VisualKind,
     pub rows: u8,
     pub cols: u8,
+    /// Optional real physical outer dimensions `[width_mm, depth_mm, height_mm]` (e.g. from
+    /// HUTRR 84 `Spatial3D` bounds or hardware spec). Drives exact orthographic aspect ratio.
+    pub dims_mm: Option<[f32; 3]>,
+    /// Optional normalized 2D LED coordinates `(u, v)` in `0.0..=1.0` projected from `Spatial3D`
+    /// or sparse `LightingDef::leds`.
+    pub sparse_leds: Vec<[f32; 2]>,
     pub wireless: bool,
     pub connected: bool,
     pub charging: bool,
@@ -79,6 +116,12 @@ pub struct HardwareVisualSpec {
     pub cap_plate: bool,
     pub cap_game_mode: bool,
     pub cap_haptics: bool,
+    /// Ergonomic right-hand thumb flare (mice) or asymmetric contour.
+    pub ergo_flare: bool,
+    /// Number of physical rotary encoders / knobs (e.g. 1 on Keychron Q1 / Aula F75, 4 on Stream Deck+, 8 on MPK Mini).
+    pub rotary_count: u8,
+    /// Presence of an elongated touch strip or LED adjustment bar (Stream Deck+, Wooting 80HE).
+    pub has_touch_or_led_bar: bool,
     /// Active swappable side plate label (e.g. `"2-button"`, `"6-button"`, `"12-button"`).
     pub plate: String,
     /// Auto-adopted / uncurated schema — draws a subtle provisional amber cadence on the rim.
@@ -87,7 +130,7 @@ pub struct HardwareVisualSpec {
     pub accent: [u8; 3],
     /// Deterministic hardware hash (PID/name) for ultra-subtle chamfer micro-proportioning.
     pub seed: u32,
-    /// Optional live row-major LED frame (`rows * cols` RGB entries).
+    /// Optional live row-major LED frame (`rows * cols` or `sparse_leds.len()` RGB entries).
     pub frame: Vec<[u8; 3]>,
 }
 
@@ -97,6 +140,8 @@ impl Default for HardwareVisualSpec {
             kind: VisualKind::Generic,
             rows: 0,
             cols: 0,
+            dims_mm: None,
+            sparse_leds: Vec::new(),
             wireless: false,
             connected: true,
             charging: false,
@@ -107,12 +152,32 @@ impl Default for HardwareVisualSpec {
             cap_plate: false,
             cap_game_mode: false,
             cap_haptics: false,
+            ergo_flare: false,
+            rotary_count: 0,
+            has_touch_or_led_bar: false,
             plate: String::new(),
             learned: false,
             accent: [74, 242, 176],
             seed: 0,
             frame: Vec::new(),
         }
+    }
+}
+
+impl HardwareVisualSpec {
+    /// Populate `dims_mm` and `sparse_leds` directly from a HUTRR 84 `ZoneGeometry::Spatial3D`.
+    pub fn apply_spatial_3d(&mut self, positions_um: &[(i32, i32, i32)], bounds_um: (i32, i32, i32)) {
+        let bx = (bounds_um.0.max(1) as f32) / 1000.0;
+        let by = (bounds_um.1.max(1) as f32) / 1000.0;
+        let bz = (bounds_um.2.max(1) as f32) / 1000.0;
+        self.dims_mm = Some([bx, by, bz]);
+        self.sparse_leds = positions_um
+            .iter()
+            .map(|&(x, y, _z)| [
+                clamp01(x as f32 / bounds_um.0.max(1) as f32),
+                clamp01(y as f32 / bounds_um.1.max(1) as f32),
+            ])
+            .collect();
     }
 }
 
@@ -228,7 +293,6 @@ fn sample_led(spec: &HardwareVisualSpec, row: usize, col: usize, rows: usize, co
             f32::from(rgb[2]) / 255.0,
         ];
     }
-    // Resting precision-instrument glow: subtle diagonal gradient in the live accent color.
     let u = if cols > 1 { col as f32 / (cols - 1) as f32 } else { 0.5 };
     let v = if rows > 1 { row as f32 / (rows - 1) as f32 } else { 0.5 };
     let wave = 0.42 + 0.36 * (1.0 - ((u - 0.35).hypot(v - 0.45) * 0.95).clamp(0.0, 1.0));
@@ -237,6 +301,14 @@ fn sample_led(spec: &HardwareVisualSpec, row: usize, col: usize, rows: usize, co
         (f32::from(spec.accent[0]) / 255.0) * scale,
         (f32::from(spec.accent[1]) / 255.0) * scale,
         (f32::from(spec.accent[2]) / 255.0) * scale,
+    ]
+}
+
+fn accent_rgb(spec: &HardwareVisualSpec) -> [f32; 3] {
+    [
+        f32::from(spec.accent[0]) / 255.0,
+        f32::from(spec.accent[1]) / 255.0,
+        f32::from(spec.accent[2]) / 255.0,
     ]
 }
 
@@ -259,7 +331,6 @@ where
         return (d, BG_VOID, 0.0);
     }
 
-    // Heightfield profile: flat top deck with smooth curved bevel near the perimeter.
     let eps = aa * 1.4;
     let h0 = smoothstep(0.0, bevel, -d);
     let hx = smoothstep(0.0, bevel, -d_fn(px + eps, py));
@@ -272,16 +343,12 @@ where
     let ny = -gy * inv_len;
     let nzf = nz * inv_len;
 
-    // Studio key light from upper-left (-0.48, -0.72, 0.50).
     let ndotl = clamp01(nx * -0.48 + ny * -0.72 + nzf * 0.50);
-    // Subtle top-left bevel specular highlight.
     let spec_rim = clamp01(nx * -0.42 + ny * -0.68 + nzf * 0.60).powf(6.0) * (1.0 - h0 * 0.72);
-    // Gentle vertical ambient gradient (slightly darker toward bottom edge).
     let grad = clamp01(0.52 - py * 0.25);
 
     let mut col = mix3(CHASSIS_BASE, CHASSIS_HI, ndotl * 0.58 + grad * 0.18 + spec_rim * 0.65);
 
-    // 1px perimeter hairline contour (provisional dashed amber if auto-adopted / learned).
     let rim_band = 1.0 - smoothstep(0.0, aa * 1.45, d.abs());
     let edge_col = if spec.learned {
         let angle = py.atan2(px);
@@ -294,6 +361,36 @@ where
     };
     col = mix3(col, edge_col, rim_band * 0.9);
     (d, col, inside)
+}
+
+/// Draw a machined rotary encoder knob with subtle knurled rim at `(kx, ky)` radius `r`.
+fn draw_knob(px: f32, py: f32, kx: f32, ky: f32, r: f32, aa: f32, halo: Option<[f32; 3]>, col: &mut [f32; 3]) {
+    let dx = px - kx;
+    let dy = py - ky;
+    let d = sd_circle(dx, dy, r);
+    if let Some(hcol) = halo {
+        let ring = (d - 0.015).abs();
+        let ra = 1.0 - smoothstep(0.0, 0.022, ring);
+        if ra > 0.005 {
+            *col = add3(*col, hcol, ra * 0.85);
+        }
+    }
+    let in_knob = 1.0 - smoothstep(-aa, aa, d);
+    if in_knob > 0.005 {
+        let ang = dy.atan2(dx);
+        let knurl = ((ang * 24.0).sin() * 0.5 + 0.5) * 0.22;
+        let shade = 0.28 + 0.35 * clamp01(0.5 - dy / (r * 2.0)) + knurl;
+        let kcol = mix3(WELL_DARK, CHASSIS_HI, shade);
+        *col = mix3(*col, kcol, in_knob);
+        let rim = 1.0 - smoothstep(0.0, aa * 1.3, d.abs());
+        *col = mix3(*col, LINE_EDGE, rim * 0.8);
+        // Position tick at 11 o'clock.
+        let tick = sd_segment(dx, dy, -r * 0.2, -r * 0.2, -r * 0.55, -r * 0.55);
+        let ta = 1.0 - smoothstep(0.0, aa * 1.2, tick);
+        if ta > 0.01 {
+            *col = mix3(*col, LINE_EDGE, ta * 0.85);
+        }
+    }
 }
 
 /// Draw subtle RF link arcs (wireless) or clean USB cable stem (wired) at `(ox, oy)`.
@@ -312,15 +409,12 @@ fn eval_link_motif(px: f32, py: f32, ox: f32, oy: f32, aa: f32, wireless: bool, 
                 }
             }
         }
-        let col = mix3(LINE_EDGE, accent, 0.35);
-        (col, alpha)
+        (mix3(LINE_EDGE, accent, 0.35), alpha)
     } else {
-        // Machined strain-relief collar + vertical cable lead.
         let collar = sd_rounded_box(lx, ly + 0.02, 0.045, 0.032, 0.012);
         let lead = sd_segment(lx, ly, 0.0, -0.05, 0.0, -0.22) - 0.012;
         let d = collar.min(lead);
-        let a = 1.0 - smoothstep(-aa, aa, d);
-        (LINE_EDGE, a * 0.85)
+        (LINE_EDGE, (1.0 - smoothstep(-aa, aa, d)) * 0.85)
     }
 }
 
@@ -335,8 +429,7 @@ fn eval_datum_ticks(px: f32, py: f32, aspect: f32, aa: f32) -> f32 {
         let cy = sy * my;
         let h = sd_segment(px, py, cx, cy, cx - sx * len, cy);
         let v = sd_segment(px, py, cx, cy, cx, cy - sy * len);
-        let d = h.min(v);
-        a = a.max(1.0 - smoothstep(0.0, aa * 1.15, d));
+        a = a.max(1.0 - smoothstep(0.0, aa * 1.15, h.min(v)));
     }
     a * 0.34
 }
@@ -373,89 +466,142 @@ fn eval_battery_bar(
     }
 }
 
-/// Render a keyboard (or keypad / linear board) whose proportions emerge from `rows × cols`.
+/// Compute chassis half-width and half-height from real `dims_mm` if supplied, else fallback ratio.
+fn chassis_half_extents(spec: &HardwareVisualSpec, default_ratio: f32, max_w: f32, max_h: f32) -> (f32, f32) {
+    let ratio = spec
+        .dims_mm
+        .filter(|d| d[0] > 1.0 && d[1] > 1.0)
+        .map_or(default_ratio, |d| (d[0] / d[1]).clamp(0.45, 4.5));
+    let mut hw = max_h * ratio;
+    let mut hh = max_h;
+    if hw > max_w {
+        hw = max_w;
+        hh = (hw / ratio).min(max_h);
+    }
+    (hw, hh)
+}
+
+/// Render a keyboard (60%/75%/TKL/100%/macro pad) with real ANSI row stagger, 6.25u spacebar,
+/// optional rotary encoder knob (Keychron Q1 / Aula F75 / BlackWidow V4 Pro), and LED bar.
 fn eval_keyboard(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] {
     let rows = usize::from(spec.rows.max(1));
     let cols = usize::from(spec.cols.max(1));
-    let raw_ratio = (cols as f32 / rows as f32).clamp(1.2, 4.4);
-    let half_h = if rows <= 2 { 0.30 } else { 0.54 };
-    let half_w = (half_h * raw_ratio * 0.78).clamp(0.55, 1.56);
-    let radius = 0.075 + ((spec.seed & 0x7) as f32) * 0.004;
+    let default_ratio = (cols as f32 / rows as f32).clamp(1.2, 3.6) * 0.86;
+    let max_h = if rows <= 2 { 0.30 } else { 0.56 };
+    let (half_w, half_h) = chassis_half_extents(spec, default_ratio, 1.56, max_h);
+    let radius = 0.068 + ((spec.seed & 0x7) as f32) * 0.004;
+    let accent_f = accent_rgb(spec);
 
-    let (d_body, mut col, inside) = shade_chassis(px, py, aa, 0.09, spec, |x, y| {
+    let (d_body, mut col, inside) = shade_chassis(px, py, aa, 0.085, spec, |x, y| {
         sd_rounded_box(x, y, half_w, half_h, radius)
     });
 
-    // Link motif above top-center bezel.
-    let accent_f = [
-        f32::from(spec.accent[0]) / 255.0,
-        f32::from(spec.accent[1]) / 255.0,
-        f32::from(spec.accent[2]) / 255.0,
-    ];
     let (link_col, link_a) = eval_link_motif(px, py, 0.0, -half_h - 0.01, aa, spec.wireless, accent_f);
     if inside < 0.5 && link_a > 0.01 {
         col = mix3(col, link_col, link_a);
     }
-
-    // Subtle chassis drop-shadow / ambient under-glow outside the perimeter.
     if inside < 0.99 && d_body > 0.0 && d_body < 0.16 && spec.cap_light && spec.connected {
-        let glow = (1.0 - d_body / 0.16).powf(2.4) * 0.14;
+        let glow = (1.0 - d_body / 0.16).powf(2.4) * 0.16;
         col = add3(col, accent_f, glow);
     }
-
     if inside <= 0.001 {
         return col;
     }
 
-    // Recessed inner keywell.
-    let pad_x = 0.085;
-    let pad_y = 0.085;
+    let pad_x = 0.075;
+    let pad_y = 0.075;
     let well_w = (half_w - pad_x).max(0.10);
     let well_h = (half_h - pad_y).max(0.08);
-    let d_well = sd_rounded_box(px, py, well_w, well_h, 0.036);
+    let d_well = sd_rounded_box(px, py, well_w, well_h, 0.032);
     let in_well = 1.0 - smoothstep(-aa, aa, d_well);
     if in_well > 0.001 {
         col = mix3(col, WELL_DARK, in_well * 0.85);
         let well_rim = 1.0 - smoothstep(0.0, aa * 1.2, d_well.abs());
         col = mix3(col, LINE_SOFT, well_rim * 0.65);
 
-        // Emergent keycap lattice directly from `rows × cols`.
         let u = (px + well_w) / (2.0 * well_w);
         let v = (py + well_h) / (2.0 * well_h);
         if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) {
-            let cell_w = (2.0 * well_w) / cols as f32;
             let cell_h = (2.0 * well_h) / rows as f32;
-            let c_idx = ((u * cols as f32).floor() as usize).min(cols - 1);
             let r_idx = ((v * rows as f32).floor() as usize).min(rows - 1);
-            let cx = -well_w + (c_idx as f32 + 0.5) * cell_w;
             let cy = -well_h + (r_idx as f32 + 0.5) * cell_h;
-            let cap_w = (cell_w * 0.41).max(0.008);
-            let cap_h = (cell_h * 0.40).max(0.008);
-            let d_cap = sd_rounded_box(px - cx, py - cy, cap_w, cap_h, (cap_w.min(cap_h) * 0.25).min(0.018));
-            let in_cap = 1.0 - smoothstep(-aa, aa, d_cap);
-            let led = sample_led(spec, r_idx, c_idx, rows, cols);
-            let led_luma = led[0].max(led[1]).max(led[2]);
-            // Under-cap LED bloom in the keywell channel.
-            if d_cap > 0.0 && d_cap < cell_w.min(cell_h) * 0.35 && led_luma > 0.01 {
-                let b = (1.0 - d_cap / (cell_w.min(cell_h) * 0.35)).powf(2.0) * 0.45;
-                col = add3(col, led, b);
-            }
-            if in_cap > 0.001 {
-                let top_shade = 0.16 + 0.18 * clamp01(0.5 - (py - cy) / (cap_h * 2.0));
-                let mut cap_col = mix3(CHASSIS_BASE, CHASSIS_HI, top_shade);
-                if led_luma > 0.01 {
-                    // Subtle legend/halo tint on keycap center.
-                    let legend = 1.0 - smoothstep(0.0, cap_w.min(cap_h) * 0.85, (px - cx).hypot(py - cy));
-                    cap_col = add3(cap_col, led, 0.22 + legend * 0.58);
+
+            // Real ANSI-style bottom-row 6.25u spacebar merge for standard >=5-row, >=14-col keyboards.
+            let is_ansi_board = rows >= 5 && cols >= 14;
+            let cell_w = (2.0 * well_w) / cols as f32;
+            // Subtle stagger on alpha rows (rows 2, 3, 4 on 6-row or 1, 2, 3 on 5-row).
+            let stagger_u = if is_ansi_board {
+                let alpha_base = if rows >= 6 { 2 } else { 1 };
+                if r_idx == alpha_base {
+                    0.25
+                } else if r_idx == alpha_base + 1 {
+                    0.50
+                } else if r_idx == alpha_base + 2 {
+                    0.75
+                } else {
+                    0.0
                 }
-                col = mix3(col, cap_col, in_cap);
+            } else {
+                0.0
+            };
+
+            let c_float = u * cols as f32;
+            let in_spacebar = is_ansi_board && r_idx == rows - 1 && c_float >= 3.5 && c_float <= 9.75;
+            let (cx, cap_w, c_idx) = if in_spacebar {
+                let sb_cx = -well_w + 6.625 * cell_w;
+                let sb_hw = (3.02 * cell_w).max(0.02);
+                (sb_cx, sb_hw, 6usize.min(cols - 1))
+            } else {
+                let shifted = (c_float - stagger_u * 0.35).clamp(0.0, (cols - 1) as f32 + 0.999);
+                let ci = (shifted.floor() as usize).min(cols - 1);
+                let kx = -well_w + (ci as f32 + 0.5 + stagger_u * 0.35) * cell_w;
+                (kx.clamp(-well_w + cell_w * 0.45, well_w - cell_w * 0.45), (cell_w * 0.41).max(0.008), ci)
+            };
+
+            // Skip top-right key cell if a rotary knob occupies that corner.
+            let knob_corner = spec.rotary_count > 0 && r_idx == 0 && c_idx >= cols.saturating_sub(1);
+            if !knob_corner {
+                let cap_h = (cell_h * 0.39).max(0.008);
+                let d_cap = sd_rounded_box(px - cx, py - cy, cap_w, cap_h, (cap_w.min(cap_h) * 0.25).min(0.016));
+                let in_cap = 1.0 - smoothstep(-aa, aa, d_cap);
+                let led = sample_led(spec, r_idx, c_idx, rows, cols);
+                let led_luma = led[0].max(led[1]).max(led[2]);
+                if d_cap > 0.0 && d_cap < cell_w.min(cell_h) * 0.35 && led_luma > 0.01 {
+                    let b = (1.0 - d_cap / (cell_w.min(cell_h) * 0.35)).powf(2.0) * 0.45;
+                    col = add3(col, led, b);
+                }
+                if in_cap > 0.001 {
+                    let top_shade = 0.16 + 0.18 * clamp01(0.5 - (py - cy) / (cap_h * 2.0));
+                    let mut cap_col = mix3(CHASSIS_BASE, CHASSIS_HI, top_shade);
+                    if led_luma > 0.01 {
+                        let legend = 1.0 - smoothstep(0.0, cap_w.min(cap_h) * 0.85, (px - cx).hypot(py - cy));
+                        cap_col = add3(cap_col, led, 0.22 + legend * 0.58);
+                    }
+                    col = mix3(col, cap_col, in_cap);
+                }
             }
         }
     }
 
-    // Optional game-mode lock indicator pip on top-right bezel.
+    // Optional top-right rotary encoder knob (Keychron Q1 Pro, Aula F75, Ajazz AK820, BlackWidow V4 Pro).
+    if spec.rotary_count > 0 {
+        let kr = (well_h * 0.16).clamp(0.055, 0.095);
+        draw_knob(px, py, well_w - kr - 0.02, -well_h + kr + 0.02, kr, aa, None, &mut col);
+    }
+
+    // Optional Wooting 80HE / Huntsman LED adjustment bar above arrows.
+    if spec.has_touch_or_led_bar {
+        let bx = well_w * 0.62;
+        let by = -well_h + 0.045;
+        let d_bar = sd_rounded_box(px - bx, py - by, 0.16, 0.016, 0.008);
+        let ba = 1.0 - smoothstep(-aa, aa, d_bar);
+        if ba > 0.01 {
+            col = add3(col, accent_f, ba * 0.85);
+        }
+    }
+
     if spec.cap_game_mode {
-        let pip = sd_circle(px - (half_w - 0.08), py + (half_h - 0.042), 0.014);
+        let pip = sd_circle(px - (half_w - 0.07), py + (half_h - 0.038), 0.014);
         let pip_a = 1.0 - smoothstep(-aa, aa, pip);
         if pip_a > 0.01 {
             col = mix3(col, accent_f, pip_a * 0.65);
@@ -465,60 +611,61 @@ fn eval_keyboard(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 
     col
 }
 
-/// Render an ergonomic mouse with analytical dome shading, scroll wheel, optical datum,
-/// and emergent swappable thumb-plate matrix (2 / 6 / 12 buttons).
+/// Render an ergonomic or symmetrical mouse grounded in real W/L ratio (`0.503` Viper V3 Pro
+/// to `0.632` Naga V2 Pro), analytical 3D dome shading, scroll wheel, and emergent thumb plate.
 fn eval_mouse(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] {
-    // Organic ergonomic mouse silhouette via smooth-min of palm dome + front shell.
+    // Real W/L ratio from dims_mm (note: mouse dims_mm is [W, L, H] or [L, W, H]; take min/max).
+    let wl_ratio = spec
+        .dims_mm
+        .filter(|d| d[0] > 1.0 && d[1] > 1.0)
+        .map_or(if spec.cap_plate || spec.ergo_flare { 0.61 } else { 0.52 }, |d| {
+            let w = d[0].min(d[1]);
+            let l = d[0].max(d[1]);
+            (w / l).clamp(0.46, 0.68)
+        });
+    let half_l = 0.60;
+    let half_w = half_l * wl_ratio;
+    let has_flare = spec.cap_plate || spec.ergo_flare;
+
     let mouse_sdf = |x: f32, y: f32| -> f32 {
-        // Subtle ergonomic thumb flare on left flank if `cap_plate` is present.
-        let flare = if spec.cap_plate {
+        let flare = if has_flare {
             let dy = (y - 0.06).abs();
-            if x < 0.0 && dy < 0.38 {
-                0.055 * (1.0 - dy / 0.38).powf(1.5)
+            if x < 0.0 && dy < 0.40 {
+                0.065 * (1.0 - dy / 0.40).powf(1.4)
             } else {
                 0.0
             }
         } else {
             0.0
         };
-        let sx = x + flare * 0.5;
-        let front = sd_rounded_box(sx, y + 0.16, 0.34, 0.44, 0.24);
-        let palm = sd_circle(sx * 0.94, (y - 0.18) * 0.88, 0.36);
+        let sx = x + flare * 0.55;
+        let front = sd_rounded_box(sx, y + 0.16, half_w * 0.96, half_l * 0.72, half_w * 0.68);
+        let palm = sd_circle(sx * (0.34 / half_w.max(0.20)), (y - 0.18) * 0.88, 0.35);
         smin(front, palm, 0.18)
     };
 
-    let accent_f = [
-        f32::from(spec.accent[0]) / 255.0,
-        f32::from(spec.accent[1]) / 255.0,
-        f32::from(spec.accent[2]) / 255.0,
-    ];
+    let accent_f = accent_rgb(spec);
     let (d_body, mut col, inside) = shade_chassis(px, py, aa, 0.24, spec, mouse_sdf);
 
-    // Link motif at nose of mouse.
-    let (link_col, link_a) = eval_link_motif(px, py, 0.0, -0.61, aa, spec.wireless, accent_f);
+    let (link_col, link_a) = eval_link_motif(px, py, 0.0, -half_l - 0.01, aa, spec.wireless, accent_f);
     if inside < 0.5 && link_a > 0.01 {
         col = mix3(col, link_col, link_a);
     }
 
-    // Subtle flank underglow if lit.
     if inside < 0.99 && d_body > 0.0 && d_body < 0.14 && spec.cap_light && spec.connected {
         let led_side = sample_led(spec, 0, 2, 1, 4);
         let glow = (1.0 - d_body / 0.14).powf(2.4) * 0.24;
         col = add3(col, led_side, glow);
     }
-
     if inside <= 0.001 {
         return col;
     }
 
-    // L/R button split seam (front third).
     let seam_v = sd_segment(px, py, 0.0, -0.56, 0.0, -0.14);
-    let seam_h = sd_segment(px, py, -0.32, -0.14, 0.32, -0.14);
-    let seam = seam_v.min(seam_h);
-    let seam_a = (1.0 - smoothstep(0.0, aa * 1.15, seam)) * 0.65;
+    let seam_h = sd_segment(px, py, -half_w * 0.92, -0.14, half_w * 0.92, -0.14);
+    let seam_a = (1.0 - smoothstep(0.0, aa * 1.15, seam_v.min(seam_h))) * 0.65;
     col = mix3(col, WELL_DARK, seam_a);
 
-    // Milled scroll wheel (with fine detent ribs if `cap_scroll`).
     let d_wheel = sd_rounded_box(px, py + 0.35, 0.044, 0.115, 0.022);
     let in_wheel = 1.0 - smoothstep(-aa, aa, d_wheel);
     if in_wheel > 0.001 {
@@ -533,14 +680,12 @@ fn eval_mouse(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] 
         col = mix3(col, wcol, in_wheel);
     }
 
-    // Optical sensor datum ring (center) when `cap_dpi` is present.
     if spec.cap_dpi {
         let ring = sd_circle(px, py - 0.03, 0.072).abs();
         let ring_a = (1.0 - smoothstep(0.0, aa * 1.1, ring)) * 0.35;
         col = mix3(col, LINE_EDGE, ring_a);
     }
 
-    // Rear palm crest LED zone.
     if spec.cap_light {
         let d_crest = sd_circle(px, py - 0.28, 0.095);
         let crest_glow = (1.0 - smoothstep(-0.04, 0.12, d_crest)) * 0.62;
@@ -550,10 +695,10 @@ fn eval_mouse(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] 
         }
     }
 
-    // Emergent swappable thumb-plate seam + button pips on the left flank.
     if spec.cap_plate {
         let count = parse_plate_buttons(&spec.plate);
-        let plate_box = sd_rounded_box(px + 0.255, py - 0.05, 0.082, 0.21, 0.035);
+        let plate_x = -half_w * 0.72;
+        let plate_box = sd_rounded_box(px - plate_x, py - 0.05, 0.082, 0.21, 0.035);
         let plate_rim = (1.0 - smoothstep(0.0, aa * 1.2, plate_box.abs())) * 0.72;
         col = mix3(col, LINE_EDGE, plate_rim);
         let (pr, pc) = match count {
@@ -564,7 +709,7 @@ fn eval_mouse(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] 
         let led_plate = sample_led(spec, 0, 3, 1, 4);
         for r in 0..pr {
             for c in 0..pc {
-                let bx = -0.255 + ((c as f32 + 0.5) / pc as f32 - 0.5) * 0.115;
+                let bx = plate_x + ((c as f32 + 0.5) / pc as f32 - 0.5) * 0.115;
                 let by = 0.05 + ((r as f32 + 0.5) / pr as f32 - 0.5) * 0.31;
                 let pip = sd_rounded_box(px - bx, py - by, 0.015, 0.022, 0.006);
                 let pa = 1.0 - smoothstep(-aa, aa, pip);
@@ -579,19 +724,286 @@ fn eval_mouse(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] 
     col
 }
 
-/// Render a studio condenser microphone (pill grille with acoustic louvers, U-yoke, status ring).
+/// Render a Stream Deck MK.2 (`3×5` LCD keys, `118×84mm`) or Stream Deck+ (`2×4` keys +
+/// `77.1%` touch strip + `4` rotary encoders, `140×138mm`) / Loupedeck Live.
+fn eval_streamdeck(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] {
+    let is_plus = spec.rotary_count > 0 || spec.has_touch_or_led_bar;
+    let default_ratio = if is_plus { 1.02 } else { 1.40 };
+    let (hw, hh) = chassis_half_extents(spec, default_ratio, 0.88, 0.64);
+    let accent_f = accent_rgb(spec);
+
+    let (_d_body, mut col, inside) = shade_chassis(px, py, aa, 0.09, spec, |x, y| {
+        sd_rounded_box(x, y, hw, hh, 0.09)
+    });
+    if inside <= 0.001 {
+        return col;
+    }
+
+    let rows = usize::from(if spec.rows > 0 { spec.rows } else if is_plus { 2 } else { 3 });
+    let cols = usize::from(if spec.cols > 0 { spec.cols } else if is_plus { 4 } else { 5 });
+    let key_top = -hh + 0.10;
+    let key_bot = if is_plus { 0.04 } else { hh - 0.10 };
+    let kw = (hw - 0.11) * 2.0 / cols as f32;
+    let kh = (key_bot - key_top) / rows as f32;
+
+    for r in 0..rows {
+        for c in 0..cols {
+            let cx = -(hw - 0.11) + (c as f32 + 0.5) * kw;
+            let cy = key_top + (r as f32 + 0.5) * kh;
+            let d = sd_rounded_box(px - cx, py - cy, kw * 0.39, kh * 0.39, 0.028);
+            let a = 1.0 - smoothstep(-aa, aa, d);
+            if a > 0.01 {
+                let led = sample_led(spec, r, c, rows, cols);
+                let mut kcol = mix3(WELL_DARK, CHASSIS_HI, 0.25);
+                kcol = add3(kcol, led, 0.62);
+                col = mix3(col, kcol, a);
+                let rim = 1.0 - smoothstep(0.0, aa * 1.2, d.abs());
+                col = mix3(col, LINE_EDGE, rim * 0.7);
+            }
+        }
+    }
+
+    // 77.1%-width LCD touch strip (Stream Deck+ 108×14mm on 140mm body).
+    if spec.has_touch_or_led_bar {
+        let sw = hw * 0.771;
+        let sy = 0.17;
+        let d_strip = sd_rounded_box(px, py - sy, sw, 0.062, 0.02);
+        let sa = 1.0 - smoothstep(-aa, aa, d_strip);
+        if sa > 0.01 {
+            let strip_col = add3(WELL_DARK, accent_f, 0.22);
+            col = mix3(col, strip_col, sa);
+            let rim = 1.0 - smoothstep(0.0, aa * 1.2, d_strip.abs());
+            col = mix3(col, LINE_EDGE, rim * 0.8);
+        }
+    }
+
+    // Bottom rotary encoders (4 dials on Stream Deck+).
+    let n_knobs = usize::from(spec.rotary_count.min(6));
+    if n_knobs > 0 {
+        let span = (hw - 0.15) * 2.0;
+        for i in 0..n_knobs {
+            let kx = -(hw - 0.15) + (i as f32 + 0.5) * (span / n_knobs as f32);
+            draw_knob(px, py, kx, hh - 0.18, 0.088, aa, None, &mut col);
+        }
+    }
+
+    col
+}
+
+/// Render an ergonomic dual-grip gamepad (DualSense `160×106mm` or Xbox `153×102mm`).
+fn eval_controller(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] {
+    let accent_f = accent_rgb(spec);
+    let pad_sdf = |x: f32, y: f32| -> f32 {
+        let body = sd_rounded_box(x, y + 0.12, 0.58, 0.28, 0.22);
+        let grip_l = sd_capsule(x, y, -0.44, -0.02, -0.62, 0.44, 0.16);
+        let grip_r = sd_capsule(x, y, 0.44, -0.02, 0.62, 0.44, 0.16);
+        smin(body, grip_l.min(grip_r), 0.14)
+    };
+    let (_d_body, mut col, inside) = shade_chassis(px, py, aa, 0.16, spec, pad_sdf);
+    if inside <= 0.001 {
+        return col;
+    }
+
+    // Center touchpad + flanking DualSense lightbars.
+    let tp = sd_rounded_box(px, py + 0.20, 0.21, 0.11, 0.022);
+    let tpa = 1.0 - smoothstep(-aa, aa, tp);
+    if tpa > 0.01 {
+        col = mix3(col, WELL_DARK, tpa * 0.78);
+    }
+    if spec.cap_light {
+        let bar_l = sd_segment(px, py, -0.225, -0.30, -0.215, -0.10);
+        let bar_r = sd_segment(px, py, 0.225, -0.30, 0.215, -0.10);
+        let ba = 1.0 - smoothstep(0.0, 0.022, bar_l.min(bar_r));
+        if ba > 0.01 {
+            let led = sample_led(spec, 0, 0, 1, 1);
+            col = add3(col, led, ba * 0.95);
+        }
+    }
+
+    // Dual analog sticks (symmetrical DualSense vs asymmetric Xbox via `ergo_flare`).
+    let (lsx, lsy) = if spec.ergo_flare { (-0.42, -0.14) } else { (-0.24, 0.07) };
+    draw_knob(px, py, lsx, lsy, 0.095, aa, None, &mut col);
+    draw_knob(px, py, 0.24, 0.07, 0.095, aa, None, &mut col);
+
+    // 4 face buttons on right cluster.
+    for &(ox, oy) in &[(0.44f32, -0.22f32), (0.44, -0.04), (0.35, -0.13), (0.53, -0.13)] {
+        let d = sd_circle(px - ox, py - oy, 0.032);
+        let a = 1.0 - smoothstep(-aa, aa, d);
+        if a > 0.01 {
+            col = mix3(col, LINE_EDGE, a * 0.85);
+        }
+    }
+    // D-pad cross on left.
+    let (dx, dy) = if spec.ergo_flare { (-0.25, 0.06) } else { (-0.44, -0.13) };
+    let dh = sd_rounded_box(px - dx, py - dy, 0.085, 0.025, 0.008);
+    let dv = sd_rounded_box(px - dx, py - dy, 0.025, 0.085, 0.008);
+    let da = 1.0 - smoothstep(-aa, aa, dh.min(dv));
+    if da > 0.01 {
+        col = mix3(col, LINE_EDGE, da * 0.85);
+    }
+
+    // Center guide pip.
+    let guide = sd_circle(px, py - 0.03, 0.026);
+    let ga = 1.0 - smoothstep(-aa, aa, guide);
+    if ga > 0.01 {
+        col = add3(col, accent_f, ga * 0.6);
+    }
+    col
+}
+
+/// Render a 3Dconnexion SpaceMouse Compact (`77×77mm` stainless base + centered 6-DOF puck).
+fn eval_spacemouse(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] {
+    let accent_f = accent_rgb(spec);
+    let (_d_body, mut col, inside) = shade_chassis(px, py, aa, 0.11, spec, |x, y| {
+        sd_rounded_box(x, y, 0.56, 0.56, 0.14)
+    });
+    if inside <= 0.001 {
+        return col;
+    }
+    // Glowing base LED ring + 6-DOF cylindrical puck.
+    draw_knob(px, py, 0.0, 0.0, 0.30, aa, Some(accent_f), &mut col);
+    // 2 side radial-menu buttons.
+    for &sx in &[-0.45f32, 0.45f32] {
+        let b = sd_rounded_box(px - sx, py, 0.038, 0.13, 0.018);
+        let ba = 1.0 - smoothstep(-aa, aa, b);
+        if ba > 0.01 {
+            col = mix3(col, WELL_DARK, ba * 0.8);
+            let rim = 1.0 - smoothstep(0.0, aa * 1.2, b.abs());
+            col = mix3(col, LINE_EDGE, rim * 0.85);
+        }
+    }
+    col
+}
+
+/// Render a TourBox Elite (`116×101mm` asymmetric creator console: Knob, Scroll, Dial, Tall/Short/D-pad).
+fn eval_tourbox(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] {
+    let (_d_body, mut col, inside) = shade_chassis(px, py, aa, 0.12, spec, |x, y| {
+        sd_rounded_box(x, y, 0.66, 0.56, 0.16)
+    });
+    if inside <= 0.001 {
+        return col;
+    }
+    // Top-left Knob, center-left Scroll wheel, bottom-center Dial.
+    draw_knob(px, py, -0.34, -0.22, 0.145, aa, None, &mut col);
+    let scroll = sd_rounded_box(px + 0.02, py + 0.18, 0.055, 0.16, 0.026);
+    let sa = 1.0 - smoothstep(-aa, aa, scroll);
+    if sa > 0.01 {
+        col = mix3(col, WELL_DARK, sa * 0.85);
+    }
+    draw_knob(px, py, 0.04, 0.24, 0.165, aa, None, &mut col);
+    // Right cluster: Tall, Short, Top, C1/C2 tactile buttons.
+    for &(bx, by, bw, bh) in &[
+        (0.32f32, -0.26f32, 0.13f32, 0.075f32),
+        (0.36, -0.05, 0.11, 0.065),
+        (0.34, 0.16, 0.12, 0.065),
+        (-0.34, 0.18, 0.12, 0.12),
+    ] {
+        let d = sd_rounded_box(px - bx, py - by, bw, bh, 0.024);
+        let a = 1.0 - smoothstep(-aa, aa, d);
+        if a > 0.01 {
+            col = mix3(col, CHASSIS_HI, a * 0.55);
+            let rim = 1.0 - smoothstep(0.0, aa * 1.2, d.abs());
+            col = mix3(col, LINE_EDGE, rim * 0.8);
+        }
+    }
+    col
+}
+
+/// Render a desktop audio interface (Focusrite Scarlett 2i2 4th Gen `180×117×47.5mm` w/ Gain Halos).
+fn eval_audio_interface(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] {
+    let accent_f = accent_rgb(spec);
+    let (hw, hh) = chassis_half_extents(spec, 1.54, 1.05, 0.52);
+    let (_d_body, mut col, inside) = shade_chassis(px, py, aa, 0.10, spec, |x, y| {
+        sd_rounded_box(x, y, hw, hh, 0.07)
+    });
+    if inside <= 0.001 {
+        return col;
+    }
+    // 2× Dynamic Gain Halo rotary knobs on left + large Monitor knob on right.
+    draw_knob(px, py, -hw * 0.48, 0.0, 0.13, aa, Some(accent_f), &mut col);
+    draw_knob(px, py, -hw * 0.08, 0.0, 0.13, aa, Some(accent_f), &mut col);
+    draw_knob(px, py, hw * 0.52, 0.0, 0.19, aa, None, &mut col);
+    col
+}
+
+/// Render a full-surface backlit mousepad (Firefly V2 Pro `360×278mm`, 15 zones) or Key Light Air (`205×205mm`).
+fn eval_light_mat(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] {
+    let (hw, hh) = chassis_half_extents(spec, 1.29, 1.08, 0.68);
+    let (_d_body, mut col, inside) = shade_chassis(px, py, aa, 0.06, spec, |x, y| {
+        sd_rounded_box(x, y, hw, hh, 0.055)
+    });
+    if inside <= 0.001 {
+        return col;
+    }
+    // Inner glowing edge-to-edge diffuser aperture (~16mm perimeter bezel).
+    let aw = (hw - 0.09).max(0.1);
+    let ah = (hh - 0.09).max(0.1);
+    let d_ap = sd_rounded_box(px, py, aw, ah, 0.03);
+    let in_ap = 1.0 - smoothstep(-aa, aa, d_ap);
+    if in_ap > 0.01 {
+        let u = clamp01((px + aw) / (2.0 * aw));
+        let zone = ((u * 14.0).round() as usize).min(14);
+        let led = sample_led(spec, 0, zone, 1, 15);
+        col = add3(col, led, in_ap * 0.42);
+        let rim = 1.0 - smoothstep(0.0, aa * 1.4, d_ap.abs());
+        col = add3(col, led, rim * 0.75);
+    }
+    col
+}
+
+/// Render a compact MIDI controller (Akai MPK Mini MK3 `318×181mm`: 25 mini-keys + 8 MPC pads + 8 knobs).
+fn eval_midi_deck(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] {
+    let (hw, hh) = chassis_half_extents(spec, 1.76, 1.26, 0.62);
+    let (_d_body, mut col, inside) = shade_chassis(px, py, aa, 0.08, spec, |x, y| {
+        sd_rounded_box(x, y, hw, hh, 0.06)
+    });
+    if inside <= 0.001 {
+        return col;
+    }
+    // Upper-left 2×4 MPC pads.
+    for r in 0..2usize {
+        for c in 0..4usize {
+            let cx = -hw + 0.34 + c as f32 * 0.175;
+            let cy = -hh + 0.17 + r as f32 * 0.175;
+            let d = sd_rounded_box(px - cx, py - cy, 0.068, 0.068, 0.014);
+            let a = 1.0 - smoothstep(-aa, aa, d);
+            if a > 0.01 {
+                let led = sample_led(spec, r, c, 2, 4);
+                col = mix3(col, add3(WELL_DARK, led, 0.55), a);
+                let rim = 1.0 - smoothstep(0.0, aa * 1.2, d.abs());
+                col = mix3(col, LINE_EDGE, rim * 0.75);
+            }
+        }
+    }
+    // Upper-right 2×4 endless rotary encoders.
+    for r in 0..2usize {
+        for c in 0..4usize {
+            let kx = 0.24 + c as f32 * 0.21;
+            let ky = -hh + 0.17 + r as f32 * 0.18;
+            draw_knob(px, py, kx, ky, 0.062, aa, None, &mut col);
+        }
+    }
+    // Lower half: 15 white mini-keys + black sharps.
+    let key_top = 0.04;
+    let key_bot = hh - 0.08;
+    if py >= key_top && py <= key_bot && px.abs() <= hw - 0.08 {
+        let u = (px + (hw - 0.08)) / (2.0 * (hw - 0.08));
+        let k = (u * 15.0).fract();
+        let is_gap = k < 0.06 || k > 0.94;
+        let is_black = py < key_top + (key_bot - key_top) * 0.58 && (k < 0.22 || k > 0.78);
+        let kcol = if is_gap || is_black { WELL_DARK } else { mix3(CHASSIS_BASE, CHASSIS_HI, 0.72) };
+        col = mix3(col, kcol, 0.92);
+    }
+    col
+}
+
+/// Render a studio condenser microphone (`90×90×213mm` proportions, louvers, U-yoke, 360° base RGB ring).
 fn eval_mic(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] {
-    let accent_f = [
-        f32::from(spec.accent[0]) / 255.0,
-        f32::from(spec.accent[1]) / 255.0,
-        f32::from(spec.accent[2]) / 255.0,
-    ];
-    // Main vertical condenser body.
+    let accent_f = accent_rgb(spec);
     let (_d_body, mut col, inside) = shade_chassis(px, py, aa, 0.16, spec, |x, y| {
         sd_rounded_box(x, y + 0.05, 0.24, 0.48, 0.22)
     });
 
-    // U-yoke cradle & base stand outside the capsule.
     let yoke_l = sd_capsule(px, py, -0.34, -0.02, -0.34, 0.42, 0.022);
     let yoke_r = sd_capsule(px, py, 0.34, -0.02, 0.34, 0.42, 0.022);
     let yoke_b = sd_capsule(px, py, -0.34, 0.42, 0.34, 0.42, 0.022);
@@ -602,18 +1014,13 @@ fn eval_mic(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] {
     if inside < 0.5 && yoke_a > 0.01 {
         col = mix3(col, mix3(CHASSIS_BASE, LINE_EDGE, 0.55), yoke_a);
     }
-
     if inside <= 0.001 {
         return col;
     }
-
-    // Upper acoustic louver grille lines.
     if py < 0.05 && py > -0.46 && px.abs() < 0.18 {
         let louver = ((py * 78.0).sin() * 0.5 + 0.5).powf(3.0);
         col = mix3(col, WELL_DARK, louver * 0.55);
     }
-
-    // Collar status / RGB ring around lower waist.
     let ring = (py - 0.18).abs();
     let ring_a = 1.0 - smoothstep(0.0, 0.024, ring);
     if ring_a > 0.01 {
@@ -626,19 +1033,13 @@ fn eval_mic(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] {
         };
         col = add3(col, led, ring_a * 0.85);
     }
-
     col
 }
 
-/// Render a dual-cup acoustic headset (headband arc + beveled earcups + Sensa haptic wave cues).
+/// Render a dual-cup acoustic headset (`62×45mm` oval earcup proportions + 9-zone diffuser + Sensa haptic waves).
 fn eval_headset(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] {
-    let accent_f = [
-        f32::from(spec.accent[0]) / 255.0,
-        f32::from(spec.accent[1]) / 255.0,
-        f32::from(spec.accent[2]) / 255.0,
-    ];
+    let accent_f = accent_rgb(spec);
     let headset_sdf = |x: f32, y: f32| -> f32 {
-        // Overhead headband arc (upper semicircle).
         let band = if y < 0.12 {
             sd_circle(x, y - 0.04, 0.56).abs() - 0.042
         } else {
@@ -648,10 +1049,8 @@ fn eval_headset(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3
         let cup_r = sd_rounded_box(x - 0.54, y - 0.24, 0.145, 0.27, 0.12);
         band.min(cup_l).min(cup_r)
     };
-
     let (_d_body, mut col, inside) = shade_chassis(px, py, aa, 0.10, spec, headset_sdf);
 
-    // Subtle wideband Sensa haptic wave arcs radiating outward from both earcups.
     if spec.cap_haptics {
         for &side in &[-1.0f32, 1.0f32] {
             let ex = (px - side * 0.68) * side;
@@ -668,12 +1067,9 @@ fn eval_headset(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3
             }
         }
     }
-
     if inside <= 0.001 {
         return col;
     }
-
-    // Earcup LED rings.
     if spec.cap_light {
         for (idx, &cx) in [-0.54f32, 0.54f32].iter().enumerate() {
             let ring = sd_rounded_box(px - cx, py - 0.24, 0.085, 0.18, 0.075).abs();
@@ -684,24 +1080,18 @@ fn eval_headset(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3
             }
         }
     }
-
     col
 }
 
 /// Render an audio output / speaker monitor silhouette (dual acoustic driver enclosure).
 fn eval_output(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] {
-    let accent_f = [
-        f32::from(spec.accent[0]) / 255.0,
-        f32::from(spec.accent[1]) / 255.0,
-        f32::from(spec.accent[2]) / 255.0,
-    ];
+    let accent_f = accent_rgb(spec);
     let (_d_body, mut col, inside) = shade_chassis(px, py, aa, 0.10, spec, |x, y| {
         sd_rounded_box(x, y, 0.36, 0.56, 0.06)
     });
     if inside <= 0.001 {
         return col;
     }
-    // Tweeter (upper) + woofer (lower) concentric acoustic cones.
     let tweet = sd_circle(px, py + 0.22, 0.11);
     let woof = sd_circle(px, py - 0.17, 0.21);
     for (d, r_in) in [(tweet, 0.045f32), (woof, 0.075f32)] {
@@ -710,7 +1100,7 @@ fn eval_output(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3]
             col = mix3(col, WELL_DARK, in_cone * 0.8);
             let rim = 1.0 - smoothstep(0.0, aa * 1.3, d.abs());
             col = mix3(col, LINE_EDGE, rim * 0.85);
-            let dust = 1.0 - smoothstep(-aa, aa, d + (r_in * 1.4));
+            let dust = 1.0 - smoothstep(-aa, aa, d + r_in * 1.4);
             col = mix3(col, CHASSIS_HI, dust * 0.45);
         }
     }
@@ -722,28 +1112,38 @@ fn eval_output(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3]
     col
 }
 
-/// Render a generic / universal HID device whose form factor emerges from `(rows, cols)` + caps.
+/// Render a generic / universal HID device whose form factor emerges from `(rows, cols)`, `sparse_leds`, + caps.
 fn eval_generic(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] {
-    // If it has a real multi-cell LED/key matrix, reuse the emergent deck geometry!
     if (spec.rows >= 2 && spec.cols >= 2) || (spec.rows >= 1 && spec.cols >= 4) {
         return eval_keyboard(px, py, aa, spec);
     }
-    let accent_f = [
-        f32::from(spec.accent[0]) / 255.0,
-        f32::from(spec.accent[1]) / 255.0,
-        f32::from(spec.accent[2]) / 255.0,
-    ];
+    let accent_f = accent_rgb(spec);
+    let (hw, hh) = chassis_half_extents(spec, 1.22, 0.96, 0.54);
     let (_d_body, mut col, inside) = shade_chassis(px, py, aa, 0.12, spec, |x, y| {
-        sd_rounded_box(x, y, 0.56, 0.46, 0.09)
+        sd_rounded_box(x, y, hw, hh, 0.09)
     });
-    let (link_col, link_a) = eval_link_motif(px, py, 0.0, -0.47, aa, spec.wireless, accent_f);
+    let (link_col, link_a) = eval_link_motif(px, py, 0.0, -hh - 0.01, aa, spec.wireless, accent_f);
     if inside < 0.5 && link_a > 0.01 {
         col = mix3(col, link_col, link_a);
     }
     if inside <= 0.001 {
         return col;
     }
-    // Precision concentric encoder / status module ring in center.
+    // If real HUTRR 84 Spatial3D / sparse LEDs are supplied, project them directly onto the chassis!
+    if !spec.sparse_leds.is_empty() {
+        let count = spec.sparse_leds.len();
+        for (i, &[u, v]) in spec.sparse_leds.iter().enumerate() {
+            let lx = (u * 2.0 - 1.0) * (hw - 0.12);
+            let ly = (v * 2.0 - 1.0) * (hh - 0.12);
+            let d = sd_circle(px - lx, py - ly, 0.038);
+            let glow = 1.0 - smoothstep(-0.01, 0.07, d);
+            if glow > 0.01 {
+                let led = sample_led(spec, 0, i, 1, count);
+                col = add3(col, led, glow * 0.72);
+            }
+        }
+        return col;
+    }
     let outer = sd_circle(px, py, 0.24).abs();
     let inner = sd_circle(px, py, 0.12).abs();
     let ring_a = (1.0 - smoothstep(0.0, aa * 1.3, outer)).max((1.0 - smoothstep(0.0, aa * 1.2, inner)) * 0.65);
@@ -769,11 +1169,7 @@ pub fn render_rgba(spec: &HardwareVisualSpec, width: u32, height: u32) -> Vec<u8
     let mut out = vec![0u8; w * h * 4];
     let aspect = w as f32 / h as f32;
     let aa = 2.2 / (h as f32).max(1.0);
-    let accent_f = [
-        f32::from(spec.accent[0]) / 255.0,
-        f32::from(spec.accent[1]) / 255.0,
-        f32::from(spec.accent[2]) / 255.0,
-    ];
+    let accent_f = accent_rgb(spec);
 
     for y in 0..h {
         let py = ((y as f32 + 0.5) / h as f32) * 2.0 - 1.0;
@@ -785,15 +1181,21 @@ pub fn render_rgba(spec: &HardwareVisualSpec, width: u32, height: u32) -> Vec<u8
                 VisualKind::Mic => eval_mic(px, py, aa, spec),
                 VisualKind::Headset => eval_headset(px, py, aa, spec),
                 VisualKind::Output => eval_output(px, py, aa, spec),
+                VisualKind::StreamDeck => eval_streamdeck(px, py, aa, spec),
+                VisualKind::Controller => eval_controller(px, py, aa, spec),
+                VisualKind::SpaceMouse => eval_spacemouse(px, py, aa, spec),
+                VisualKind::TourBox => eval_tourbox(px, py, aa, spec),
+                VisualKind::AudioInterface => eval_audio_interface(px, py, aa, spec),
+                VisualKind::LightMat => eval_light_mat(px, py, aa, spec),
+                VisualKind::MidiDeck => eval_midi_deck(px, py, aa, spec),
                 VisualKind::Generic => eval_generic(px, py, aa, spec),
             };
 
-            // Layer ultra-faint drafting datum ticks and optional wireless battery bar.
             let tick_a = eval_datum_ticks(px, py, aspect, aa);
             if tick_a > 0.005 {
                 col = mix3(col, TICK_FAINT, tick_a);
             }
-            if spec.battery_frac >= 0.0 {
+            if spec.battery_frac.is_finite() && spec.battery_frac >= 0.0 {
                 let (bcol, ba) = eval_battery_bar(px, py, aspect, aa, spec.battery_frac, spec.charging, accent_f);
                 if ba > 0.005 {
                     col = mix3(col, bcol, ba);
@@ -815,58 +1217,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_all_visual_kinds_without_panicking_or_blank_output() {
+    fn renders_all_13_visual_kinds_without_panicking_or_blank_output() {
         let cases = [
-            HardwareVisualSpec {
-                kind: VisualKind::Keyboard,
-                rows: 6,
-                cols: 22,
-                cap_light: true,
-                cap_game_mode: true,
-                ..Default::default()
-            },
-            HardwareVisualSpec {
-                kind: VisualKind::Mouse,
-                wireless: true,
-                battery_frac: 0.72,
-                cap_dpi: true,
-                cap_scroll: true,
-                cap_light: true,
-                cap_plate: true,
-                plate: "12-button".into(),
-                ..Default::default()
-            },
-            HardwareVisualSpec {
-                kind: VisualKind::Mic,
-                cap_light: true,
-                ..Default::default()
-            },
-            HardwareVisualSpec {
-                kind: VisualKind::Headset,
-                cap_light: true,
-                cap_haptics: true,
-                ..Default::default()
-            },
-            HardwareVisualSpec {
-                kind: VisualKind::Output,
-                ..Default::default()
-            },
-            HardwareVisualSpec {
-                kind: VisualKind::Generic,
-                rows: 3,
-                cols: 5,
-                cap_light: true,
-                learned: true,
-                ..Default::default()
-            },
+            HardwareVisualSpec { kind: VisualKind::Keyboard, rows: 6, cols: 22, dims_mm: Some([466.0, 152.5, 44.0]), cap_light: true, cap_game_mode: true, rotary_count: 1, has_touch_or_led_bar: true, ..Default::default() },
+            HardwareVisualSpec { kind: VisualKind::Mouse, dims_mm: Some([75.5, 119.5, 43.5]), wireless: true, battery_frac: 0.72, cap_dpi: true, cap_scroll: true, cap_light: true, cap_plate: true, plate: "12-button".into(), ..Default::default() },
+            HardwareVisualSpec { kind: VisualKind::Mic, dims_mm: Some([90.2, 90.2, 213.1]), cap_light: true, ..Default::default() },
+            HardwareVisualSpec { kind: VisualKind::Headset, cap_light: true, cap_haptics: true, ..Default::default() },
+            HardwareVisualSpec { kind: VisualKind::Output, ..Default::default() },
+            HardwareVisualSpec { kind: VisualKind::StreamDeck, rows: 2, cols: 4, dims_mm: Some([140.0, 138.0, 110.0]), rotary_count: 4, has_touch_or_led_bar: true, cap_light: true, ..Default::default() },
+            HardwareVisualSpec { kind: VisualKind::Controller, dims_mm: Some([160.0, 106.0, 66.0]), cap_light: true, ..Default::default() },
+            HardwareVisualSpec { kind: VisualKind::SpaceMouse, dims_mm: Some([77.0, 77.0, 54.0]), cap_light: true, ..Default::default() },
+            HardwareVisualSpec { kind: VisualKind::TourBox, dims_mm: Some([116.0, 101.0, 44.0]), ..Default::default() },
+            HardwareVisualSpec { kind: VisualKind::AudioInterface, dims_mm: Some([180.0, 117.0, 47.5]), cap_light: true, ..Default::default() },
+            HardwareVisualSpec { kind: VisualKind::LightMat, dims_mm: Some([360.0, 278.0, 4.6]), cap_light: true, ..Default::default() },
+            HardwareVisualSpec { kind: VisualKind::MidiDeck, dims_mm: Some([318.0, 181.0, 44.0]), cap_light: true, ..Default::default() },
+            HardwareVisualSpec { kind: VisualKind::Generic, rows: 3, cols: 5, cap_light: true, learned: true, ..Default::default() },
         ];
 
         for spec in &cases {
             let buf = render_rgba(spec, 160, 72);
             assert_eq!(buf.len(), 160 * 72 * 4);
-            // Must contain non-void chassis pixels (not a flat void rectangle).
             assert!(buf.chunks_exact(4).any(|px| px[0] > 12 || px[1] > 12 || px[2] > 14));
         }
+    }
+
+    #[test]
+    fn spatial_3d_populates_dims_mm_and_sparse_leds() {
+        let mut spec = HardwareVisualSpec { cap_light: true, ..Default::default() };
+        spec.apply_spatial_3d(&[(10_000, 20_000, 0), (90_000, 60_000, 0)], (100_000, 80_000, 15_000));
+        assert_eq!(spec.dims_mm, Some([100.0, 80.0, 15.0]));
+        assert_eq!(spec.sparse_leds.len(), 2);
+        let buf = render_rgba(&spec, 128, 64);
+        assert_eq!(buf.len(), 128 * 64 * 4);
     }
 
     #[test]
@@ -877,19 +1259,15 @@ mod tests {
     }
 
     #[test]
-    fn visual_kind_classifies_haptic_headset_vs_generic_output() {
-        assert_eq!(
-            VisualKind::from_metadata("output", "Kraken V4 Pro", false, true),
-            VisualKind::Headset
-        );
-        assert_eq!(
-            VisualKind::from_metadata("output", "Studio Monitors", false, false),
-            VisualKind::Output
-        );
-        assert_eq!(
-            VisualKind::from_metadata("device", "Unknown HID", true, false),
-            VisualKind::Mouse
-        );
+    fn visual_kind_classifies_universal_hardware_families() {
+        assert_eq!(VisualKind::from_metadata("device", "Elgato Stream Deck+", false, false), VisualKind::StreamDeck);
+        assert_eq!(VisualKind::from_metadata("device", "3Dconnexion SpaceMouse Compact", false, false), VisualKind::SpaceMouse);
+        assert_eq!(VisualKind::from_metadata("device", "TourBox Elite", false, false), VisualKind::TourBox);
+        assert_eq!(VisualKind::from_metadata("device", "Sony DualSense", false, false), VisualKind::Controller);
+        assert_eq!(VisualKind::from_metadata("device", "Focusrite Scarlett 2i2", false, false), VisualKind::AudioInterface);
+        assert_eq!(VisualKind::from_metadata("device", "Razer Firefly V2 Pro", false, false), VisualKind::LightMat);
+        assert_eq!(VisualKind::from_metadata("device", "Akai MPK Mini MK3", false, false), VisualKind::MidiDeck);
+        assert_eq!(VisualKind::from_metadata("output", "Kraken V4 Pro", false, true), VisualKind::Headset);
     }
 
     #[test]

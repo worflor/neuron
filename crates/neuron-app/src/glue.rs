@@ -8590,6 +8590,7 @@ fn refresh_selected_device_visual(app: &AppWindow, row: Option<&DeviceRow>) {
         accent: [ac.red(), ac.green(), ac.blue()],
         seed: pid_seed,
         frame: Vec::new(),
+        ..Default::default()
     };
     const W: u32 = 320;
     const H: u32 = 136;
