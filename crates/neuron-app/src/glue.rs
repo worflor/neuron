@@ -6011,6 +6011,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 let msg = crate::prefs::set_ui_accent(hex.as_str());
                 let saved = crate::prefs::ui_accent();
                 app.global::<Theme>().set_accent(accent_color(&saved));
+                refresh_selected_device_visual_current(&app);
                 let st = app.global::<State>();
                 sync_ui_accent_contrast(&st, &saved);
                 st.set_ui_accent(saved.into());
@@ -8533,10 +8534,81 @@ fn audio_rows() -> Vec<DeviceRow> {
                 lighting_trust: 0,
                 light_refused: false,
                 lights_silent: false,
+                lit_by_lamparray: false,
+                led_rows: 0,
+                led_cols: 0,
             });
         }
     }
     out
+}
+
+/// Render the emergent procedural hardware blueprint for the selected device from its live
+/// pipeline metadata (zero per-PID lookup tables) and push it into `State.selected-device-visual`.
+fn refresh_selected_device_visual(app: &AppWindow, row: Option<&DeviceRow>) {
+    let st = app.global::<State>();
+    let Some(row) = row else {
+        st.set_selected_device_visual_ready(false);
+        return;
+    };
+    let ac = app.global::<Theme>().get_accent();
+    let mode_lower = row.mode.to_ascii_lowercase();
+    let wireless = row.cap_idle
+        || mode_lower.contains("dongle")
+        || mode_lower.contains("wireless")
+        || mode_lower.contains("bt")
+        || mode_lower.contains("bluetooth");
+    let pid_seed = u32::from_str_radix(row.pid.as_str(), 16).unwrap_or_else(|_| {
+        row.name
+            .bytes()
+            .fold(0x811c_9dc5u32, |h, b| h.wrapping_mul(0x0100_0193) ^ u32::from(b))
+    });
+    let cap_haptics = (row.kind == "output" || row.kind == "headset")
+        && !neuron::haptics::wideband_devices().is_empty();
+    let kind = neuron::device_visual::VisualKind::from_metadata(
+        row.kind.as_str(),
+        row.name.as_str(),
+        row.cap_dpi,
+        cap_haptics,
+    );
+    let spec = neuron::device_visual::HardwareVisualSpec {
+        kind,
+        rows: u8::try_from(row.led_rows.max(0)).unwrap_or(u8::MAX),
+        cols: u8::try_from(row.led_cols.max(0)).unwrap_or(u8::MAX),
+        wireless,
+        connected: row.connected,
+        charging: row.charging,
+        battery_frac: row.battery_frac,
+        cap_dpi: row.cap_dpi,
+        cap_scroll: row.cap_scroll,
+        cap_light: row.cap_light,
+        cap_plate: row.cap_plate,
+        cap_game_mode: row.cap_game_mode,
+        cap_haptics,
+        plate: row.plate.to_string(),
+        learned: row.learned,
+        accent: [ac.red(), ac.green(), ac.blue()],
+        seed: pid_seed,
+        frame: Vec::new(),
+    };
+    const W: u32 = 320;
+    const H: u32 = 136;
+    let rgba = neuron::device_visual::render_rgba(&spec, W, H);
+    let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, W, H);
+    st.set_selected_device_visual(slint::Image::from_rgba8_premultiplied(buf));
+    st.set_selected_device_visual_ready(true);
+}
+
+fn refresh_selected_device_visual_current(app: &AppWindow) {
+    use slint::Model;
+    let st = app.global::<State>();
+    let idx = st.get_selected_device();
+    if idx < 0 {
+        refresh_selected_device_visual(app, None);
+        return;
+    }
+    let row = st.get_devices().row_data(idx as usize);
+    refresh_selected_device_visual(app, row.as_ref());
 }
 
 /// The selected device row's audio endpoint id, if it IS an audio device (mic/output).
@@ -8612,6 +8684,7 @@ fn select_device_at(app: &AppWindow, sh: &SharedRt, idx: i32) {
         st.set_selected_device(-1);
         st.set_selected_device_kind("".into());
         st.set_selected_device_name("\u{2014}".into());
+        refresh_selected_device_visual(app, None);
         // No longer a startup-only nicety: this fires on real transitions AWAY from a capable device
         // (the list going all-adopting after a mid-probe unplug, or emptying out), so every gate the
         // row path SETS below must be UNSET here — otherwise the FEEL deck keeps rendering the previous
@@ -8660,6 +8733,7 @@ fn select_device_at(app: &AppWindow, sh: &SharedRt, idx: i32) {
     st.set_selected_device(i);
     st.set_selected_device_name(row.name.clone());
     st.set_selected_device_kind(row.kind.clone());
+    refresh_selected_device_visual(app, Some(&row));
     // surface the selected device's capabilities so the panel shows only controls it can do.
     st.set_sel_can_dpi(row.cap_dpi);
     st.set_sel_can_poll(row.cap_poll);
@@ -9134,6 +9208,9 @@ pub fn apply_observation(app: &AppWindow, pid: u16, obs: Observed) {
                     continue;
                 }
                 row.plate = text.clone();
+                if selected {
+                    refresh_selected_device_visual(app, Some(&row));
+                }
                 rows.set_row_data(i, row);
                 // The plate has no editable twin, so the readout simply follows.
                 if selected && st.get_selected_plate() != text {
@@ -9494,6 +9571,9 @@ fn apply_scanned_devices(
             lighting_trust: d.lighting_trust,
             light_refused: light_refused(&d.instance),
             lights_silent: d.lights_silent,
+            lit_by_lamparray: d.lit_by_lamparray,
+            led_rows: i32::from(d.led_rows),
+            led_cols: i32::from(d.led_cols),
         })
         .collect();
     // 2) EMERGENT audio endpoints appended — mic + every output, generic over any hardware.

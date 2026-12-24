@@ -100,6 +100,11 @@ pub struct DeviceState {
     /// A learned keyboard the atlas knows has lighting, whose lighting never answered while it was
     /// learned: it has no lighting controls and the row points at **check**.
     pub lights_silent: bool,
+    /// True when Windows Dynamic Lighting (`LampArray`) drives this device's LEDs.
+    pub lit_by_lamparray: bool,
+    /// Matrix dimensions from `DeviceDef::lighting` (0 when non-matrix / unlit).
+    pub led_rows: u8,
+    pub led_cols: u8,
 }
 
 /// One live lighting stream's controls, owned PER-DEVICE in [`AppRuntime::anim`]: the stop flag its
@@ -2459,6 +2464,9 @@ fn learning_row(i: &transport::HidDeviceInfo, family: &str, instance: String) ->
         learned: false,
         lighting_trust: 0,
         lights_silent: false,
+        lit_by_lamparray: false,
+        led_rows: 0,
+        led_cols: 0,
     }
 }
 
@@ -2512,6 +2520,9 @@ fn placeholder_row(
         learned: false,
         lighting_trust: 0,
         lights_silent: false,
+        lit_by_lamparray: false,
+        led_rows: 0,
+        led_cols: 0,
     }
 }
 
@@ -3093,6 +3104,9 @@ fn read_device_state(
         learned: def.origin == neuron::registry::DefOrigin::Auto,
         lighting_trust: neuron::calibrate::lighting_trust(def).map_or(0, neuron::calibrate::LightingTrust::lamp),
         lights_silent: neuron::synth::lighting_went_unanswered(def),
+        lit_by_lamparray: def.lit_by_lamparray,
+        led_rows: def.lighting.as_ref().map_or(0, |l| l.rows),
+        led_cols: def.lighting.as_ref().map_or(0, |l| l.cols),
     };
     // Park this device's host lighting writer for the whole getter sweep —
     // without the gate, streaming frames clobber every getter's pending reply

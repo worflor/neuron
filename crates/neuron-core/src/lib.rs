@@ -58,6 +58,7 @@ pub mod controls;
 pub mod curtain;
 pub mod defcheck;
 pub mod device;
+pub mod device_visual;
 pub mod dialect;
 pub mod dpi_origin;
 pub mod devcheck;

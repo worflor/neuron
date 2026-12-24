@@ -110,7 +110,9 @@ export global State {
     // rows — so glue answers "why isn't my pipe a channel" in one elided line. "" = none this scan.
     in-out property <string> unclaimed-note: "";
     in-out property <int> selected-device: 0;        // index into devices
-    in-out property <string> selected-device-name: "—"; // the channel every per-device panel tunes
+    in-out property <string> selected-device-name: "—";
+    in-out property <image> selected-device-visual;
+    in-out property <bool> selected-device-visual-ready: false; // the channel every per-device panel tunes
     // the selected device's KIND drives which control cards the panel shows (a mic shows volume/mute,
     // a mouse shows DPI/polling/sniper). "" = nothing selected. Set on refresh + on select.
     in-out property <string> selected-device-kind: ""; // mouse | keyboard | device | mic | output

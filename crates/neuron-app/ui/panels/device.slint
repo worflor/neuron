@@ -497,6 +497,8 @@ component DeviceLine inherits Rectangle {
                         SheenText {
                             value: root.d.pid != ""
                                 ? "pid " + root.d.pid + (root.d.mode != "" ? " · " + root.d.mode : "")
+                                  + (root.d.dialect != "" && root.d.dialect != "razer" ? " · " + root.d.dialect : "")
+                                  + (root.d.lit-by-lamparray ? " · lamparray" : "")
                                   + (root.lone-fw && root.d.firmware != "" && root.d.firmware != "—"
                                       ? " · fw " + root.d.firmware : "")
                                 : root.d.detail;
@@ -1316,6 +1318,25 @@ export component DevicePanel inherits VerticalLayout {
             if State.devices.length == 0 : VerticalLayout {
                 padding-top: 24px;
                 Mono { text: "no channel · plug in a supported device to tune it"; color: Theme.text-faint; }
+            }
+            // PROCEDURAL HARDWARE BLUEPRINT — emergent 2.5D SDF visual synthesized purely from the
+            // selected device's real pipeline metadata (kind, matrix geometry, plate, link, haptics).
+            if State.devices.length > 0 && State.selected-device-visual-ready : VerticalLayout {
+                padding-bottom: 14px;
+                Rectangle {
+                    height: 140px;
+                    border-radius: Theme.radius;
+                    background: Theme.bg;
+                    border-width: Theme.hair;
+                    border-color: Theme.line-soft;
+                    clip: true;
+                    Image {
+                        width: 100%;
+                        height: 100%;
+                        source: State.selected-device-visual;
+                        image-fit: contain;
+                    }
+                }
             }
             // AUDIO endpoint (mic / output) selected — its own volume + mute card (acts on THIS
             // endpoint, not the system default).
