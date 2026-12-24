@@ -254,33 +254,84 @@ fn library(sh: &SharedRt, home: Home) -> Vec<Vec<Rgb>> {
     all
 }
 
-/// The palettes in the person's saved effects, read again only when the effects folder changes.
-fn saved_palettes() -> Vec<Vec<Rgb>> {
-    thread_local! {
-        static SAVED: RefCell<Option<(Option<std::time::SystemTime>, Vec<Vec<Rgb>>)>> = const { RefCell::new(None) };
+/// Process-wide generation bumped whenever `learn_taste()` refits the user's taste head.
+static TASTE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn taste_generation() -> u64 {
+    TASTE_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Cached saved-effect palettes shared across UI, ColorSense, and Whiteboard threads, refreshed
+/// only when the effects directory's mtime changes.
+pub(crate) fn saved_palettes_stamped() -> (u64, Vec<Vec<Rgb>>) {
+    struct SavedCache {
+        stamp: Option<std::time::SystemTime>,
+        gen: u64,
+        palettes: Vec<Vec<Rgb>>,
     }
+    static SAVED: std::sync::OnceLock<std::sync::Mutex<SavedCache>> = std::sync::OnceLock::new();
     let dir = neuron::user_effects::effects_dir();
     let stamp = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
-    SAVED.with(|saved| {
-        let mut saved = saved.borrow_mut();
-        if saved.as_ref().is_none_or(|(at, _)| *at != stamp) {
-            let palettes = neuron::user_effects::list().unwrap_or_default().into_iter()
-                .filter_map(|(slug, _, _)| neuron::user_effects::load(&slug).ok())
-                .flat_map(|effect| effect.layers)
-                .flat_map(|layer| layer.spectrum.seq.into_iter().map(|frame| frame.palette.stops.iter().take(LIBRARY.1).map(|stop| stop.col).collect::<Vec<_>>()))
-                .collect();
-            *saved = Some((stamp, palettes));
+    let cell = SAVED.get_or_init(|| {
+        std::sync::Mutex::new(SavedCache {
+            stamp: None,
+            gen: 0,
+            palettes: Vec::new(),
+        })
+    });
+    {
+        let guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.gen > 0 && guard.stamp == stamp {
+            return (guard.gen, guard.palettes.clone());
         }
-        saved.as_ref().map(|(_, palettes)| palettes.clone()).unwrap_or_default()
-    })
+    }
+    let palettes: Vec<Vec<Rgb>> = neuron::user_effects::list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(slug, _, _)| neuron::user_effects::load(&slug).ok())
+        .flat_map(|effect| effect.layers)
+        .flat_map(|layer| {
+            layer.spectrum.seq.into_iter().map(|frame| {
+                frame
+                    .palette
+                    .stops
+                    .iter()
+                    .take(LIBRARY.1)
+                    .map(|stop| stop.col)
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let mut guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let newer_stamp = match (guard.stamp, stamp) {
+        (None, Some(_)) => true,
+        (Some(cur), Some(next)) => next > cur,
+        _ => guard.stamp != stamp,
+    };
+    if guard.gen == 0 || newer_stamp {
+        guard.stamp = stamp;
+        guard.gen = guard.gen.wrapping_add(1).max(1);
+        guard.palettes = palettes;
+    }
+    (guard.gen, guard.palettes.clone())
+}
+
+/// The palettes in the person's saved effects, read again only when the effects folder changes.
+pub(crate) fn saved_palettes() -> Vec<Vec<Rgb>> {
+    saved_palettes_stamped().1
 }
 
 /// Fit the person's taste again from the journal, so what they just took or passed over shapes
 /// the next offers instead of the next launch's.
 fn learn_taste() {
     if let Some(model) = model() {
-        if let Err(e) = model.relearn(&neuron::runroot::run_root().join("models")) {
-            eprintln!("neuron: colour taste not refitted ({e})");
+        match model.relearn(&neuron::runroot::run_root().join("models")) {
+            Ok(()) => {
+                TASTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+            Err(e) => {
+                eprintln!("neuron: colour taste not refitted ({e})");
+            }
         }
     }
 }

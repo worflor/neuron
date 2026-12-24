@@ -1205,6 +1205,12 @@ pub fn control_to_vk(page: u16, usage: u16) -> Option<i32> {
 // model as `capture::set_macro_held` (each consumer keeps its own prev[] and edge-detects).
 type HeldControls = Vec<(String, Option<crate::registry::CanonicalPid>, Vec<(u16, u16)>)>;
 static HELD: std::sync::Mutex<HeldControls> = std::sync::Mutex::new(Vec::new());
+// Monotonic per-(pid, page, usage) release sequence, bumped inside `note_held` on every exact
+// down -> up transition so polling consumers (e.g. whiteboard strokes) can never miss a rapid
+// release -> move -> re-press that completes between two polling ticks.
+type ReleaseSeqs = Vec<(Option<crate::registry::CanonicalPid>, u16, u16, u64)>;
+static RELEASE_SEQ: std::sync::Mutex<ReleaseSeqs> = std::sync::Mutex::new(Vec::new());
+static RELEASE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 // Passive observers of the resident pump's already-decoded control stream. Unlike `INJECT`, this
 // is NOT another input source and owns no Win32 registration: it is a tap on `note_held`, the one
@@ -1234,6 +1240,11 @@ impl ControlObserver {
         timeout: std::time::Duration,
     ) -> Result<ControlEvent, std::sync::mpsc::RecvTimeoutError> {
         self.rx.recv_timeout(timeout)
+    }
+
+    /// Non-blocking drain of the next decoded snapshot, if one is queued.
+    pub fn try_recv(&self) -> Result<ControlEvent, std::sync::mpsc::TryRecvError> {
+        self.rx.try_recv()
     }
 }
 
@@ -1304,10 +1315,20 @@ pub(crate) fn note_held(
     let need_obs = CONTROL_OBSERVER_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0;
     let mut g = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let pos = g.iter().position(|(s, _, _)| s == source);
+    let prior = pos.map(|i| (g[i].1, g[i].2.as_slice()));
     if stream == Stream::Keyboard || stream == Stream::RawInput {
-        let prior = pos.map(|i| (g[i].1, g[i].2.as_slice()));
         for (edge_pid, page, usage, down) in held_key_edges(prior, pid, &set) {
             crate::capture::observe_key_edge(edge_pid, page, usage, down);
+        }
+    }
+    // Collect any (pid, page, usage) released by this source before mutating HELD.
+    let mut released: Vec<(Option<crate::registry::CanonicalPid>, u16, u16)> = Vec::new();
+    if let Some((prior_pid, prior_hits)) = prior {
+        let same_pid = prior_pid == pid;
+        for &(page, usage) in prior_hits {
+            if !same_pid || set.binary_search(&(page, usage)).is_err() {
+                released.push((prior_pid, page, usage));
+            }
         }
     }
     let mut changed = false;
@@ -1338,6 +1359,23 @@ pub(crate) fn note_held(
             out
         }
     };
+    // Update RELEASE_SEQ while still holding HELD (strict lock order: HELD -> RELEASE_SEQ;
+    // readers of RELEASE_SEQ never lock HELD) so a rapid release + re-press across threads can
+    // never observe the re-press in HELD before the release sequence has advanced.
+    if !released.is_empty() {
+        let mut r = RELEASE_SEQ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (rel_pid, page, usage) in released {
+            let seq = RELEASE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            if let Some(entry) = r
+                .iter_mut()
+                .find(|(ep, epage, eusage, _)| *ep == rel_pid && *epage == page && *eusage == usage)
+            {
+                entry.3 = seq;
+            } else {
+                r.push((rel_pid, page, usage, seq));
+            }
+        }
+    }
     drop(g);
     // Publish the new held snapshot before waking capture workers. The event is an auto-reset
     // notification, so waking first could let a worker consume it, read the old state, and sleep
@@ -1638,6 +1676,27 @@ pub fn control_held(
     }))
 }
 
+/// Monotonic sequence number of the most recent release edge for `(page, usage, pid)`.
+/// Increments inside [`note_held`] whenever a matching source transitions `(page, usage)` from
+/// held to released (respecting `pid` filtering and generic modifier aliases). Consumers that
+/// snapshot this before checking [`control_held`] detect any release — even a rapid
+/// release -> move -> re-press that finishes between two polling ticks.
+pub fn control_release_seq(
+    page: u16,
+    usage: u16,
+    pid: Option<crate::registry::CanonicalPid>,
+) -> u64 {
+    let r = RELEASE_SEQ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    r.iter()
+        .filter(|(src_pid, rel_page, rel_usage, _)| {
+            (pid.is_none() || pid == *src_pid)
+                && usage_matches(page, usage, *rel_page, *rel_usage)
+        })
+        .map(|&(_, _, _, seq)| seq)
+        .max()
+        .unwrap_or(0)
+}
+
 fn usage_matches(page: u16, query: u16, held_page: u16, held: u16) -> bool {
     if page != held_page {
         return false;
@@ -1890,6 +1949,56 @@ mod control_ref_tests {
         note_held("test:naga-mouse", Some(crate::registry::CanonicalPid::of(0xa8)), Stream::RawInput, &[]);
         note_held("test:kbd", Some(crate::registry::CanonicalPid::of(0x221)), Stream::RawInput, &[]);
         assert!(HELD.lock().unwrap().iter().all(|(s, _, _)| !s.starts_with("test:")));
+    }
+
+    #[test]
+    fn control_release_seq_catches_rapid_release_and_repress_and_isolates_interfaces() {
+        let naga = Some(crate::registry::CanonicalPid::of(0xF101));
+        let other = Some(crate::registry::CanonicalPid::of(0xF102));
+
+        // Initial press of mouse button 4 (page 0x09, usage 4) on naga
+        let seq0 = control_release_seq(0x09, 4, naga);
+        note_held("test:rel:naga-mouse", naga, Stream::Pointer, &[(0x09, 4)]);
+        assert_eq!(control_release_seq(0x09, 4, naga), seq0, "press alone does not bump release seq");
+
+        // Unrelated keyboard interface on the SAME pid releasing a key must NOT bump mouse button 4
+        note_held("test:rel:naga-kbd", naga, Stream::Keyboard, &[(0x07, 0x1E)]);
+        note_held("test:rel:naga-kbd", naga, Stream::Keyboard, &[]);
+        assert_eq!(
+            control_release_seq(0x09, 4, naga),
+            seq0,
+            "same-pid keyboard release must not bump mouse button release seq"
+        );
+
+        // Release on a different pid must NOT bump pid-scoped naga query, but DOES bump pid=None
+        let any0 = control_release_seq(0x09, 4, None);
+        note_held("test:rel:other-mouse", other, Stream::Pointer, &[(0x09, 4)]);
+        note_held("test:rel:other-mouse", other, Stream::Pointer, &[]);
+        assert_eq!(control_release_seq(0x09, 4, naga), seq0);
+        assert!(control_release_seq(0x09, 4, None) > any0);
+
+        // Rapid release -> immediate re-press on naga (simulating two consecutive strokes between polls)
+        note_held("test:rel:naga-mouse", naga, Stream::Pointer, &[]);
+        note_held("test:rel:naga-mouse", naga, Stream::Pointer, &[(0x09, 4)]);
+        let seq1 = control_release_seq(0x09, 4, naga);
+        assert!(seq1 > seq0, "rapid release+repress must still advance release seq");
+
+        // Clean up test source
+        note_held("test:rel:naga-mouse", naga, Stream::Pointer, &[]);
+        assert!(control_release_seq(0x09, 4, naga) > seq1);
+    }
+
+    #[test]
+    fn control_release_seq_matches_generic_modifier_aliases() {
+        let pid = Some(crate::registry::CanonicalPid::of(0xF103));
+        let before = control_release_seq(0x07, CONTROL_ANY_SHIFT, pid);
+        // Left Shift = 0xE1
+        note_held("test:rel:mod-kbd", pid, Stream::Keyboard, &[(0x07, 0xE1)]);
+        note_held("test:rel:mod-kbd", pid, Stream::Keyboard, &[]);
+        assert!(
+            control_release_seq(0x07, CONTROL_ANY_SHIFT, pid) > before,
+            "releasing Left Shift must advance CONTROL_ANY_SHIFT release seq"
+        );
     }
 }
 

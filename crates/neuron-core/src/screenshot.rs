@@ -125,6 +125,47 @@ fn capture_resolved(target: CaptureTarget, window_rect: Option<Rect>, path: Opti
     }
 }
 
+/// Capture a virtual-screen rectangle (clipped to the visible desktop) as top-down BGRA pixels.
+/// Used by interactive overlays (e.g. Whiteboard annotated-area copy) that composite their own
+/// layered ink over the captured desktop before committing to the clipboard.
+pub fn capture_visible_rect(rect: Rect) -> Result<(Rect, Pixels), &'static str> {
+    #[cfg(not(windows))]
+    {
+        let _ = rect;
+        Err("capture is unsupported on this platform")
+    }
+    #[cfg(windows)]
+    {
+        let clipped = windows::visible_rect(rect)?;
+        let (width, height) = clipped.dimensions()?;
+        let pixels = windows::capture_rect(clipped, width, height)
+            .ok_or("screen capture failed")?;
+        Ok((clipped, pixels))
+    }
+}
+
+/// Commit a BGRA [`Pixels`] buffer to the clipboard as `CF_DIB`, honoring the input-arm gate
+/// and atomic clipboard sequence guard.
+pub fn copy_pixels_to_clipboard(pixels: &Pixels) -> Result<(), &'static str> {
+    #[cfg(not(windows))]
+    {
+        let _ = pixels;
+        Err("clipboard copy is unsupported on this platform")
+    }
+    #[cfg(windows)]
+    {
+        let (original, sequence) = crate::pocket::snapshot_for_action()?;
+        if !crate::action::input_armed() {
+            return Err("disarmed");
+        }
+        let dib = to_dib(pixels).ok_or("DIB conversion failed")?;
+        let replacement = crate::pocket::Pocket {
+            formats: vec![crate::pocket::ClipFormat { id: 8, bytes: dib }],
+        };
+        crate::pocket::replace_at_sequence(&replacement, &original, sequence)
+    }
+}
+
 #[cfg(windows)]
 fn capture_failure(reason: &str, saved_path: Option<&std::path::Path>) -> String {
     format!("screenshot: {reason}{}", saved_path.map_or(String::new(), |path| format!("; saved to {}", path.display())))
