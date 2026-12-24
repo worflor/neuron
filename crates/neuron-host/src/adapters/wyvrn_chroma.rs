@@ -470,7 +470,9 @@ pub fn resample_grid(
     dst_rows: usize,
     dst_cols: usize,
 ) -> Vec<Rgb> {
-    let dst_len = dst_rows.saturating_mul(dst_cols);
+    let Some(dst_len) = dst_rows.checked_mul(dst_cols) else {
+        return Vec::new();
+    };
     if dst_len == 0 {
         return Vec::new();
     }
@@ -607,7 +609,9 @@ pub fn project_grid_into(
     out: &mut Vec<Rgb>,
 ) {
     out.clear();
-    let dst_len = dst_rows.saturating_mul(dst_cols);
+    let Some(dst_len) = dst_rows.checked_mul(dst_cols) else {
+        return;
+    };
     if dst_len == 0 {
         return;
     }
@@ -892,6 +896,14 @@ mod tests {
                 project_grid_into(&src, sr, sc, dr, dc, &mut out);
                 prop_assert_eq!(out.len(), dr * dc);
             }
+        }
+
+        #[test]
+        fn project_grid_into_returns_empty_on_overflowing_dst_dims() {
+            let src = vec![Rgb(1, 2, 3)];
+            let mut out = vec![Rgb(9, 9, 9)];
+            project_grid_into(&src, 1, 1, usize::MAX, 2, &mut out);
+            assert!(out.is_empty());
         }
     }
 }

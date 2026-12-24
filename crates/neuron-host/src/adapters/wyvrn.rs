@@ -367,8 +367,13 @@ impl EventRingReader {
                         self.stats.torn_retries += 1;
                         self.last_counter = Some(last_committed);
                         if last_committed != prev && self.lapped_accounted_to.is_some() {
-                            let advanced = last_committed.wrapping_add(RING_SLOT_COUNT_U32);
-                            let safe_acct = if advanced == 0 { 1 } else { advanced };
+                            let safe_acct = if last_committed > u32::MAX - RING_SLOT_COUNT_U32 {
+                                last_committed
+                                    .wrapping_add(RING_SLOT_COUNT_U32)
+                                    .wrapping_add(1)
+                            } else {
+                                last_committed + RING_SLOT_COUNT_U32
+                            };
                             self.lapped_accounted_to = Some(safe_acct);
                         }
                         return out;
@@ -577,26 +582,24 @@ impl WyvrnWireCommand {
             "play" => {
                 // Note: `event_name` itself may contain `;fallback=...;hotkeys=...`, while an
                 // optional trailing `;{...}` JSON metadata block starts with `;{`.
-                let (event_part, json_part) = split_trailing_json(arg_rest);
+                let (event_part, meta_opt) = split_trailing_json(arg_rest);
                 let mut game_name = None;
                 let mut pid = None;
                 let mut priority = None;
                 let mut fallback_event = None;
-                if let Some(js) = json_part {
-                    if let Ok(meta) = serde_json::from_str::<PlayMetaOuter>(js) {
-                        if let Some(gid) = meta.game_id {
-                            game_name = gid.name;
-                            pid = gid.pid;
-                        }
-                        if game_name.is_none() {
-                            game_name = meta.name;
-                        }
-                        if pid.is_none() {
-                            pid = meta.pid;
-                        }
-                        priority = meta.priority;
-                        fallback_event = meta.fallback_event;
+                if let Some(meta) = meta_opt {
+                    if let Some(gid) = meta.game_id {
+                        game_name = gid.name;
+                        pid = gid.pid;
                     }
+                    if game_name.is_none() {
+                        game_name = meta.name;
+                    }
+                    if pid.is_none() {
+                        pid = meta.pid;
+                    }
+                    priority = meta.priority;
+                    fallback_event = meta.fallback_event;
                 }
                 Some(Self::Play {
                     event_name: event_part.trim().to_string(),
@@ -675,7 +678,7 @@ fn split_game_and_pid(s: &str) -> (String, Option<u32>) {
     (s.trim().to_string(), None)
 }
 
-fn split_trailing_json(s: &str) -> (&str, Option<&str>) {
+fn split_trailing_json(s: &str) -> (&str, Option<PlayMetaOuter>) {
     let trimmed = s.trim_end();
     if !trimmed.ends_with('}') {
         return (s, None);
@@ -695,6 +698,8 @@ fn split_trailing_json(s: &str) -> (&str, Option<&str>) {
                 bs += 1;
                 k -= 1;
             }
+            // Advance past the entire backslash run so scanning stays O(n).
+            i = k;
             if bs.is_multiple_of(2) {
                 in_str = !in_str;
             }
@@ -710,8 +715,11 @@ fn split_trailing_json(s: &str) -> (&str, Option<&str>) {
             if depth == 0 {
                 if i > 0 && bytes[i - 1] == b';' {
                     let candidate = &trimmed[i..];
-                    if serde_json::from_str::<serde_json::Value>(candidate).is_ok() {
-                        return (&trimmed[..i - 1], Some(candidate));
+                    if let Ok(meta) = serde_json::from_str::<PlayMetaOuter>(candidate) {
+                        return (&trimmed[..i - 1], Some(meta));
+                    }
+                    if serde_json::from_str::<serde::de::IgnoredAny>(candidate).is_ok() {
+                        return (&trimmed[..i - 1], None);
                     }
                 }
                 break;
@@ -4350,6 +4358,27 @@ mod tests {
         let evil = format!("v1;play;{}}}", ";{".repeat(2047));
         let cmd = WyvrnWireCommand::parse(&evil);
         assert!(cmd.is_some());
+        let escaped = format!(r#"v1;play;boom;{{"gameID":{{"name":"{}","PID":42}}}}"#, r#"\""#.repeat(512));
+        assert!(matches!(
+            WyvrnWireCommand::parse(&escaped),
+            Some(WyvrnWireCommand::Play { event_name, pid: Some(42), .. }) if event_name == "boom"
+        ));
+    }
+
+    #[test]
+    fn poll_slots_skips_zero_when_wrapping_deferred_lapped_account() {
+        let mut r = EventRingReader::new();
+        // Establish baseline near u32::MAX with a lap larger than RING_SLOT_COUNT_U32 so
+        // `lapped_accounted_to` is active, then emit one ok slot at u32::MAX and a torn slot at 1.
+        assert!(r.poll_slots(u32::MAX - 150, |_| SlotRead::Empty).is_empty());
+        let got = r.poll_slots(1, |seq| match seq {
+            u32::MAX => SlotRead::Ok("ok-max".to_string()),
+            1 => SlotRead::Torn,
+            _ => SlotRead::Empty,
+        });
+        assert_eq!(got, vec!["ok-max".to_string()]);
+        // u32::MAX + 100 in 1-indexed 1..=u32::MAX space must skip 0 and land on 100, not 99.
+        assert_eq!(r.lapped_accounted_to, Some(100));
     }
 
     mod wyvrn_props {

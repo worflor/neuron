@@ -479,6 +479,9 @@ fn soft_clip(x: f32, knee: f32) -> f32 {
         x
     } else {
         let y = (x - k) / (1.0 - k);
+        if !y.is_finite() {
+            return 1.0;
+        }
         (k + (1.0 - k) * (y / (1.0 + y))).clamp(0.0, 1.0)
     }
 }
@@ -507,7 +510,7 @@ fn log_frequency_crossover(hz: f32) -> (f32, f32) {
 fn stereo_rms(left: f32, right: f32) -> f32 {
     let l = if left.is_finite() && left > 0.0 { left } else { 0.0 };
     let r = if right.is_finite() && right > 0.0 { right } else { 0.0 };
-    ((l * l + r * r) * 0.5).sqrt().max(l.max(r) * 0.85)
+    (l.hypot(r) * std::f32::consts::FRAC_1_SQRT_2).max(l.max(r) * 0.85)
 }
 
 const MAX_HAPS_JSON_BYTES: usize = 4 * 1024 * 1024;
@@ -1542,5 +1545,17 @@ mod tests {
         .unwrap();
         let s_sub = v6_sub.evaluate(0.0);
         assert!((s_sub.frequency_hz - 40.0).abs() < 1.0, "expected ~40 Hz, got {s_sub:?}");
+    }
+
+    #[test]
+    fn soft_clip_and_stereo_rms_stay_finite_on_extreme_inputs() {
+        for x in [1e38_f32, f32::MAX] {
+            assert_eq!(soft_clip(x, 0.7), 1.0);
+        }
+        for x in [f32::INFINITY, f32::NAN, -1.0] {
+            assert_eq!(soft_clip(x, 0.7), 0.0);
+        }
+        let rms = stereo_rms(1e30, 1e30);
+        assert!(rms.is_finite() && rms > 0.0);
     }
 }

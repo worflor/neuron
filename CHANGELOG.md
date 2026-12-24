@@ -1,7 +1,10 @@
 # changelog
 
 ## Unreleased
-wider hardware spine (draft notes for PR #46; not cut as a release yet).
+draft notes (not cut as a release yet).
+
+### note
+- **Chroma broker upgrade for WYVRN.** adds a 15th broker-seeded shared-memory section (`Global\{280F4D44-6AC8-4B21-9F33-EFD0548D76B4}`, WYVRN event ring). Existing 14-section brokers degrade gracefully with Chroma lighting live; update/restart `neuron-chroma-broker` to enable native WYVRN events.
 
 ### new
 - **universal capability spine (`neuron universal`).** protocol-agnostic HID 1.11 schema compiler (`CompiledReportMap`), `CapabilityBackend`, `UniversalDeviceRouter` / `UniversalSession`, and `UniversalRuntime` multi-sink lighting (`DeskLightingSink` for Razer, WLED DDP/DRGB, Art-Net 4, Elgato Key Light, LIFX, Govee, NZXT Hue 2, status beacons, DualSense, Launchpad X), plus `neuron universal list [--live]`, `protocols` (79 built-in families), `midi`, `watch`, `capture`, `pair-wiimote`, and `pair-ds3`. Non-Razer families are experimental (mock-tested or source-derived; not yet run on real hardware). (#46)

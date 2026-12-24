@@ -254,7 +254,7 @@ impl WsStream {
                     return Ok(WsIn::Closed);
                 }
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    if self.msg_deadline.is_some() || !self.partial.is_empty() {
+                    if self.msg_deadline.is_some() {
                         self.partial.clear();
                         self.fragments_seen = 0;
                         self.msg_deadline = None;
@@ -326,7 +326,7 @@ impl WsStream {
             }
             match opcode {
                 0x1 | 0x0 => {
-                    if opcode == 0x1 && !self.partial.is_empty() {
+                    if opcode == 0x1 && self.msg_deadline.is_some() {
                         // a new data frame while a message is still open: the peer broke framing.
                         self.partial.clear();
                     self.fragments_seen = 0;
@@ -336,7 +336,7 @@ impl WsStream {
                             "interleaved data frame inside a fragmented message",
                         ));
                     }
-                    if opcode == 0x0 && self.partial.is_empty() {
+                    if opcode == 0x0 && self.msg_deadline.is_none() {
                         // A continuation frame with nothing to continue is a framing violation
                         // (RFC 6455 §5.4) whether or not FIN is set — a lone FIN+continuation
                         // would otherwise be returned as a complete message assembled out of
@@ -379,7 +379,7 @@ impl WsStream {
                     // onto a message the peer considers finished. Outside a fragmented message a
                     // binary frame is simply not text: obs sends none, and guessing at an
                     // encoding would be worse than ignoring it.
-                    if !self.partial.is_empty() {
+                    if self.msg_deadline.is_some() {
                         self.partial.clear();
                     self.fragments_seen = 0;
                     self.msg_deadline = None;
@@ -841,5 +841,25 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_millis(500), "stalled frame hung poll: {:?}", start.elapsed());
         drop(srv);
+    }
+
+    #[test]
+    fn empty_first_fragment_tracks_fragmentation_state() {
+        // Valid: empty FIN=0 text fragment followed by FIN=1 continuation.
+        let (mut ws, mut srv) = ws_pair();
+        srv.write_all(&server_frame(false, 0x1, b"")).unwrap();
+        srv.write_all(&server_frame(true, 0x0, b"hello")).unwrap();
+        assert!(matches!(ws.poll(IDLE).unwrap(), WsIn::Text(t) if t == "hello"));
+
+        // Invalid: empty FIN=0 text fragment followed by interleaved text or binary frame.
+        for bad_op in [0x1u8, 0x2u8] {
+            let (mut ws, mut srv) = ws_pair();
+            srv.write_all(&server_frame(false, 0x1, b"")).unwrap();
+            srv.write_all(&server_frame(true, bad_op, b"oops")).unwrap();
+            assert!(
+                ws.poll(IDLE).is_err(),
+                "interleaved opcode {bad_op:#x} after empty first fragment must error"
+            );
+        }
     }
 }

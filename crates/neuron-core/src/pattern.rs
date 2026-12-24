@@ -4923,6 +4923,7 @@ impl Compositor {
                     }
                 }
             } else {
+                let strictly_sorted = layer.region.windows(2).all(|w| w[0] < w[1]);
                 if layer.duck {
                     scratch.region_mask.clear();
                     scratch.region_mask.resize(n, false);
@@ -4933,17 +4934,40 @@ impl Compositor {
                     }
                     let mask = &scratch.region_mask;
                     crate::effects::duck_weights(px, |i| mask[i], rows as usize, cols as usize, &mut scratch.duck);
+                    if strictly_sorted {
+                        for &idx in &layer.region {
+                            let i = idx as usize;
+                            if i < n {
+                                let under = crate::effects::duck_px(out[i], scratch.duck[i], layer.opacity);
+                                out[i] = crate::effects::blend_px_opacity(under, px[i], layer.blend, layer.opacity);
+                            }
+                        }
+                    } else {
+                        for (i, &on) in scratch.region_mask.iter().enumerate() {
+                            if on {
+                                let under = crate::effects::duck_px(out[i], scratch.duck[i], layer.opacity);
+                                out[i] = crate::effects::blend_px_opacity(under, px[i], layer.blend, layer.opacity);
+                            }
+                        }
+                    }
+                } else if strictly_sorted {
                     for &idx in &layer.region {
                         let i = idx as usize;
                         if i < n {
-                            let under = crate::effects::duck_px(out[i], scratch.duck[i], layer.opacity);
-                            out[i] = crate::effects::blend_px_opacity(under, px[i], layer.blend, layer.opacity);
+                            out[i] = crate::effects::blend_px_opacity(out[i], px[i], layer.blend, layer.opacity);
                         }
                     }
                 } else {
+                    // Deduplicate direct `pub region` mutations so no pixel blends more than once.
+                    scratch.region_mask.clear();
+                    scratch.region_mask.resize(n, false);
                     for &idx in &layer.region {
-                        let i = idx as usize;
-                        if i < n {
+                        if let Some(slot) = scratch.region_mask.get_mut(idx as usize) {
+                            *slot = true;
+                        }
+                    }
+                    for (i, &on) in scratch.region_mask.iter().enumerate() {
+                        if on {
                             out[i] = crate::effects::blend_px_opacity(out[i], px[i], layer.blend, layer.opacity);
                         }
                     }
@@ -7290,5 +7314,25 @@ mod render_facade_contract_tests {
         assert!((p[0] - peak_after_hit).abs() < 1e-4, "peak must hold during PEAK_HOLD_SECS");
         step_audio_bands(&mut b, &mut p, &mut h, &mut v, &tgt, 0.35, 1.0);
         assert!(p[0] < peak_after_hit && v[0] > 0.0, "peak must accelerate under gravity after hold expires");
+    }
+
+    #[test]
+    fn render_into_blends_duplicate_region_indices_only_once() {
+        let mut comp = Compositor {
+            layers: vec![Layer {
+                pattern: Box::new(Uniform),
+                spectrum: Spectrum::solid(Rgb { r: 40, g: 0, b: 0 }),
+                palette_addressing: PaletteAddressing::Field,
+                region: vec![2, 2, 2],
+                blend: Blend::Add,
+                opacity: 1.0,
+                enabled: true,
+                duck: false,
+            }],
+            definitions: Vec::new(),
+        };
+        let frame = comp.render_at_time(1, 4, Duration::ZERO);
+        assert_eq!(frame[2], Rgb { r: 40, g: 0, b: 0 });
+        assert_eq!(frame[0], Rgb::BLACK);
     }
 }

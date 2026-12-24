@@ -91,12 +91,10 @@ impl HostLock {
 /// the status card reads who's connected without asking the sockets anything.
 type OrgbRoster = Arc<Mutex<HashMap<u64, (crate::arbiter::SourceId, String)>>>;
 
-/// Bound on [`OrgbServer`]'s teardown (see its `Drop`). Derived from the accept loop's
-/// stop-check cadence (nonblocking `accept` polled every ≤50ms) plus a connection thread's
-/// worst case (a 100ms read timeout and — since the write-timeout fix below — a 500ms write
-/// timeout), with margin for the accept thread's own connection-reaping join. Connection
-/// threads race toward exit concurrently with the accept thread, so this is NOT additive across
-/// however many clients are connected.
+/// Bound on [`OrgbServer`]'s teardown (see its `Drop`). The blocking `accept()` loop wakes via
+/// [`wake_blocking_accept`] (loopback self-connect); connection threads race concurrently toward
+/// exit with a 250ms read timeout and 500ms write timeout, with margin for the accept thread to
+/// reap them. This bound is NOT additive across connected clients.
 const ORGB_SERVER_DROP_DEADLINE: Duration = Duration::from_secs(1);
 
 /// Caps per-socket workers and their buffers when local clients connect without speaking.
@@ -249,7 +247,11 @@ fn wake_blocking_accept(addr: SocketAddr) {
         }
         other => other,
     };
-    let _ = TcpStream::connect_timeout(&target, Duration::from_millis(100));
+    for _ in 0..3 {
+        if TcpStream::connect_timeout(&target, Duration::from_millis(100)).is_ok() {
+            break;
+        }
+    }
 }
 
 impl Drop for OrgbServer {
@@ -606,7 +608,7 @@ fn serve_chroma_conn(
                 Value::Text(format!("{} {} -> {}", req.method, req.path, resp.status)),
             );
         }
-        if write_http_response(&mut stream, &resp).is_err() {
+        if write_http_response(&mut stream, &resp).is_err() || should_close_http(resp.status) {
             break 'conn;
         }
         idle_since = Instant::now();
@@ -717,6 +719,10 @@ fn host_is_loopback(host: Option<&str>) -> bool {
     dns_name.eq_ignore_ascii_case("localhost") || dns_name.eq_ignore_ascii_case("chromasdk.io")
 }
 
+fn should_close_http(status: u16) -> bool {
+    matches!(status, 400 | 403 | 413 | 415 | 431)
+}
+
 fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Result<()> {
     let reason = match resp.status {
         400 => "Bad Request",
@@ -728,7 +734,7 @@ fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::
         503 => "Service Unavailable",
         _ => "OK",
     };
-    let conn = if matches!(resp.status, 400 | 403 | 413 | 415 | 431) {
+    let conn = if should_close_http(resp.status) {
         "close"
     } else {
         "keep-alive"
@@ -2544,5 +2550,20 @@ mod tests {
         let wrapped = format!("{{\"s\": {literal}}}");
         let v: serde_json::Value = serde_json::from_str(&wrapped).expect("must be valid JSON");
         assert_eq!(v["s"].as_str(), Some(raw));
+    }
+
+    #[test]
+    fn chroma_http_closes_socket_after_handler_400_response() {
+        let host = Host::spawn().expect("spawn host");
+        let srv = ChromaHttpServer::bind("127.0.0.1:0", host.handle()).expect("bind chroma");
+        let mut client = TcpStream::connect(srv.addr()).expect("connect");
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let req = "POST /razer/chromasdk HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 1\r\n\r\n{";
+        client.write_all(req.as_bytes()).unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).expect("server must close after Connection: close");
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 400 Bad Request\r\n"), "got: {text}");
+        assert!(text.contains("Connection: close\r\n"), "got: {text}");
     }
 }

@@ -1208,8 +1208,9 @@ static HELD: std::sync::Mutex<HeldControls> = std::sync::Mutex::new(Vec::new());
 // Monotonic per-(pid, page, usage) release sequence, bumped inside `note_held` on every exact
 // down -> up transition so polling consumers (e.g. whiteboard strokes) can never miss a rapid
 // release -> move -> re-press that completes between two polling ticks.
-type ReleaseSeqs = Vec<(Option<crate::registry::CanonicalPid>, u16, u16, u64)>;
-static RELEASE_SEQ: std::sync::Mutex<ReleaseSeqs> = std::sync::Mutex::new(Vec::new());
+type ReleaseSeqs = std::collections::BTreeMap<(Option<crate::registry::CanonicalPid>, u16, u16), u64>;
+static RELEASE_SEQ: std::sync::Mutex<ReleaseSeqs> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 static RELEASE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 // Passive observers of the resident pump's already-decoded control stream. Unlike `INJECT`, this
@@ -1366,14 +1367,7 @@ pub(crate) fn note_held(
         let mut r = RELEASE_SEQ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for (rel_pid, page, usage) in released {
             let seq = RELEASE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-            if let Some(entry) = r
-                .iter_mut()
-                .find(|(ep, epage, eusage, _)| *ep == rel_pid && *epage == page && *eusage == usage)
-            {
-                entry.3 = seq;
-            } else {
-                r.push((rel_pid, page, usage, seq));
-            }
+            r.insert((rel_pid, page, usage), seq);
         }
     }
     drop(g);
@@ -1688,11 +1682,11 @@ pub fn control_release_seq(
 ) -> u64 {
     let r = RELEASE_SEQ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     r.iter()
-        .filter(|(src_pid, rel_page, rel_usage, _)| {
-            (pid.is_none() || pid == *src_pid)
-                && usage_matches(page, usage, *rel_page, *rel_usage)
+        .filter(|(&(src_pid, rel_page, rel_usage), _)| {
+            (pid.is_none() || pid == src_pid)
+                && usage_matches(page, usage, rel_page, rel_usage)
         })
-        .map(|&(_, _, _, seq)| seq)
+        .map(|(_, &seq)| seq)
         .max()
         .unwrap_or(0)
 }

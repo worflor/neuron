@@ -48,13 +48,20 @@ impl Service {
         Ok(Self { sender, worker })
     }
 
-    fn drain(self) {
+    fn drain_within(self, timeout: std::time::Duration) -> bool {
         drop(self.sender);
-        let _ = neuron_host::worker::join_bounded(
+        neuron_host::worker::join_bounded(
             self.worker,
-            std::time::Duration::from_secs(2),
+            timeout,
             "neuron-light-metadata",
-        );
+        )
+        .is_some()
+    }
+
+    fn drain(self) {
+        if !self.drain_within(std::time::Duration::from_secs(2)) {
+            eprintln!("neuron: lighting metadata worker did not finish draining within 2s; pending writes may be incomplete");
+        }
     }
 }
 
@@ -193,7 +200,7 @@ mod tests {
                 committed.lock().unwrap().push(sequence);
             })).unwrap();
         }
-        service.drain();
+        assert!(service.drain_within(std::time::Duration::from_secs(15)), "metadata drain timed out");
         assert_eq!(*committed.lock().unwrap(), (0..128).collect::<Vec<_>>());
         assert_eq!(std::fs::read_to_string(path).unwrap(), "127");
     }

@@ -834,7 +834,9 @@ fn grid_to_cells(grid: &[Vec<u32>], surface: &SurfaceInfo) -> Vec<Option<Rgb>> {
         for (r, row) in grid.iter().enumerate() {
             for (c, v) in row.iter().enumerate() {
                 if let Some(idx) = surface.led_at(r, c) {
-                    cells[idx] = Some(bgr(*v));
+                    if idx < cells.len() {
+                        cells[idx] = Some(bgr(*v));
+                    }
                 }
             }
         }

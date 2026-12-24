@@ -621,7 +621,8 @@ impl Prefs {
         p
     }
 
-    /// Persist the prefs back to `app.toml`. Returns a status line.
+    /// Persist the prefs back to `app.toml`. Mutating callers must hold `PREFS_TRANSACTION` so
+    /// concurrent saves cannot overwrite each other or leave `PREFS_CACHE` stale.
     pub fn save(&self) -> Result<(), String> {
         let gen = PREFS_GEN.load(Ordering::Acquire);
         let path = Self::path();
@@ -650,18 +651,26 @@ impl Prefs {
                 let path = Self::path();
                 Mutex::new((path, gen, Arc::new(Prefs::load())))
             });
-            let path = Self::path();
-            let gen = PREFS_GEN.load(Ordering::Acquire);
-            let mut guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.0 != path || guard.1 != gen {
-                let load_gen = PREFS_GEN.load(Ordering::Acquire);
-                let load_path = Self::path();
-                let loaded = Arc::new(Prefs::load());
-                *guard = (load_path, load_gen, Arc::clone(&loaded));
-                loaded
-            } else {
-                Arc::clone(&guard.2)
+            let (path, gen) = {
+                let path = Self::path();
+                let gen = PREFS_GEN.load(Ordering::Acquire);
+                let guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.0 == path && guard.1 == gen {
+                    let cached = Arc::clone(&guard.2);
+                    drop(guard);
+                    return f(&cached);
+                }
+                (path, gen)
+            };
+            // Release PREFS_CACHE while reading from disk so concurrent cached readers never stall.
+            let loaded = Arc::new(Prefs::load());
+            if PREFS_GEN.load(Ordering::Acquire) == gen && Self::path() == path {
+                let mut guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if PREFS_GEN.load(Ordering::Acquire) == gen && (guard.0 != path || guard.1 != gen) {
+                    *guard = (path, gen, Arc::clone(&loaded));
+                }
             }
+            loaded
         };
         f(&snap)
     }

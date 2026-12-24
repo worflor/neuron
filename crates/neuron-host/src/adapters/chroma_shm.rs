@@ -891,6 +891,16 @@ pub fn client_objects() -> impl Iterator<Item = &'static Obj> {
     OBJECTS.iter().filter(|o| o.origin == Origin::ClientCreated)
 }
 
+/// True when an unprivileged tray fails to open/create the optional WYVRN event-ring section
+/// added after the original 14-section Chroma broker (`ERROR_ACCESS_DENIED` = 5,
+/// `ERROR_PRIVILEGE_NOT_HELD` = 1314). Keeping the other 14 sections live lets upgrades keep
+/// Chroma lighting working without a broker restart or spurious UAC prompt.
+#[cfg(any(all(windows, feature = "bridge"), test))]
+fn is_optional_upgrade_section_err(guid: &str, err: &std::io::Error) -> bool {
+    guid == crate::adapters::wyvrn::WYVRN_EVENT_RING_GUID
+        && matches!(err.raw_os_error(), Some(5 | 1314))
+}
+
 /// Every shared-memory section (name + size) we must create, biggest first.
 #[must_use]
 pub fn sections() -> Vec<(&'static str, usize)> {
@@ -1165,7 +1175,15 @@ pub mod server {
                             )
                         };
                         if mapping.is_null() {
-                            return Err(io::Error::last_os_error().into());
+                            let err = io::Error::last_os_error();
+                            if super::is_optional_upgrade_section_err(o.guid, &err) {
+                                eprintln!(
+                                    "neuron-host: WYVRN event ring unavailable ({err}); \
+                                     continuing with Chroma SHM (update/restart neuron-chroma-broker to enable WYVRN)"
+                                );
+                                continue;
+                            }
+                            return Err(err.into());
                         }
                         let view = unsafe {
                             MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size)
@@ -1437,7 +1455,7 @@ pub mod server {
                     if before < seq && dist_before > 1_000_000 {
                         return SlotRead::Torn;
                     }
-                    if dist_before >= RING_SLOT_COUNT_U32 {
+                    if dist_before.saturating_add(1) >= RING_SLOT_COUNT_U32 {
                         return SlotRead::Lapped;
                     }
                     units.clear();
@@ -1593,7 +1611,8 @@ pub mod server {
     /// Under kernel anti-cheat (EAC, Vanguard, BattlEye, Ricochet, ACE), `OpenProcess`
     /// fails with `ERROR_ACCESS_DENIED` on a live protected game while a non-existent
     /// PID fails with `ERROR_INVALID_PARAMETER`, so `ERROR_ACCESS_DENIED` is treated as
-    /// alive rather than spuriously unloading the game.
+    /// alive rather than spuriously unloading the game (trade-off: if an exited game's
+    /// PID is reused by a protected/system process, it remains reported alive until exit).
     pub fn process_alive(pid: u32) -> bool {
         const STILL_ACTIVE: u32 = 259;
         if pid == 0 {
@@ -1964,6 +1983,9 @@ pub mod server {
     /// # Safety
     /// Each `(ptr, size)` must be either `(0, _)` (skipped) or the live mapped view of the named
     /// section with at least the asserted size; `ptr` need not be aligned (`write_unaligned`).
+    /// Note: newest-first slots are updated before the `Release` store to `count` so readers
+    /// never see an uninitialized count, though a concurrent reader can briefly observe a shifted
+    /// slot while a new grant is inserted.
     #[allow(clippy::cast_ptr_alignment)] // guarded by aligned/is_multiple_of(4) and 4-byte-aligned constants (0x200, 0x210, +0x0c)
     unsafe fn write_grants(appreg: (usize, usize), sessinfo: (usize, usize), grants: &[(u32, u32)]) {
         let (ap, ap_size) = appreg;
@@ -3225,5 +3247,26 @@ mod tests {
                 assert_bounded(&b, class);
             }
         }
+    }
+
+    #[test]
+    fn optional_upgrade_section_err_only_skips_wyvrn_ring_on_privilege_errors() {
+        use crate::adapters::wyvrn::WYVRN_EVENT_RING_GUID;
+        assert!(is_optional_upgrade_section_err(
+            WYVRN_EVENT_RING_GUID,
+            &std::io::Error::from_raw_os_error(1314),
+        ));
+        assert!(is_optional_upgrade_section_err(
+            WYVRN_EVENT_RING_GUID,
+            &std::io::Error::from_raw_os_error(5),
+        ));
+        assert!(!is_optional_upgrade_section_err(
+            WYVRN_EVENT_RING_GUID,
+            &std::io::Error::from_raw_os_error(87),
+        ));
+        assert!(!is_optional_upgrade_section_err(
+            APP_REGISTRY,
+            &std::io::Error::from_raw_os_error(1314),
+        ));
     }
 }

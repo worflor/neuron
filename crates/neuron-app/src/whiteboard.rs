@@ -1225,20 +1225,30 @@ pub(crate) fn request_close() {
 fn spawn_session(weak: &slint::Weak<AppWindow>) {
     let weak_body = weak.clone();
     let weak_reopen = weak.clone();
+    let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let entered_body = entered.clone();
     // RELEASE covers completion, panic, AND spawn refusal alike — WB_STATE must never stay
     // claimed with nothing running behind it (that's "the board's key is dead until restart").
+    // If thread spawn itself failed (`!entered`), reset to WB_IDLE instead of recursing on
+    // WB_REOPEN so repeated EAGAIN/resource exhaustion cannot overflow the stack.
     crate::worker::spawn_guarded(
         "neuron-board-session",
         move || {
             crate::flight::pulse_clear(crate::flight::organ::WHITEBOARD);
-            if wb_finish_transition(&WB_STATE) {
+            if !entered.load(std::sync::atomic::Ordering::Acquire) {
+                WB_STATE.store(WB_IDLE, std::sync::atomic::Ordering::SeqCst);
+                crate::flight::trace("wb", "session spawn failed (reset to idle)", 0);
+            } else if wb_finish_transition(&WB_STATE) {
                 crate::flight::trace("wb", "session ended -> honoring queued reopen", 0);
                 spawn_session(&weak_reopen);
             } else {
                 crate::flight::trace("wb", "session ended (key released to weave)", 0);
             }
         },
-        move || session_loop(&weak_body),
+        move || {
+            entered_body.store(true, std::sync::atomic::Ordering::Release);
+            session_loop(&weak_body);
+        },
     );
 }
 
@@ -2808,6 +2818,7 @@ mod imp {
     use std::sync::mpsc::Receiver;
     use std::time::Instant;
     use windows_sys::Win32::Foundation::{POINT, SIZE};
+    use windows_sys::Win32::Graphics::Dwm::DwmFlush;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, GetSystemMetrics, PeekMessageW, SetWindowPos, ShowWindow,
         TranslateMessage, HWND_TOPMOST, MSG, PM_REMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
@@ -3283,6 +3294,8 @@ mod imp {
                             let res = if neuron::action::input_armed() {
                                 if shown {
                                     ShowWindow(hwnd, SW_HIDE);
+                                    // Flush composition so BitBlt does not race DWM and capture overlay ink.
+                                    let _ = DwmFlush();
                                 }
                                 let captured = neuron::screenshot::capture_visible_rect(rect);
                                 if shown {

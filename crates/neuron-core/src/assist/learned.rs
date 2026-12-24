@@ -128,6 +128,9 @@ impl Linear {
 
     fn apply(&self, x: &[f64]) -> Vec<f64> {
         let out = self.bias.len();
+        // Dense layers drop `weight` after panel packing and only support matching `self.inputs`;
+        // the `self.weight` path below serves normalisation layers (`inputs == 0`).
+        debug_assert!(self.inputs == 0 || x.len() == self.inputs, "dense layer input width mismatch");
         if self.inputs == 0 || x.len() != self.inputs {
             if x.is_empty() {
                 return Vec::new();
