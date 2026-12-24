@@ -1004,6 +1004,7 @@ export global State {
     in-out property <string> host-haptics-line: "";
     in-out property <bool> host-haptics-active: false;
     in-out property <bool> host-haptics-available: false;
+    in-out property <bool> host-haptics-wideband: false;
     in-out property <int> host-haptics-profile: 0;       // 0 = balanced, 1 = controlled, 2 = dynamic
     in-out property <float> host-haptics-intensity: 1.0; // 0.0..=1.0 wideband gamut scale
     callback set-host-haptics-profile(int);

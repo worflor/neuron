@@ -872,9 +872,10 @@ pub fn record_layer(layer: &LayerDef, dims: (u8, u8)) -> neuron::stacksense::Tak
 
 fn representative(slug: &str, entry: &mut Cached, hub: &ProcessInputHub, now: Instant, elapsed: Duration) -> Arc<[Rgb]> {
     // Route every FX catalog tile through the real `neuron::pattern` engine under
-    // `ProviderPolicy::Representative` + `enter_representative_time` so catalog previews
-    // never drift from the live engine or bypass stateful/24-band pattern evaluation.
-    let _demo_t = neuron::pattern::enter_representative_time(elapsed.as_secs_f32());
+    // `ProviderPolicy::Representative` (entered by the caller, or entered here for direct callers).
+    let _demo_t = neuron::pattern::representative_time()
+        .is_none()
+        .then(|| neuron::pattern::enter_representative_time(elapsed.as_secs_f32()));
     if slug == "comet" && matches!(entry.producer, Producer::Pending) {
         entry.advance(hub, now.checked_sub(Duration::from_secs(1)).unwrap_or(now));
     }

@@ -1341,7 +1341,7 @@ export component DevicePanel inherits VerticalLayout {
                                 image-fit: contain;
                             }
                         }
-                        if State.selected-morph-finish != "" : Rectangle {
+                        if State.selected-morph-dims != "" || State.selected-spatial-zone-count > 0 : Rectangle {
                             height: 24px;
                             background: Theme.bg-2;
                             Rectangle {
@@ -1355,13 +1355,19 @@ export component DevicePanel inherits VerticalLayout {
                                 padding-right: 10px;
                                 spacing: 10px;
                                 alignment: space-between;
-                                Mono {
+                                if State.selected-morph-finish != "" : Mono {
                                     text: State.selected-morph-finish;
                                     color: State.selected-morph-learned ? Theme.warn : Theme.accent;
                                     font-size: Theme.fs-small;
                                     vertical-alignment: center;
                                 }
-                                Mono {
+                                if State.selected-morph-dims != "" : Mono {
+                                    text: State.selected-morph-dims;
+                                    color: Theme.text-mid;
+                                    font-size: Theme.fs-small;
+                                    vertical-alignment: center;
+                                }
+                                if State.selected-morph-ratios != "" : Mono {
                                     text: State.selected-morph-ratios;
                                     color: Theme.text-dim;
                                     font-size: Theme.fs-small;

@@ -3113,7 +3113,7 @@ fn read_device_state(
         lit_by_lamparray: def.lit_by_lamparray,
         led_rows: def.lighting.as_ref().map_or(0, |l| l.rows),
         led_cols: def.lighting.as_ref().map_or(0, |l| l.cols),
-        spatial_3d: None,
+        spatial_3d: neuron::lamparray::spatial_geometry_for(def.vendor_id, pid),
     };
     // Park this device's host lighting writer for the whole getter sweep —
     // without the gate, streaming frames clobber every getter's pending reply

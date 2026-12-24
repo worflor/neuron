@@ -384,6 +384,12 @@ impl Dialect for LampArrayDialect {
         let roundtrip_ms = start.elapsed().as_millis() as u64 / u64::from(s.array.lamps.max(1));
         let (rows, cols, leds) = place(&s.array, &s.lamps)?;
         let lit = leds.len();
+        cache_spatial_geometry(
+            ctx.vid,
+            ctx.pid,
+            s.lamps.iter().map(|l| (l.position[0], l.position[1], l.position[2])).collect(),
+            (s.array.bounds[0], s.array.bounds[1], s.array.bounds[2]),
+        );
         let def = DeviceDef {
             name: device_name(&ctx.product, s.array.kind, ctx.vid, ctx.pid),
             codename: format!("auto-{:04x}", ctx.pid),
@@ -680,3 +686,32 @@ impl crate::facet::CapabilityBackend for LampArrayBackend {
 #[cfg(test)]
 #[path = "lamparray_tests.rs"]
 mod tests;
+
+type Spatial3dRecord = (Vec<(i32, i32, i32)>, (i32, i32, i32));
+
+fn spatial_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(u16, u16), Spatial3dRecord>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(u16, u16), Spatial3dRecord>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn cache_spatial_geometry(vid: u16, pid: u16, positions_um: Vec<(i32, i32, i32)>, bounds_um: (i32, i32, i32)) {
+    if positions_um.is_empty() || (bounds_um.0 <= 0 && bounds_um.1 <= 0) {
+        return;
+    }
+    let mut map = spatial_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.insert((vid, pid), (positions_um, bounds_um));
+}
+
+/// Retrieve cached HUTRR 84 Spatial3D lamp positions and micrometer bounds captured during
+/// LampArray probe without issuing extra HID round-trips per UI scan.
+#[must_use]
+pub fn spatial_geometry_for(vid: u16, pid: u16) -> Option<(Vec<(i32, i32, i32)>, (i32, i32, i32))> {
+    spatial_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(vid, pid))
+        .cloned()
+}

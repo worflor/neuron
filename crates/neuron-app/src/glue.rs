@@ -8644,17 +8644,24 @@ fn refresh_selected_device_visual(app: &AppWindow, row: Option<&DeviceRow>) {
     let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, W, H);
     st.set_selected_device_visual(slint::Image::from_rgba8_premultiplied(buf));
     st.set_selected_device_visual_ready(true);
-    st.set_selected_morph_finish(dna.finish.label().into());
-    st.set_selected_morph_dims(
+    st.set_selected_morph_finish(if dna.dims_measured && dna.mass_measured {
+        dna.finish.label().into()
+    } else {
+        "".into()
+    });
+    st.set_selected_morph_dims(if dna.dims_measured {
         spec.dims_mm
             .map(|[w, d, h]| format!("{w:.1} × {d:.1} × {h:.1} mm"))
             .unwrap_or_default()
-            .into(),
-    );
-    st.set_selected_morph_ratios(
-        format!("W/D {:.2} · H/D {:.2} · {:.1}° cant", dna.alpha_w, dna.alpha_h, dna.cant_deg)
-            .into(),
-    );
+            .into()
+    } else {
+        "".into()
+    });
+    st.set_selected_morph_ratios(if dna.dims_measured {
+        format!("W/D {:.2} · H/D {:.2} · {:.1}° cant", dna.alpha_w, dna.alpha_h, dna.cant_deg).into()
+    } else {
+        "".into()
+    });
     st.set_selected_spatial_zone_count(i32::try_from(spec.sparse_leds.len()).unwrap_or(i32::MAX));
     st.set_selected_morph_learned(spec.learned);
 }
@@ -13320,7 +13327,9 @@ pub fn refresh_host_status(app: &AppWindow) {
     if !s.wyvrn.gamepad_sinks.is_empty() {
         haptic_parts.push(format!("gamepad: {}", s.wyvrn.gamepad_sinks.join(", ")));
     }
-    let haptics_available = !s.wyvrn.wideband_sinks.is_empty() || !s.wyvrn.gamepad_sinks.is_empty();
+    let haptics_wideband = !s.wyvrn.wideband_sinks.is_empty();
+    let haptics_available = haptics_wideband || !s.wyvrn.gamepad_sinks.is_empty();
+    st.set_host_haptics_wideband(haptics_wideband);
     st.set_host_haptics_available(haptics_available);
     st.set_host_haptics_active(s.wyvrn.haptic_active);
     st.set_host_haptics_line(haptic_parts.join(" · ").into());

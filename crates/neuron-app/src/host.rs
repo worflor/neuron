@@ -2030,7 +2030,10 @@ pub fn test_haptics_pulse() -> String {
     if !wb.is_empty() {
         if neuron::sensa::sensa_writes_enabled() {
             let gen = SENSA_TEST_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            let gain = haptics_intensity().max(0.15);
+            let gain = haptics_intensity();
+            if gain <= 0.005 {
+                return "wideband intensity is 0% (muted)".into();
+            }
             let pulse = neuron::haptics::WidebandHaptic {
                 amplitude: (0.45 * gain).clamp(0.0, 1.0),
                 frequency_hz: match active_wideband_profile() {

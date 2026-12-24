@@ -128,6 +128,10 @@ pub struct MorphologyDna {
     pub cant_deg: f32,
     pub ergo_asymmetry: f32,
     pub finish: MaterialFinish,
+    /// True iff `dims_mm` came from real measured/spec hardware bounds (never defaulted).
+    pub dims_measured: bool,
+    /// True iff `mass_g` came from real measured/spec mass (never defaulted).
+    pub mass_measured: bool,
 }
 
 /// Pure hardware-metadata input to the procedural shader codec.
@@ -296,11 +300,15 @@ pub fn compute_morphology(spec: &HardwareVisualSpec) -> MorphologyDna {
         VisualKind::Generic => [140.0, 110.0, 32.0],
     };
 
+    let dims_measured = spec
+        .dims_mm
+        .is_some_and(|raw| raw[0].is_finite() && raw[0] > 1.0 && raw[1].is_finite() && raw[1] > 1.0 && raw[2].is_finite() && raw[2] > 1.0);
     let raw = spec.dims_mm.unwrap_or(default_dims);
     let w = if raw[0].is_finite() && raw[0] > 1.0 { raw[0] } else { default_dims[0] };
     let d = if raw[1].is_finite() && raw[1] > 1.0 { raw[1] } else { default_dims[1] };
     let h = if raw[2].is_finite() && raw[2] > 1.0 { raw[2] } else { default_dims[2] };
 
+    let mass_measured = spec.mass_g.is_some_and(|m| m.is_finite() && m > 0.0);
     let mass_g = spec
         .mass_g
         .filter(|m| m.is_finite() && *m > 0.0)
@@ -341,15 +349,17 @@ pub fn compute_morphology(spec: &HardwareVisualSpec) -> MorphologyDna {
         cant_deg,
         ergo_asymmetry,
         finish,
+        dims_measured,
+        mass_measured,
     }
 }
 
 // ── Theme palette constants (mirrors ui/theme.slint) ─────────────────────────
 const BG_VOID: [f32; 3] = [4.0 / 255.0, 5.0 / 255.0, 6.0 / 255.0];
-const CHASSIS_BASE: [f32; 3] = [11.0 / 255.0, 13.0 / 255.0, 16.0 / 255.0];
-const CHASSIS_HI: [f32; 3] = [28.0 / 255.0, 32.0 / 255.0, 39.0 / 255.0];
+const CHASSIS_BASE: [f32; 3] = [16.0 / 255.0, 19.0 / 255.0, 24.0 / 255.0];
+const CHASSIS_HI: [f32; 3] = [56.0 / 255.0, 64.0 / 255.0, 76.0 / 255.0];
 const WELL_DARK: [f32; 3] = [7.0 / 255.0, 8.0 / 255.0, 10.0 / 255.0];
-const LINE_EDGE: [f32; 3] = [44.0 / 255.0, 50.0 / 255.0, 60.0 / 255.0];
+const LINE_EDGE: [f32; 3] = [66.0 / 255.0, 75.0 / 255.0, 90.0 / 255.0];
 const LINE_SOFT: [f32; 3] = [24.0 / 255.0, 27.0 / 255.0, 33.0 / 255.0];
 const TICK_FAINT: [f32; 3] = [53.0 / 255.0, 59.0 / 255.0, 68.0 / 255.0];
 const WARN_AMBER: [f32; 3] = [242.0 / 255.0, 179.0 / 255.0, 74.0 / 255.0];
@@ -495,38 +505,48 @@ where
     let d = d_fn(px, py);
     let inside = 1.0 - smoothstep(-aa, aa, d);
     if inside <= 0.001 {
-        return (d, BG_VOID, 0.0);
+        // Soft grounded contact shadow outside the silhouette
+        let sh = if d > 0.0 && d < 0.14 { (1.0 - d / 0.14).powf(2.2) * 0.55 } else { 0.0 };
+        return (d, [BG_VOID[0] * (1.0 - sh), BG_VOID[1] * (1.0 - sh), BG_VOID[2] * (1.0 - sh)], 0.0);
     }
 
-    let eps = aa * 1.4;
+    let dna = compute_morphology(spec);
+    let eps = aa * 1.35;
     let h0 = smoothstep(0.0, bevel, -d);
     let hx = smoothstep(0.0, bevel, -d_fn(px + eps, py));
     let hy = smoothstep(0.0, bevel, -d_fn(px, py + eps));
     let gx = (hx - h0) / eps;
     let gy = (hy - h0) / eps;
-    let nz = 1.85;
+    let nz = 1.55;
     let inv_len = 1.0 / (gx * gx + gy * gy + nz * nz).sqrt();
     let nx = -gx * inv_len;
     let ny = -gy * inv_len;
     let nzf = nz * inv_len;
 
-    let ndotl = clamp01(nx * -0.48 + ny * -0.72 + nzf * 0.50);
-    let spec_rim = clamp01(nx * -0.42 + ny * -0.68 + nzf * 0.60).powf(6.0) * (1.0 - h0 * 0.72);
-    let grad = clamp01(0.52 - py * 0.25);
+    let (spec_pow, grain) = match dna.finish {
+        MaterialFinish::CncAlSteel => (11.0f32, ((py * 240.0).sin() * 0.025)),
+        MaterialFinish::MagUltralight => (3.8f32, (((px * 190.0).sin() * (py * 190.0).cos()) * 0.018)),
+        MaterialFinish::BeadBlastPbt => (6.5f32, (((px * 140.0).sin() * (py * 140.0).cos()) * 0.012)),
+    };
+    let ndotl = clamp01(nx * -0.52 + ny * -0.70 + nzf * 0.48);
+    let spec_rim = clamp01(nx * -0.44 + ny * -0.68 + nzf * 0.58).powf(spec_pow) * (1.0 - h0 * 0.65);
+    let grad = clamp01(0.55 - py * 0.28 + grain);
 
-    let mut col = mix3(CHASSIS_BASE, CHASSIS_HI, ndotl * 0.58 + grad * 0.18 + spec_rim * 0.65);
+    let mut col = mix3(CHASSIS_BASE, CHASSIS_HI, clamp01(ndotl * 0.56 + grad * 0.22 + spec_rim * 0.72));
 
+    // Directional key-lit top-left chamfer rim vs cool recessed bottom-right shadow rim
     let rim_band = 1.0 - smoothstep(0.0, aa * 1.45, d.abs());
+    let key_bias = clamp01(0.5 + (nx * -0.55 + ny * -0.75) * 0.65);
     let edge_col = if spec.learned {
         let angle = py.atan2(px);
-        let dash = if (angle * 14.0).sin() > 0.0 { 0.62 } else { 0.16 };
+        let dash = if (angle * 14.0).sin() > 0.0 { 0.68 } else { 0.18 };
         mix3(LINE_EDGE, WARN_AMBER, dash)
     } else if !spec.connected {
         LINE_SOFT
     } else {
-        LINE_EDGE
+        mix3(LINE_SOFT, LINE_EDGE, 0.35 + key_bias * 0.65)
     };
-    col = mix3(col, edge_col, rim_band * 0.9);
+    col = mix3(col, edge_col, rim_band * 0.92);
     (d, col, inside)
 }
 
@@ -1197,21 +1217,30 @@ fn eval_mic(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] {
     if inside <= 0.001 {
         return col;
     }
-    if py < 0.05 && py > -0.46 && px.abs() < 0.18 {
-        let louver = ((py * 78.0).sin() * 0.5 + 0.5).powf(3.0);
-        col = mix3(col, WELL_DARK, louver * 0.55);
+    // Cylindrical depth wrap across condenser body
+    let cyl_z = (1.0 - (px / 0.24).clamp(-1.0, 1.0).powi(2)).max(0.0).sqrt();
+    col = mix3(WELL_DARK, col, 0.45 + cyl_z * 0.55);
+    if py < 0.05 && py > -0.46 && px.abs() < 0.19 {
+        let arc_y = py + (1.0 - cyl_z) * 0.028;
+        let louver = ((arc_y * 78.0).sin() * 0.5 + 0.5).powf(3.0);
+        col = mix3(col, WELL_DARK, louver * 0.58);
     }
-    let ring = (py - 0.18).abs();
+    // Live audio level gain halo + mute status ring (wired from spec.audio_level & spec.muted)
+    let ring_y = 0.18 + (1.0 - cyl_z) * 0.022;
+    let ring = (py - ring_y).abs();
     let ring_a = 1.0 - smoothstep(0.0, 0.024, ring);
     if ring_a > 0.01 {
-        let led = if spec.cap_light {
+        let gain_boost = if spec.audio_level >= 0.0 { 0.45 + clamp01(spec.audio_level) * 0.75 } else { 0.85 };
+        let led = if spec.muted {
+            WARN_AMBER
+        } else if spec.cap_light {
             sample_led(spec, 0, 0, 1, 1)
         } else if spec.connected {
-            [accent_f[0] * 0.45, accent_f[1] * 0.45, accent_f[2] * 0.45]
+            [accent_f[0] * 0.55, accent_f[1] * 0.55, accent_f[2] * 0.55]
         } else {
             LINE_SOFT
         };
-        col = add3(col, led, ring_a * 0.85);
+        col = add3(col, led, ring_a * gain_boost);
     }
     col
 }
@@ -1220,14 +1249,11 @@ fn eval_mic(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] {
 fn eval_headset(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] {
     let accent_f = accent_rgb(spec);
     let headset_sdf = |x: f32, y: f32| -> f32 {
-        let band = if y < 0.12 {
-            sd_circle(x, y - 0.04, 0.56).abs() - 0.042
-        } else {
-            1.0
-        };
+        let band_raw = sd_circle(x, y - 0.04, 0.56).abs() - 0.042;
+        let band = band_raw.max(y - 0.14);
         let cup_l = sd_rounded_box(x + 0.54, y - 0.24, 0.145, 0.27, 0.12);
         let cup_r = sd_rounded_box(x - 0.54, y - 0.24, 0.145, 0.27, 0.12);
-        band.min(cup_l).min(cup_r)
+        smin(band, cup_l.min(cup_r), 0.05)
     };
     let (_d_body, mut col, inside) = shade_chassis(px, py, aa, 0.10, spec, headset_sdf);
 
@@ -1348,7 +1374,7 @@ pub fn render_rgba(spec: &HardwareVisualSpec, width: u32, height: u32) -> Vec<u8
     }
     let mut out = vec![0u8; w * h * 4];
     let aspect = w as f32 / h as f32;
-    let aa = 2.2 / (h as f32).max(1.0);
+    let aa = 1.25 / (h as f32).max(1.0);
     let accent_f = accent_rgb(spec);
 
     for y in 0..h {

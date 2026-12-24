@@ -2284,13 +2284,13 @@ export component LightingPanel inherits VerticalLayout {
                         }
                     }
                 }
-                HorizontalLayout {
+                if State.host-haptics-wideband : HorizontalLayout {
                     spacing: 6px;
                     padding-left: 18px;
                     for p[i] in ["balanced", "controlled", "dynamic"] : Button {
                         text: p;
                         primary: State.host-haptics-profile == i;
-                        enabled: !State.writes-paused && State.host-haptics-available;
+                        enabled: !State.writes-paused && State.host-haptics-wideband;
                         clicked => {
                             State.host-haptics-profile = i;
                             State.set-host-haptics-profile(i);
@@ -2311,7 +2311,7 @@ export component LightingPanel inherits VerticalLayout {
                         step: 5;
                         wheel: false;
                         value: Math.round(State.host-haptics-intensity * 100);
-                        enabled: !State.writes-paused && State.host-haptics-available;
+                        enabled: !State.writes-paused && State.host-haptics-wideband;
                         changed(v) => {
                             State.host-haptics-intensity = v / 100.0;
                             State.set-host-haptics-intensity(v / 100.0);
