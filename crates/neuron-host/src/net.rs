@@ -302,7 +302,7 @@ fn accept_loop(
                 // server doesn't accumulate handles.
                 conns.retain(|t| !t.is_finished());
             }
-            Err(e) if e.kind() == ErrorKind::Interrupted => {},
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50));
             }
@@ -347,7 +347,7 @@ fn serve_conn(
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut buf = [0u8; 4096];
         loop {
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Acquire) {
                 break;
             }
             match stream.read(&mut buf) {
@@ -513,15 +513,26 @@ fn chroma_accept_loop(
                 }
                 conns.retain(|t| !t.is_finished());
             }
-            Err(e) if e.kind() == ErrorKind::Interrupted => {},
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50));
             }
             Err(_) => thread::sleep(Duration::from_millis(50)),
         }
     }
-    for t in conns {
-        let _ = t.join();
+    let drain_budget = CHROMA_SERVER_DROP_DEADLINE.saturating_sub(Duration::from_millis(150));
+    let deadline = Instant::now() + drain_budget;
+    let total = conns.len();
+    for (idx, t) in conns.into_iter().enumerate() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            eprintln!(
+                "neuron-host: chroma shutdown budget elapsed; detaching {} remaining connection(s)",
+                total - idx
+            );
+            break;
+        }
+        crate::worker::join_bounded(t, rem, "neuron-chroma-conn");
     }
 }
 
@@ -547,7 +558,7 @@ fn serve_chroma_conn(
     'conn: loop {
         // Read until a full header block is buffered.
         let (req, consumed) = loop {
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Acquire) {
                 return;
             }
             let now = Instant::now();
@@ -566,6 +577,12 @@ fn serve_chroma_conn(
             match stream.read(&mut chunk) {
                 Ok(0) => return, // EOF between requests: normal
                 Ok(n) => {
+                    const MAX_TOTAL_BUF: usize = 2 * ((16 << 10) + (1 << 20));
+                    if buf.len().saturating_add(n) > MAX_TOTAL_BUF {
+                        let resp = HttpResponse { status: 413, body: r#"{"result":413}"#.to_string() };
+                        let _ = write_http_response(&mut stream, &resp);
+                        return;
+                    }
                     buf.extend_from_slice(&chunk[..n]);
                     partial_since.get_or_insert_with(Instant::now);
                 }
@@ -658,7 +675,7 @@ fn parse_http_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, u16> {
     }
     let content_length = content_length.unwrap_or(0);
     if content_length > (1 << 20) {
-        return Err(BAD_REQUEST);
+        return Err(413);
     }
     let total = header_end + content_length;
     if buf.len() < total {
@@ -685,8 +702,13 @@ fn host_is_loopback(host: Option<&str>) -> bool {
             return false;
         }
         inner
+    } else if let Some((name, port)) = host.rsplit_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+            return false;
+        }
+        name
     } else {
-        host.rsplit_once(':').map_or(host, |(name, _)| name)
+        host
     };
     if name == "127.0.0.1" || name == "::1" {
         return true;
@@ -700,12 +722,19 @@ fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "OK",
     };
+    let conn = if matches!(resp.status, 400 | 403 | 413 | 415 | 431) {
+        "close"
+    } else {
+        "keep-alive"
+    };
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
         resp.status,
         reason,
         resp.body.len()
@@ -843,7 +872,7 @@ impl ObsConnection {
 
 impl Drop for ObsConnection {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
             crate::worker::join_bounded(t, OBS_CONNECTION_DROP_DEADLINE, "neuron-obs");
         }
@@ -864,7 +893,7 @@ fn obs_run(
     connected: &AtomicBool,
 ) {
     let mut backoff = Duration::from_millis(500);
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         // "127.0.0.1:4455" -> host header "127.0.0.1".
         let host_hdr = addr.split(':').next().unwrap_or("localhost");
         if let Ok(ws) = WsStream::connect(addr, host_hdr, "/") {
@@ -892,7 +921,7 @@ fn obs_session(
 ) {
     let mut client = ObsClient::new(password);
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             return;
         }
         // Drain outbound commands (only once identified — before that OBS
@@ -1204,7 +1233,7 @@ impl OrgbClientConn {
     /// this client's surface ownership immediately so removed surfaces disappear right away.
     /// Keeps the write half open until the worker finishes `teardown_active`.
     pub fn begin_stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(stream) = self
             .active_stream
             .lock()
@@ -1243,7 +1272,7 @@ impl OrgbClientConn {
 
 impl Drop for OrgbClientConn {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(stream) = self
             .active_stream
             .lock()
@@ -1323,7 +1352,7 @@ fn resolve_addrs_interruptible(
     }
     let deadline = Instant::now() + ORGB_DNS_TIMEOUT;
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             return Err("stopped".to_string());
         }
         match rx.recv_timeout(Duration::from_millis(25)) {
@@ -1352,7 +1381,7 @@ fn connect_nonblocking_self_guarded(
     let mut saw_blocked = false;
     let mut last_err = String::from("connection failed");
     for sa in addrs.into_iter().take(ORGB_MAX_DNS_CANDIDATES) {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             return Err("stopped".to_string());
         }
         if self_slot
@@ -1401,7 +1430,7 @@ fn read_packet_step(
 ) -> std::io::Result<Option<(u32, u32, Vec<u8>)>> {
     let mut tmp = [0u8; 4096];
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             return Ok(None);
         }
         if let Some(dl) = deadline {
@@ -1449,7 +1478,7 @@ fn read_packet_step(
                 rx_buf.extend_from_slice(&tmp[..n]);
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                if deadline.is_none() || stop.load(Ordering::Relaxed) {
+                if deadline.is_none() || stop.load(Ordering::Acquire) {
                     return Ok(None);
                 }
                 if let Some(dl) = deadline {
@@ -1614,7 +1643,7 @@ fn enumerate_and_reconcile(
             if restart {
                 break;
             }
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Acquire) {
                 return Err(std::io::Error::new(ErrorKind::Interrupted, "stopped"));
             }
             stream.write_all(&encode_controller_data(idx, ver))?;
@@ -1761,14 +1790,14 @@ fn orgb_client_run(
     let mut skip_ver_probe_once = false;
     let mut next_gen: u64 = 1;
 
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         let mut stream = match connect_nonblocking_self_guarded(addr, &self_addr, stop) {
             Ok(s) => s,
             Err(reason) => {
                 set_err(last_error, &reason);
                 connected.store(false, Ordering::Relaxed);
                 device_count.store(0, Ordering::Relaxed);
-                if stop.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Acquire) {
                     break;
                 }
                 let wait = if reason.starts_with("blocked:") {
@@ -1827,7 +1856,7 @@ fn orgb_client_run(
                     skip_ver_probe_once = true;
                     *stream_slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
                     set_err(last_error, &e.to_string());
-                    if stop.load(Ordering::Relaxed) {
+                    if stop.load(Ordering::Acquire) {
                         break;
                     }
                     sleep_interruptible(Duration::from_millis(25), stop);
@@ -1884,7 +1913,7 @@ fn orgb_client_run(
                 connected.store(false, Ordering::Relaxed);
                 device_count.store(0, Ordering::Relaxed);
                 set_err(last_error, &e.to_string());
-                if !stop.load(Ordering::Relaxed) {
+                if !stop.load(Ordering::Acquire) {
                     sleep_interruptible(backoff, stop);
                     backoff = (backoff * 2).min(Duration::from_secs(5));
                 }
@@ -1896,7 +1925,7 @@ fn orgb_client_run(
         let mut resync_needed = false;
         let mut stream_failed = false;
         let mut batch: BTreeMap<u32, (u64, Vec<Rgb>)> = BTreeMap::new();
-        while !stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Acquire) {
             let mut failed = false;
             for _ in 0..ORGB_MAX_PACKETS_PER_TICK {
                 match read_packet_step(&mut stream, &mut rx_buf, stop, None) {
@@ -1909,14 +1938,14 @@ fn orgb_client_run(
                     Err(e) => {
                         set_err(last_error, &e.to_string());
                         failed = true;
-                        if !stop.load(Ordering::Relaxed) {
+                        if !stop.load(Ordering::Acquire) {
                             stream_failed = true;
                         }
                         break;
                     }
                 }
             }
-            if failed || stop.load(Ordering::Relaxed) {
+            if failed || stop.load(Ordering::Acquire) {
                 break;
             }
 
@@ -2052,7 +2081,7 @@ fn orgb_client_run(
         *stream_slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
         connected.store(false, Ordering::Relaxed);
         device_count.store(0, Ordering::Relaxed);
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             break;
         }
         sleep_interruptible(backoff, stop);
@@ -2063,7 +2092,7 @@ fn orgb_client_run(
 fn sleep_interruptible(total: Duration, stop: &AtomicBool) {
     let step = Duration::from_millis(100);
     let mut left = total;
-    while left > Duration::ZERO && !stop.load(Ordering::Relaxed) {
+    while left > Duration::ZERO && !stop.load(Ordering::Acquire) {
         let nap = step.min(left);
         thread::sleep(nap);
         left = left.saturating_sub(nap);

@@ -43,6 +43,8 @@
 //!   maximally wrong for such clients. We also accept paths with or without
 //!   the `/razer` prefix.
 
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -258,7 +260,7 @@ impl ChromaServer {
         }
         let title = title.to_string();
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.wrapping_add(1);
         let owner = host.next_source();
         // Name the source NOW — the GUI's ownership truth reads "Overwatch is
         // painting this board", not "another app".
@@ -283,7 +285,10 @@ impl ChromaServer {
                 "result": rz::SUCCESS,
                 "sessionid": id,
                 "session": id,
-                "uri": format!("http://localhost:54235/razer/chromasdk/sess/{id}"),
+                "uri": format!(
+                    "http://{}/razer/chromasdk/sess/{id}",
+                    req.host.as_deref().unwrap_or("localhost:54235")
+                ),
             }),
         )
     }
@@ -663,21 +668,27 @@ impl Default for ChromaServer {
 }
 
 fn device_kind(device: &str) -> Option<SurfaceKind> {
-    Some(match device {
-        "keyboard" => SurfaceKind::Keyboard,
-        "mouse" => SurfaceKind::Mouse,
-        "mousepad" => SurfaceKind::Mousepad,
-        "headset" => SurfaceKind::Headset,
-        "keypad" => SurfaceKind::Keypad,
-        "chromalink" => SurfaceKind::Generic,
-        _ => return None,
+    Some(if device.eq_ignore_ascii_case("keyboard") {
+        SurfaceKind::Keyboard
+    } else if device.eq_ignore_ascii_case("mouse") {
+        SurfaceKind::Mouse
+    } else if device.eq_ignore_ascii_case("mousepad") {
+        SurfaceKind::Mousepad
+    } else if device.eq_ignore_ascii_case("headset") {
+        SurfaceKind::Headset
+    } else if device.eq_ignore_ascii_case("keypad") {
+        SurfaceKind::Keypad
+    } else if device.eq_ignore_ascii_case("chromalink") {
+        SurfaceKind::Generic
+    } else {
+        return None;
     })
 }
 
 fn surfaces_for(host: &mut dyn HostApi, device: &str) -> Option<Vec<SurfaceInfo>> {
     let kind = device_kind(device)?;
     let mut surfaces: Vec<SurfaceInfo> = host.surfaces().into_iter().filter(|s| s.kind == kind).collect();
-    if device == "chromalink" {
+    if device.eq_ignore_ascii_case("chromalink") {
         surfaces.truncate(1);
     }
     (!surfaces.is_empty()).then_some(surfaces)
@@ -700,10 +711,28 @@ fn parse_effect(v: &serde_json::Value) -> Option<Action> {
             Some(Action::Paint(Paint::Fill(bgr(color))))
         }
         "CHROMA_CUSTOM" | "CHROMA_CUSTOM2" | "CHROMA_CUSTOM_KEY" => {
-            let grid = v
+            let mut grid = v
                 .get("param")
                 .and_then(parse_grid)
                 .or_else(|| v.pointer("/param/color").and_then(parse_grid))?;
+            // Honor `/param/key` overlays in CHROMA_CUSTOM_KEY and keyboard CHROMA_CUSTOM2:
+            // cells with the SDK's 0x01000000 key-color flag override the base color grid.
+            if matches!(effect, "CHROMA_CUSTOM_KEY" | "CHROMA_CUSTOM2") {
+                if let Some(key_grid) = v.pointer("/param/key").and_then(parse_grid) {
+                    const KEY_FLAG: u32 = 0x0100_0000;
+                    for (r, krow) in key_grid.iter().enumerate() {
+                        if let Some(crow) = grid.get_mut(r) {
+                            for (c, &kval) in krow.iter().enumerate() {
+                                if (kval & KEY_FLAG) != 0 {
+                                    if let Some(slot) = crow.get_mut(c) {
+                                        *slot = kval & 0x00FF_FFFF;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Some(Action::Paint(Paint::Grid(grid)))
         }
         // Firmware-side effect names (WAVE/BREATHING/…) are not part of the
@@ -794,8 +823,14 @@ fn grid_cell(c: &serde_json::Value) -> Option<u32> {
 /// layers show through per-LED. Bounds-guarded so a mis-declared `SurfaceInfo`
 /// (leds < rows*cols) degrades instead of panicking.
 fn grid_to_cells(grid: &[Vec<u32>], surface: &SurfaceInfo) -> Vec<Option<Rgb>> {
+    let src_rows = grid.len();
+    let src_cols = grid.iter().map(Vec::len).max().unwrap_or(0);
+    if src_rows == 0 || src_cols == 0 || surface.leds == 0 {
+        return vec![None; surface.leds];
+    }
+    let (dst_rows, dst_cols) = surface.grid.map_or((1, surface.leds), |g| (g.rows, g.cols));
     let mut cells = vec![None; surface.leds];
-    if surface.grid.is_some() {
+    if surface.grid.is_some() && src_rows >= dst_rows && src_cols >= dst_cols {
         for (r, row) in grid.iter().enumerate() {
             for (c, v) in row.iter().enumerate() {
                 if let Some(idx) = surface.led_at(r, c) {
@@ -803,9 +838,40 @@ fn grid_to_cells(grid: &[Vec<u32>], surface: &SurfaceInfo) -> Vec<Option<Rgb>> {
                 }
             }
         }
+        return cells;
+    }
+    // Topology-aware projection (shared with WYVRN): handles 8x24 -> 6x22, TKL/60%,
+    // mice, and 1D strips/mousepads without silently dropping rows or flashes.
+    let mut src_flat = vec![Rgb(0, 0, 0); src_rows * src_cols];
+    for (r, row) in grid.iter().enumerate() {
+        for (c, v) in row.iter().enumerate().take(src_cols) {
+            src_flat[r * src_cols + c] = bgr(*v);
+        }
+    }
+    let mut projected = Vec::new();
+    crate::adapters::wyvrn_chroma::project_grid_into(
+        &src_flat,
+        src_rows,
+        src_cols,
+        dst_rows,
+        dst_cols,
+        &mut projected,
+    );
+    if surface.grid.is_some() {
+        for r in 0..dst_rows {
+            for c in 0..dst_cols {
+                if let Some(idx) = surface.led_at(r, c) {
+                    if let Some(&rgb) = projected.get(r * dst_cols + c) {
+                        if idx < cells.len() {
+                            cells[idx] = Some(rgb);
+                        }
+                    }
+                }
+            }
+        }
     } else {
-        for (i, v) in grid.iter().flatten().enumerate().take(surface.leds) {
-            cells[i] = Some(bgr(*v));
+        for (dst, &rgb) in cells.iter_mut().zip(projected.iter()) {
+            *dst = Some(rgb);
         }
     }
     cells
@@ -1204,6 +1270,49 @@ mod tests {
         assert_eq!(v["result"].as_i64(), Some(rz::SUCCESS), "object-shaped CUSTOM2 must work");
         // 8x24 source cropped onto the 6x22 surface: (0,0) survives.
         assert_eq!(k.resolve("kbd", now).unwrap()[0], Some(Rgb(255, 0, 0)));
+    }
+
+    #[test]
+    fn custom_key_param_key_overrides_base_including_explicit_black() {
+        let mut k = kernel();
+        let mut srv = srv();
+        let now = Instant::now();
+        let id = open_session(&mut srv, &mut k, now);
+        // Base color: all green (BGR 0x00FF00)
+        let color = vec![vec![0x00FF00u32; 22]; 6];
+        let mut key = vec![vec![0u32; 22]; 6];
+        key[0][0] = 0x0100_00FF; // key-flag + red -> overrides (0,0) to red
+        key[0][1] = 0x0100_0000; // key-flag + black -> overrides (0,1) to black
+        let r = srv.handle(
+            &req(
+                "PUT",
+                &format!("/razer/chromasdk/sess/{id}/keyboard"),
+                serde_json::json!({ "effect": "CHROMA_CUSTOM_KEY", "param": { "color": color, "key": key } }),
+            ),
+            &mut k,
+            now,
+        );
+        let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+        assert_eq!(v["result"].as_i64(), Some(rz::SUCCESS));
+        let frame = k.resolve("kbd", now).unwrap();
+        assert_eq!(frame[0], Some(Rgb(255, 0, 0)));
+        assert_eq!(frame[1], Some(Rgb(0, 0, 0)));
+        assert_eq!(frame[2], Some(Rgb(0, 255, 0)));
+    }
+
+    #[test]
+    fn device_kind_and_uri_host_are_case_insensitive_and_routable() {
+        assert_eq!(device_kind("Keyboard"), Some(SurfaceKind::Keyboard));
+        assert_eq!(device_kind("MousePad"), Some(SurfaceKind::Mousepad));
+        assert_eq!(device_kind("ChromaLink"), Some(SurfaceKind::Generic));
+        let mut k = kernel();
+        let mut srv = srv();
+        let now = Instant::now();
+        let mut init_req = req("POST", "/razer/chromasdk", serde_json::json!({ "title": "CaseTest" }));
+        init_req.host = Some("127.0.0.1:54235".to_string());
+        let r = srv.handle(&init_req, &mut k, now);
+        let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+        assert!(v["uri"].as_str().unwrap().starts_with("http://127.0.0.1:54235/razer/chromasdk/sess/"));
     }
 
     #[test]

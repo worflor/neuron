@@ -218,7 +218,7 @@ impl ObsFollower {
 
 impl Drop for ObsFollower {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -375,7 +375,7 @@ impl HostEventsListener {
 
 impl Drop for HostEventsListener {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -644,8 +644,17 @@ fn game_device_scope(bridge: &Bridge) -> Vec<GameDeviceScope> {
 /// Re-apply the per-protocol gates while running: bind a newly-enabled server,
 /// drop a newly-disabled one, connect/disconnect OBS. No-op when connections
 /// are closed.
+/// Serializes native Chroma SHM (`ShmServer` / `MaskGuard` / `WyvrnPump`) teardown and creation
+/// outside `HOST` so a rapid OFF -> ON toggle or `heartbeat()` retry never races `MaskGuard::drop`
+/// and falsely reports `AlreadyServing`. Lock order: ALWAYS `SHM_LIFECYCLE` before `HOST`.
+static SHM_LIFECYCLE: Mutex<()> = Mutex::new(());
+
 pub fn apply_protocol_prefs() {
+    let _shm_lifecycle = SHM_LIFECYCLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut retired_clients: Vec<OrgbClientConn> = Vec::new();
+    let mut retired_shm = None;
     let mut g = guard();
     let Some(s) = g.as_mut() else { return };
     refresh_paint_policies(&s.chroma_policy, &s.openrgb_policy, &s.bridge);
@@ -653,12 +662,17 @@ pub fn apply_protocol_prefs() {
     let want_orgb = crate::prefs::host_openrgb();
     match (want_chroma, s.chroma.is_some()) {
         (true, false) => {
-            s.chroma = ChromaHttpServer::bind_with_policy(
+            s.chroma = match ChromaHttpServer::bind_with_policy(
                 CHROMA_ADDR,
                 s.handle.clone(),
                 Arc::clone(&s.chroma_policy),
-            )
-            .ok();
+            ) {
+                Ok(srv) => Some(srv),
+                Err(err) => {
+                    eprintln!("neuron-host: Chroma HTTP bind failed on {CHROMA_ADDR}: {err}");
+                    None
+                }
+            };
         }
         (false, true) => {
             // Off reads as off at once: release the REST sessions' layers rather than leaving
@@ -685,6 +699,17 @@ pub fn apply_protocol_prefs() {
         (false, true) => {
             if let Some(shm) = s.chroma_shm.take() {
                 s.handle.release_owner(shm.src);
+                #[cfg(windows)]
+                {
+                    if let Some(ref pump) = shm.wyvrn {
+                        pump.stop.store(true, Ordering::Release);
+                    }
+                    let wyvrn_id = shm.wyvrn_owner.load(Ordering::Acquire);
+                    if wyvrn_id != 0 {
+                        s.handle.release_owner(SourceId(wyvrn_id));
+                    }
+                }
+                retired_shm = Some(shm);
             }
             s.chroma_native_error = None;
         }
@@ -740,6 +765,7 @@ pub fn apply_protocol_prefs() {
         _ => {}
     }
     drop(g);
+    drop(retired_shm);
     if !retired_clients.is_empty() {
         let _ = crate::worker::spawn_detached("neuron-orgb-retire", move || drop(retired_clients));
     }
@@ -1012,6 +1038,257 @@ struct ChromaShm {
     /// The Chroma lab's read-only scene tap over the same server; stopped and joined on drop.
     #[cfg(windows)]
     _lab: Option<crate::chroma_lab::Tap>,
+    /// The WYVRN SetEventName ring-buffer pump (Chroma + Sensa haptics + bus events); stopped and
+    /// joined cleanly on drop before `_host` tears down.
+    #[cfg(windows)]
+    wyvrn: Option<WyvrnPump>,
+    #[cfg(windows)]
+    wyvrn_active: Arc<AtomicBool>,
+    #[cfg(windows)]
+    wyvrn_owner: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// 30 Hz background pump that reads `Global\{280F4D44-6AC8-4B21-9F33-EFD0548D76B4}` via
+/// `ShmServer::poll_wyvrn_events`, feeds [`neuron_host::adapters::wyvrn::WyvrnAdapter`], paints
+/// into `HostHandle`, and forwards evaluated Sensa HD haptics to wideband & gamepad sinks.
+#[cfg(windows)]
+struct WyvrnPump {
+    stop: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl WyvrnPump {
+    fn start(
+        server: ChromaShmHandle,
+        mut host: HostHandle,
+        policy: Arc<PaintPolicy>,
+        wyvrn_active: Arc<AtomicBool>,
+        wyvrn_owner: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Option<Self> {
+        use neuron_host::adapters::chroma_shm::server::process_alive;
+        use neuron_host::adapters::wyvrn::{EventRingReader, HapticCatalog, WyvrnAdapter};
+        use neuron_host::adapters::wyvrn_haps::HapticTarget;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let join = crate::worker::spawn_named("neuron-wyvrn", move || {
+            // Load vendor HapticFolders first, then merge optional user-local overrides,
+            // checking `stop_flag` between directories so teardown never stalls.
+            let mut catalog = HapticCatalog::new();
+            for dir in HapticCatalog::default_windows_dirs() {
+                if stop_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Ok(loaded) = HapticCatalog::index_from_dir_cancellable(&dir, Some(&stop_flag)) {
+                    catalog.merge_overlay(loaded);
+                }
+            }
+            if !stop_flag.load(Ordering::Acquire) {
+                if let Some(appdata) = std::env::var_os("APPDATA") {
+                    let user_wyvrn = std::path::PathBuf::from(appdata).join("neuron").join("wyvrn");
+                    if let Ok(overlay) = HapticCatalog::index_from_dir_cancellable(&user_wyvrn, Some(&stop_flag)) {
+                        catalog.merge_overlay(overlay);
+                    }
+                }
+            }
+
+            let mut adapter = WyvrnAdapter::with_policy(catalog, policy);
+            adapter.set_cancel_flag(Arc::clone(&stop_flag));
+            let mut reader = EventRingReader::new();
+            let mut pad_gamut = neuron::haptics::HapticGamutState::default();
+            let mut wb_gamut = neuron::haptics::HapticGamutState::default();
+            let pump_origin = Instant::now();
+            let mut active_wb: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut active_pads: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut liveness_ticks: u32 = 0;
+            let mut wb_devs = neuron::haptics::wideband_devices();
+            let mut pads = neuron::haptics::devices();
+
+            while !stop_flag.load(Ordering::Acquire) {
+                let now = Instant::now();
+                let now_secs = now.saturating_duration_since(pump_origin).as_secs_f64();
+                for rec in server.poll_wyvrn_events(&mut reader) {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    adapter.handle_wire_line(&rec, &mut host, now);
+                }
+
+                // Detect crashed games and refresh haptic device lists at ~1 Hz.
+                liveness_ticks = liveness_ticks.wrapping_add(1);
+                if liveness_ticks.is_multiple_of(30) {
+                    wb_devs = neuron::haptics::wideband_devices();
+                    pads = neuron::haptics::devices();
+                    // Best-effort zero any previously active device that disappeared on refresh.
+                    active_wb.retain(|dev| {
+                        if wb_devs.iter().any(|d| d == dev) {
+                            true
+                        } else {
+                            let _ = neuron::haptics::set_wideband(dev, neuron::haptics::WidebandHaptic::OFF);
+                            false
+                        }
+                    });
+                    active_pads.retain(|pad| {
+                        if pads.iter().any(|p| p == pad) {
+                            true
+                        } else {
+                            let _ = neuron::haptics::set(pad, neuron::haptics::Rumble::OFF);
+                            false
+                        }
+                    });
+                }
+                if liveness_ticks.is_multiple_of(30)
+                    || ((!active_wb.is_empty() || !active_pads.is_empty())
+                        && liveness_ticks.is_multiple_of(5))
+                {
+                    if let Some(pid) = adapter.active_pid() {
+                        if !process_alive(pid) {
+                            adapter.unload_game(&mut host);
+                        }
+                    }
+                }
+
+                wyvrn_owner.store(adapter.owner().map_or(0, |o| o.0), Ordering::Release);
+                let is_active = adapter.active_game().is_some();
+                if is_active {
+                    adapter.tick(&mut host, now);
+                    wyvrn_active.store(adapter.has_lighting_claims(), Ordering::Release);
+                    if neuron::writes::writes_paused() {
+                        if !active_wb.is_empty() {
+                            wb_gamut.reset();
+                            for dev in active_wb.drain() {
+                                let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+                            }
+                        }
+                        if !active_pads.is_empty() {
+                            pad_gamut.reset();
+                            for pad in active_pads.drain() {
+                                let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
+                            }
+                        }
+                    } else {
+                    if !wb_devs.is_empty() {
+                        let head = adapter.sample_haptics(HapticTarget::Head, now);
+                        let intent = neuron::haptics::TactileIntent {
+                            amp_left: head.left.amplitude,
+                            amp_right: head.right.amplitude,
+                            freq_left_hz: head.left.frequency_hz,
+                            freq_right_hz: head.right.frequency_hz,
+                            transient_l: head.left.transient,
+                            transient_r: head.right.transient,
+                            texture_l: head.left.texture,
+                            texture_r: head.right.texture,
+                            stiffness_l: head.left.stiffness,
+                            stiffness_r: head.right.stiffness,
+                        };
+                        let mapped = wb_gamut.map(intent, neuron::haptics::TactileProfile::KRAKEN_V4_PRO, now_secs);
+                        let silent = mapped.wideband.amplitude <= 0.005 && mapped.wideband.transient <= 0.005;
+                        if !silent || !active_wb.is_empty() {
+                            if silent {
+                                wb_gamut.reset();
+                                for dev in active_wb.drain() {
+                                    let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+                                }
+                            } else {
+                                for dev in &wb_devs {
+                                    let _ = neuron::haptics::set_wideband(dev, mapped.wideband);
+                                    active_wb.insert(dev.clone());
+                                }
+                            }
+                        }
+                    } else if !active_wb.is_empty() {
+                        wb_gamut.reset();
+                        for dev in active_wb.drain() {
+                            let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+                        }
+                    }
+
+                    if !pads.is_empty() {
+                        let body = adapter.sample_body_haptics(now);
+                        let intent = neuron::haptics::TactileIntent {
+                            amp_left: body.left.amplitude,
+                            amp_right: body.right.amplitude,
+                            freq_left_hz: body.left.frequency_hz,
+                            freq_right_hz: body.right.frequency_hz,
+                            transient_l: body.left.transient,
+                            transient_r: body.right.transient,
+                            texture_l: body.left.texture,
+                            texture_r: body.right.texture,
+                            stiffness_l: body.left.stiffness,
+                            stiffness_r: body.right.stiffness,
+                        };
+                        let mapped = pad_gamut.map(intent, neuron::haptics::TactileProfile::QuadTriggerGamepad, now_secs);
+                        let silent = mapped.rumble.low <= 0.005
+                            && mapped.rumble.high <= 0.005
+                            && mapped.rumble.left_trigger <= 0.005
+                            && mapped.rumble.right_trigger <= 0.005;
+                        if !silent || !active_pads.is_empty() {
+                            if silent {
+                                pad_gamut.reset();
+                                for pad in active_pads.drain() {
+                                    let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
+                                }
+                            } else {
+                                for pad in &pads {
+                                    let _ = neuron::haptics::set(pad, mapped.rumble);
+                                    active_pads.insert(pad.clone());
+                                }
+                            }
+                        }
+                    } else if !active_pads.is_empty() {
+                        pad_gamut.reset();
+                        for pad in active_pads.drain() {
+                            let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
+                        }
+                    }
+                    }
+                } else {
+                    wyvrn_active.store(false, Ordering::Release);
+                    // Game unloaded or crashed — reset gamut state and zero all previously driven motors.
+                    if !active_wb.is_empty() {
+                        wb_gamut.reset();
+                        for dev in active_wb.drain() {
+                            let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+                        }
+                    }
+                    if !active_pads.is_empty() {
+                        pad_gamut.reset();
+                        for pad in active_pads.drain() {
+                            let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(33));
+            }
+
+            // Clean teardown: release arbiter layers and zero any active motors.
+            wyvrn_active.store(false, Ordering::Release);
+            wyvrn_owner.store(0, Ordering::Release);
+            adapter.unload_game(&mut host);
+            for dev in active_wb.drain() {
+                let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+            }
+            for pad in active_pads.drain() {
+                let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
+            }
+        })
+        .ok()?;
+        Some(Self { stop, join: Some(join) })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WyvrnPump {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(j) = self.join.take() {
+            if neuron_host::worker::join_bounded(j, Duration::from_millis(500), "neuron-wyvrn").is_none() {
+                // Fail-safe: if the pump thread timed out (e.g. stalled HID write), stop all motors.
+                neuron::haptics::stop_all();
+            }
+        }
+    }
 }
 
 /// The Heartbeat TTL on each game layer. This lease is refreshed ONLY by the app's UI-thread
@@ -1109,6 +1386,15 @@ fn spawn_chroma_shm(
         }
     }
     let lab = crate::chroma_lab::start(Arc::clone(&server));
+    let wyvrn_active = Arc::new(AtomicBool::new(false));
+    let wyvrn_owner = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let wyvrn = WyvrnPump::start(
+        Arc::clone(&server),
+        h.clone(),
+        Arc::clone(&policy),
+        Arc::clone(&wyvrn_active),
+        Arc::clone(&wyvrn_owner),
+    );
     (
         Some(ChromaShm {
             handle: server,
@@ -1118,6 +1404,9 @@ fn spawn_chroma_shm(
             policy,
             last_shm_game_pid: None,
             _lab: lab,
+            wyvrn,
+            wyvrn_active,
+            wyvrn_owner,
         }),
         None,
     )
@@ -1169,8 +1458,15 @@ fn refresh_chroma_shm(s: &mut HostState, now: Instant) {
     // even while the game is the thing actually on screen. Detecting the PID transition below and
     // raising the existing layers gives the newly active game the band's newest
     // seq, so "whoever most recently became active sits on top" holds the way a user expects.
-    let activated = shm_game_activated(shm.last_shm_game_pid, current_pid);
-    shm.last_shm_game_pid = current_pid;
+    let wyvrn_owns = shm.wyvrn_active.load(Ordering::Acquire);
+    let activated = !wyvrn_owns && shm_game_activated(shm.last_shm_game_pid, current_pid);
+    if wyvrn_owns {
+        // Clear cached PID while WYVRN owns lighting so a concurrent SHM game re-promotes cleanly
+        // once WYVRN yields.
+        shm.last_shm_game_pid = None;
+    } else {
+        shm.last_shm_game_pid = current_pid;
+    }
     // Whether to keep the leases alive this tick:
     //   • no game has EVER connected (`last_live` None) → keep warm. A never-live layer paints
     //     nothing (its alpha is provably 0 with no game input to decode), so holding its lease
@@ -1278,12 +1574,17 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
     // a silent green light.
     let chroma = crate::prefs::host_chroma()
         .then(|| {
-            ChromaHttpServer::bind_with_policy(
+            match ChromaHttpServer::bind_with_policy(
                 CHROMA_ADDR,
                 host.handle(),
                 Arc::clone(&chroma_policy),
-            )
-            .ok()
+            ) {
+                Ok(srv) => Some(srv),
+                Err(err) => {
+                    eprintln!("neuron-host: Chroma HTTP bind failed on {CHROMA_ADDR}: {err}");
+                    None
+                }
+            }
         })
         .flatten();
     let orgb_self_slot = SelfAddrSlot::new();
@@ -1447,11 +1748,16 @@ fn native_chroma_status(
                     // wins NOWHERE, and a surface the game never touches can't flip that verdict
                     // (it can only ever ADD a foreign winner, never remove the game's own win
                     // elsewhere).
+                    let wyvrn_id = shm.wyvrn_owner.load(Ordering::Acquire);
                     let tops: Vec<(SourceId, Option<String>)> = shm
                         .layers
                         .iter()
                         .filter_map(|l| {
-                            handle.claims(&l.key, now).into_iter().next().map(|c| (c.owner, c.label))
+                            handle
+                                .claims(&l.key, now)
+                                .into_iter()
+                                .find(|c| wyvrn_id == 0 || c.owner != SourceId(wyvrn_id))
+                                .map(|c| (c.owner, c.label))
                         })
                         .collect();
                     let covered_by = covered_by_decision(&tops, shm.src, base_owner);
@@ -2141,11 +2447,17 @@ pub fn any_lighting() -> bool {
 /// rebirth in progress makes the probe block until the reborn kernel answers —
 /// the same brief, once-per-fault stall any host call sees during rebirth.
 pub fn heartbeat() {
+    // Try-lock SHM_LIFECYCLE before HOST so a retry tick skips cleanly when an OFF teardown is
+    // in flight, without ever blocking the UI heartbeat or inverting lock order.
+    let shm_lifecycle = SHM_LIFECYCLE.try_lock().ok();
+    #[cfg(not(windows))]
+    let _ = &shm_lifecycle;
     let mut g = guard();
     let Some(s) = g.as_mut() else { return };
     let now = Instant::now();
     #[cfg(windows)]
-    if crate::prefs::host_chroma()
+    if shm_lifecycle.is_some()
+        && crate::prefs::host_chroma()
         && s.chroma_shm.is_none()
         && now >= s.chroma_native_retry_at
     {

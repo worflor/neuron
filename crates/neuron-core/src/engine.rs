@@ -73,6 +73,15 @@ pub enum Trigger {
 }
 
 impl Trigger {
+    /// True for triggers driven by game-emitted telemetry (Chroma `GameLight`, WYVRN, or any
+    /// future game SDK). Fair-play invariant: [`Engine::resolve`] restricts every game-event
+    /// trigger strictly to [`Action::is_feedback`] so game telemetry can never drive macros,
+    /// scripts, or synthesized input.
+    #[must_use]
+    pub fn is_game_event(&self) -> bool {
+        matches!(self, Trigger::GameLight { .. })
+    }
+
     /// A short human description (for `show`, logs, and the GUI rule list).
     #[must_use]
     pub fn describe(&self) -> String {
@@ -488,10 +497,11 @@ impl Engine {
         fired: &Trigger,
         mut visit: impl FnMut(&'a Rule) -> std::ops::ControlFlow<B>,
     ) -> std::ops::ControlFlow<B> {
-        // Game lighting is read out of a game's own output; letting it synthesize input would
-        // turn a lighting feed into gameplay automation. Enforced here, the one resolve every
-        // dispatch path goes through, so no rule file can opt out.
-        let feedback_only = matches!(fired, Trigger::GameLight { .. });
+        // Fair-play barrier: game telemetry (Chroma GameLight, WYVRN, etc.) is read out of a
+        // game's own output; letting it run macros or synthesize input would turn sensory
+        // feedback into gameplay automation. Enforced here, the one resolve every dispatch path
+        // goes through, so no rule file can opt out.
+        let feedback_only = fired.is_game_event();
         for layer in self.held.iter().map(String::as_str).chain(
             self.latched
                 .values()
@@ -538,6 +548,11 @@ impl Engine {
     /// de-duped layer names.
     #[must_use]
     pub fn layers_activated_by(&self, fired: &Trigger) -> Vec<String> {
+        // Fair-play barrier: game telemetry (Chroma GameLight, WYVRN, etc.) may never hold or
+        // shift a HyperShift layer.
+        if fired.is_game_event() {
+            return Vec::new();
+        }
         let mut out: Vec<String> = self
             .layers
             .iter()
@@ -822,13 +837,27 @@ mod tests {
     /// macro, or a shell command to a game-light trigger must never fire it.
     #[test]
     fn game_light_rules_never_resolve_to_input_or_scripts() {
-        use crate::action::{MouseButtonKind, ObsOp};
+        use crate::action::{MouseButtonKind, ObsOp, ScriptKind, ScriptRef};
         let t = || Trigger::GameLight { app: "overwatch".into(), effect: "ult".into() };
+        assert!(t().is_game_event());
         let engine = Engine::new(vec![
             Rule::new(t(), Action::Key { key: "q".into() }),
             Rule::new(t(), Action::MouseButton { button: MouseButtonKind::Left }),
             Rule::new(t(), Action::Run { cmd: "calc".into() }),
             Rule::new(t(), Action::Sequence { steps: Vec::new() }),
+            Rule::new(
+                t(),
+                Action::Script {
+                    script: ScriptRef { id: "auto-ult".into(), kind: ScriptKind::Python },
+                },
+            ),
+            Rule::new(
+                t(),
+                Action::Turbo {
+                    action: Box::new(Action::Key { key: "space".into() }),
+                    cps: 10,
+                },
+            ),
             Rule::new(t(), Action::DpiSet { dpi: 400 }),
             Rule::new(t(), Action::Obs { op: ObsOp::Replay, arg: String::new() }),
         ]);

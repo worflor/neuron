@@ -17,3 +17,6 @@ pub mod chroma_scene;
 pub mod chroma_shm;
 pub mod obs;
 pub mod openrgb;
+pub mod wyvrn;
+pub mod wyvrn_chroma;
+pub mod wyvrn_haps;

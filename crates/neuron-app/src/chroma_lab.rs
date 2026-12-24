@@ -590,6 +590,7 @@ mod tap {
         let mut game: Option<Game> = None;
         let mut presence_at: Option<u64> = None;
         let mut published_at: Option<u64> = None;
+        let mut was_listening = false;
         let mut log: VecDeque<LabLine> = VecDeque::new();
         let mut capture: VecDeque<(u64, Vec<Rgb>)> = VecDeque::new();
         let mut fx = Effects::default();
@@ -753,7 +754,11 @@ mod tap {
                 }
             }
 
-            if published_at.is_none_or(|t| now.saturating_sub(t) >= PUBLISH_EVERY_MS) {
+            if published_at.is_none()
+                || listening != was_listening
+                || (listening && published_at.is_some_and(|t| now.saturating_sub(t) >= PUBLISH_EVERY_MS))
+            {
+                was_listening = listening;
                 published_at = Some(now);
                 let devices = watches
                     .iter()

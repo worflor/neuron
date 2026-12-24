@@ -60,6 +60,7 @@ struct Motors {
 
 impl Drop for Motors {
     fn drop(&mut self) {
+        let _ = self.send(Rumble::OFF);
         // SAFETY: `pp` came from HidD_GetPreparsedData in `Motors::open` and is freed only here.
         unsafe {
             HidD_FreePreparsedData(self.pp);
@@ -85,14 +86,34 @@ impl Motors {
                 return None;
             }
             let mut caps: HIDP_CAPS = std::mem::zeroed();
-            HidP_GetCaps(pp, &raw mut caps);
+            if HidP_GetCaps(pp, &raw mut caps) != HIDP_STATUS_SUCCESS {
+                HidD_FreePreparsedData(pp);
+                return None;
+            }
             let mut n = caps.NumberOutputValueCaps;
             let mut vcaps: Vec<HIDP_VALUE_CAPS> = vec![std::mem::zeroed(); usize::from(n)];
-            HidP_GetValueCaps(HidP_Output, vcaps.as_mut_ptr(), &raw mut n, pp);
-            let mag = vcaps[..usize::from(n)]
-                .iter()
-                .find(|v| v.UsagePage == PID && v.IsRange == 0 && v.Anonymous.NotRange.Usage == MAGNITUDE)
-                .map(|v| (usize::from(v.ReportCount), v.LogicalMax.max(1), v.ReportID));
+            if HidP_GetValueCaps(HidP_Output, vcaps.as_mut_ptr(), &raw mut n, pp) != HIDP_STATUS_SUCCESS
+                || usize::from(n) > vcaps.len()
+            {
+                HidD_FreePreparsedData(pp);
+                return None;
+            }
+            let mag = (caps.OutputReportByteLength > 0)
+                .then(|| {
+                    vcaps[..usize::from(n)]
+                        .iter()
+                        .find(|v| {
+                            v.UsagePage == PID
+                                && v.IsRange == 0
+                                && v.Anonymous.NotRange.Usage == MAGNITUDE
+                                && v.ReportCount > 0
+                                && v.BitSize == 8
+                                && v.LogicalMax > 0
+                                && v.LogicalMax <= 255
+                        })
+                        .map(|v| (usize::from(v.ReportCount), v.LogicalMax, v.ReportID))
+                })
+                .flatten();
             let transport = if mag.is_some() { crate::transport::open_path(path).ok() } else { None };
             match (mag, transport) {
                 (Some((count, max, report_id)), Some(transport)) => {
@@ -151,7 +172,12 @@ thread_local! {
 
 /// Writes to a pad outside the verified XInput-HID shadow class are enabled.
 fn unverified_writes() -> bool {
-    std::env::var_os("NEURON_HAPTICS_WRITE").is_some()
+    std::env::var("NEURON_HAPTICS_WRITE")
+        .ok()
+        .is_some_and(|v| {
+            let trimmed = v.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
 }
 
 /// Invalidate cached joins when GameInput's connected-unit set changes.
@@ -187,7 +213,7 @@ fn target_for(device: &str) -> Option<crate::transport::DevicePath> {
             unique_shadow_index(identity.vid, identity.pid, gameinput_units, &links).and_then(|index| linked.into_iter().nth(index).map(|(_, _, i)| i))
         } else {
             let matches: Vec<_> = eligible.into_iter().filter(|i| i.path.as_os_str().to_string_lossy().eq_ignore_ascii_case(device)).collect();
-            (matches.len() == 1).then(|| matches.into_iter().next().expect("one matching device"))
+            if matches.len() == 1 { matches.into_iter().next() } else { None }
         }
     });
     let path = if DEVICE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch { found.map(|i| i.path) } else { None };
@@ -305,7 +331,7 @@ fn gip_link_from_ids(parent: &str, ids: &[String]) -> Option<(u16, u16)> {
         };
         Some((field("VID_")?, field("PID_")?))
     }).collect();
-    (matches.len() == 1).then(|| matches.into_iter().next().expect("one matching USB child"))
+    if matches.len() == 1 { matches.into_iter().next() } else { None }
 }
 
 fn unique_shadow_index(vid: u16, pid: u16, gameinput_units: usize, shadows: &[(u16, u16)]) -> Option<usize> {

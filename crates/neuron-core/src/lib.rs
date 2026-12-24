@@ -77,6 +77,7 @@ pub mod hid_haptics;
 pub mod gesture;
 pub mod glyph;
 pub mod haptics;
+pub mod sensa;
 pub mod gwyph;
 pub mod ble_hid;
 pub mod facet;
