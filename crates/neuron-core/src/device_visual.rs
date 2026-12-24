@@ -581,6 +581,36 @@ fn draw_knob(px: f32, py: f32, kx: f32, ky: f32, r: f32, aa: f32, halo: Option<[
     }
 }
 
+/// Draw a concave analog thumbstick (recessed gimbal well + grippy rubber dome, no rotary tick).
+#[allow(clippy::too_many_arguments)]
+fn draw_thumbstick(px: f32, py: f32, sx: f32, sy: f32, r: f32, aa: f32, col: &mut [f32; 3]) {
+    let dx = px - sx;
+    let dy = py - sy;
+    let dist = dx.hypot(dy);
+    // Recessed gimbal well surrounding the stick.
+    let d_well = dist - r * 1.24;
+    let in_well = 1.0 - smoothstep(-aa, aa, d_well);
+    if in_well > 0.005 {
+        *col = mix3(*col, WELL_DARK, in_well * 0.88);
+        let well_rim = 1.0 - smoothstep(0.0, aa * 1.2, d_well.abs());
+        *col = mix3(*col, LINE_SOFT, well_rim * 0.72);
+    }
+    // Rubber dome cap with subtle concave dish and textured outer grip ring.
+    let d_cap = dist - r;
+    let in_cap = 1.0 - smoothstep(-aa, aa, d_cap);
+    if in_cap > 0.005 {
+        let u = (dist / r).min(1.0);
+        let dish = 0.20 + 0.24 * u * u + 0.14 * clamp01(0.45 - dy / (r * 2.0));
+        let grip = if u > 0.72 { 0.08 * ((dx.atan2(dy) * 28.0).sin() * 0.5 + 0.5) } else { 0.0 };
+        let cap_col = mix3(WELL_DARK, CHASSIS_HI, dish + grip);
+        *col = mix3(*col, cap_col, in_cap);
+        let inner_ring = 1.0 - smoothstep(0.0, aa * 1.4, (dist - r * 0.68).abs());
+        *col = mix3(*col, LINE_SOFT, inner_ring * 0.55);
+        let rim = 1.0 - smoothstep(0.0, aa * 1.25, d_cap.abs());
+        *col = mix3(*col, LINE_EDGE, rim * 0.82);
+    }
+}
+
 /// Draw subtle RF link arcs (wireless) or clean USB cable stem (wired) at `(ox, oy)`.
 fn eval_link_motif(px: f32, py: f32, ox: f32, oy: f32, aa: f32, wireless: bool, accent: [f32; 3]) -> ([f32; 3], f32) {
     let lx = px - ox;
@@ -771,9 +801,22 @@ fn eval_keyboard(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 
                 if in_cap > 0.001 {
                     let top_shade = 0.16 + 0.18 * clamp01(0.5 - (py - cy) / (cap_h * 2.0));
                     let mut cap_col = mix3(CHASSIS_BASE, CHASSIS_HI, top_shade);
+                    // Crisp top-edge specular rim highlight so key rows read cleanly at 320×136.
+                    let top_lip = (1.0 - smoothstep(0.0, aa * 1.35, (py - (cy - cap_h)).abs()))
+                        * (1.0 - smoothstep(cap_w * 0.72, cap_w * 0.98, (px - cx).abs()));
+                    cap_col = mix3(cap_col, LINE_EDGE, top_lip * 0.42);
                     if led_luma > 0.01 {
                         let legend = 1.0 - smoothstep(0.0, cap_w.min(cap_h) * 0.85, (px - cx).hypot(py - cy));
                         cap_col = add3(cap_col, led, 0.22 + legend * 0.58);
+                    }
+                    // Subtle centered legend pip (omitted on the 6.25u spacebar).
+                    if !in_spacebar {
+                        let pip_w = (cap_w * 0.24).clamp(0.004, 0.011);
+                        let pip_h = (cap_h * 0.16).clamp(0.003, 0.007);
+                        let d_pip = sd_rounded_box(px - cx, py - (cy - cap_h * 0.08), pip_w, pip_h, pip_h * 0.5);
+                        let pip_a = 1.0 - smoothstep(-aa, aa, d_pip);
+                        let pip_col = if led_luma > 0.01 { led } else { LINE_EDGE };
+                        cap_col = mix3(cap_col, pip_col, pip_a * if led_luma > 0.01 { 0.55 } else { 0.26 });
                     }
                     col = mix3(col, cap_col, in_cap);
                 }
@@ -854,12 +897,22 @@ fn eval_mouse(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] 
         return col;
     }
 
-    // Cantilevered paddle split seam driven by MorphologyDna hump apex
+    // Cantilevered paddle split seam driven by MorphologyDna hump apex + crisp chamfer catchlight.
     let y_split = -half_l + (dna.s_hump * 0.76) * (2.0 * half_l);
     let seam_v = sd_segment(px, py, 0.0, -half_l * 0.94, 0.0, y_split);
     let seam_h = sd_segment(px, py, -half_w * 0.92, y_split, half_w * 0.92, y_split);
     let seam_a = (1.0 - smoothstep(0.0, aa * 1.15, seam_v.min(seam_h))) * 0.68;
+    let spec_h = sd_segment(px, py - aa * 1.4, -half_w * 0.88, y_split, half_w * 0.88, y_split);
+    let spec_v = sd_segment(px - aa * 1.2, py, 0.0, -half_l * 0.90, 0.0, y_split - 0.02);
+    let spec_a = (1.0 - smoothstep(0.0, aa * 1.35, spec_h.min(spec_v))) * 0.30;
+    col = mix3(col, LINE_EDGE, spec_a);
     col = mix3(col, WELL_DARK, seam_a);
+
+    // Subtle rear palm ridge highlight following the hump crown.
+    let ridge_y = -half_l + dna.s_hump * (2.0 * half_l) + 0.14;
+    let ridge = ((px / (half_w * 0.72)).powi(2) + ((py - ridge_y) / 0.18).powi(2)).sqrt();
+    let ridge_hl = (1.0 - smoothstep(0.0, 1.0, ridge)).powf(2.2) * 0.12;
+    col = add3(col, CHASSIS_HI, ridge_hl);
 
     let wheel_y = -half_l * 0.56;
     let d_wheel = sd_rounded_box(px, py - wheel_y, 0.044, 0.112, 0.022);
@@ -1022,8 +1075,8 @@ fn eval_controller(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32
 
     // Dual analog sticks (symmetrical DualSense vs asymmetric Xbox via `ergo_flare`).
     let (lsx, lsy) = if spec.ergo_flare { (-0.42, -0.14) } else { (-0.24, 0.07) };
-    draw_knob(px, py, lsx, lsy, 0.095, aa, None, &mut col);
-    draw_knob(px, py, 0.24, 0.07, 0.095, aa, None, &mut col);
+    draw_thumbstick(px, py, lsx, lsy, 0.092, aa, &mut col);
+    draw_thumbstick(px, py, 0.24, 0.07, 0.092, aa, &mut col);
 
     // 4 face buttons on right cluster.
     for &(ox, oy) in &[(0.44f32, -0.22f32), (0.44, -0.04), (0.35, -0.13), (0.53, -0.13)] {
@@ -1119,10 +1172,59 @@ fn eval_audio_interface(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) ->
     if inside <= 0.001 {
         return col;
     }
-    // 2× Dynamic Gain Halo rotary knobs on left + large Monitor knob on right.
-    draw_knob(px, py, -hw * 0.48, 0.0, 0.13, aa, Some(accent_f), &mut col);
-    draw_knob(px, py, -hw * 0.08, 0.0, 0.13, aa, Some(accent_f), &mut col);
-    draw_knob(px, py, hw * 0.52, 0.0, 0.19, aa, None, &mut col);
+    // Recessed glossy front fascia inset.
+    let d_face = sd_rounded_box(px, py, hw - 0.06, hh - 0.06, 0.045);
+    let in_face = 1.0 - smoothstep(-aa, aa, d_face);
+    if in_face > 0.005 {
+        col = mix3(col, WELL_DARK, in_face * 0.55);
+        let face_rim = 1.0 - smoothstep(0.0, aa * 1.2, d_face.abs());
+        col = mix3(col, LINE_SOFT, face_rim * 0.70);
+    }
+
+    // 2× XLR/TRS combo input jacks on far left.
+    for &jx in &[-hw * 0.74, -hw * 0.44] {
+        let d_outer = sd_circle(px - jx, py - 0.04, 0.105);
+        let in_outer = 1.0 - smoothstep(-aa, aa, d_outer);
+        if in_outer > 0.005 {
+            col = mix3(col, WELL_DARK, in_outer * 0.90);
+            let outer_rim = 1.0 - smoothstep(0.0, aa * 1.2, d_outer.abs());
+            col = mix3(col, LINE_EDGE, outer_rim * 0.85);
+            let d_trs = sd_circle(px - jx, py - 0.04, 0.040);
+            let trs_rim = 1.0 - smoothstep(0.0, aa * 1.1, d_trs.abs());
+            col = mix3(col, LINE_SOFT, trs_rim * 0.85);
+            for &(ox, oy) in &[(-0.048f32, -0.028f32), (0.048, -0.028), (0.0, 0.056)] {
+                let d_pin = sd_circle(px - (jx + ox), py - (0.04 + oy), 0.011);
+                let pin_a = 1.0 - smoothstep(-aa, aa, d_pin);
+                if pin_a > 0.01 {
+                    col = mix3(col, LINE_EDGE, pin_a * 0.45);
+                }
+            }
+        }
+    }
+
+    // 2× Dynamic Gain Halo rotary knobs (center-left).
+    draw_knob(px, py, -hw * 0.12, -0.02, 0.108, aa, Some(accent_f), &mut col);
+    draw_knob(px, py, hw * 0.16, -0.02, 0.108, aa, Some(accent_f), &mut col);
+
+    // 5-dot vertical input level meter between Gain knobs and Monitor knob.
+    let mx = hw * 0.36;
+    for i in 0..5usize {
+        let my = 0.16 - (i as f32) * 0.085;
+        let d_dot = sd_circle(px - mx, py - my, 0.018);
+        let da = 1.0 - smoothstep(-aa, aa, d_dot);
+        if da > 0.01 {
+            let dot_col = match i {
+                0..=2 => accent_f,
+                3 => WARN_AMBER,
+                _ => [0.95, 0.30, 0.25],
+            };
+            let glow = if spec.connected && i < 3 { 0.85 } else { 0.28 };
+            col = add3(col, dot_col, da * glow);
+        }
+    }
+
+    // Large Monitor rotary knob on far right.
+    draw_knob(px, py, hw * 0.66, 0.0, 0.165, aa, None, &mut col);
     col
 }
 

@@ -1913,8 +1913,14 @@ fn native_chroma_status(
 }
 
 #[cfg(windows)]
-fn chroma_shm_roster_and_wyvrn(chroma_shm: Option<&ChromaShm>) -> (Vec<String>, WyvrnStatus) {
-    let Some(shm) = chroma_shm else {
+type ChromaShmProbe = (ChromaShmHandle, Arc<Mutex<WyvrnStatus>>);
+
+#[cfg(not(windows))]
+type ChromaShmProbe = ();
+
+#[cfg(windows)]
+fn chroma_shm_roster_and_wyvrn(probe: Option<&ChromaShmProbe>) -> (Vec<String>, WyvrnStatus) {
+    let Some((handle, wyvrn_status)) = probe else {
         let wb = neuron::haptics::wideband_devices();
         let pads = neuron::haptics::devices();
         return (
@@ -1928,7 +1934,7 @@ fn chroma_shm_roster_and_wyvrn(chroma_shm: Option<&ChromaShm>) -> (Vec<String>, 
         );
     };
     let mut roster: Vec<String> = Vec::new();
-    for app in shm.handle.registered_apps() {
+    for app in handle.registered_apps() {
         if neuron_host::adapters::chroma_shm::server::process_alive(app.id) {
             let name = crate::purge::process_name(app.id)
                 .unwrap_or_else(|| format!("pid {}", app.id));
@@ -1937,8 +1943,7 @@ fn chroma_shm_roster_and_wyvrn(chroma_shm: Option<&ChromaShm>) -> (Vec<String>, 
             }
         }
     }
-    let wyvrn = shm
-        .wyvrn_status
+    let wyvrn = wyvrn_status
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
@@ -1946,7 +1951,7 @@ fn chroma_shm_roster_and_wyvrn(chroma_shm: Option<&ChromaShm>) -> (Vec<String>, 
 }
 
 #[cfg(not(windows))]
-fn chroma_shm_roster_and_wyvrn(_chroma_shm: Option<&ChromaShm>) -> (Vec<String>, WyvrnStatus) {
+fn chroma_shm_roster_and_wyvrn(_probe: Option<&ChromaShmProbe>) -> (Vec<String>, WyvrnStatus) {
     (Vec::new(), WyvrnStatus::default())
 }
 
@@ -2102,7 +2107,7 @@ fn status_of(g: Option<&HostState>) -> Status {
                 .unwrap_or_default();
             let (chroma_native_serving, chroma_native_game) =
                 native_chroma_status(s.chroma_shm.as_ref(), &s.handle, s.base_owner, now);
-            let (chroma_shm_roster, wyvrn) = chroma_shm_roster_and_wyvrn(s.chroma_shm.as_ref());
+            let (chroma_shm_roster, wyvrn) = (Vec::new(), WyvrnStatus::default());
             #[cfg(windows)]
             let (shm_src, wyvrn_owner_id) = s.chroma_shm.as_ref().map_or((None, None), |shm| {
                 let wid = shm.wyvrn_owner.load(Ordering::Acquire);
@@ -2181,13 +2186,7 @@ fn status_of(g: Option<&HostState>) -> Status {
                 openrgb_clients,
             }
         }
-        None => {
-            let (_, wyvrn) = chroma_shm_roster_and_wyvrn(None);
-            Status {
-                wyvrn,
-                ..Status::default()
-            }
-        }
+        None => Status::default(),
     }
 }
 
@@ -2245,9 +2244,35 @@ fn kind_word(kind: neuron_host::api::SurfaceKind) -> &'static str {
 
 /// The SYSTEM card readout.
 pub fn status() -> Status {
-    let mut out = status_of(guard().as_ref());
-    // Probe broker section mappings and setup helper status outside the global HOST mutex.
+    let (mut out, shm_probe): (Status, Option<ChromaShmProbe>) = {
+        let g = guard();
+        let out = status_of(g.as_ref());
+        #[cfg(windows)]
+        let probe = g.as_ref().and_then(|s| {
+            s.chroma_shm
+                .as_ref()
+                .map(|shm| (Arc::clone(&shm.handle), Arc::clone(&shm.wyvrn_status)))
+        });
+        #[cfg(not(windows))]
+        let probe: Option<ChromaShmProbe> = None;
+        (out, probe)
+    };
+    // Probe OS process roster, WYVRN status, broker sections, and setup state outside HOST.
+    let (roster, wyvrn) = chroma_shm_roster_and_wyvrn(shm_probe.as_ref());
+    if !wyvrn.active_game.is_empty() {
+        let labeled = format!("WYVRN · {}", wyvrn.active_game);
+        for owner in &mut out.surface_owners {
+            if owner.winner == "WYVRN" {
+                owner.winner.clone_from(&labeled);
+            }
+            if owner.runner_up == "WYVRN" {
+                owner.runner_up.clone_from(&labeled);
+            }
+        }
+    }
     let (sections, setup_status, setup_busy) = broker_sections_and_setup();
+    out.chroma_shm_roster = roster;
+    out.wyvrn = wyvrn;
     out.chroma_shm_sections = sections;
     out.chroma_setup_status = setup_status;
     out.chroma_setup_busy = setup_busy;

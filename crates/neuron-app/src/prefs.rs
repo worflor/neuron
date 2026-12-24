@@ -290,6 +290,12 @@ pub struct Prefs {
     pub host_openrgb_client: bool,
     #[serde(default = "default_host_openrgb_client_addr")]
     pub host_openrgb_client_addr: String,
+    /// Sensa wideband tactile profile index (`0` = Kraken V4 Pro, `1` = 45–200 Hz LRA, `2` = 30–280 Hz LRA).
+    #[serde(default)]
+    pub haptics_profile: u8,
+    /// Sensa wideband tactile intensity scale, `0.0..=1.0` (default `1.0`).
+    #[serde(default = "default_haptics_intensity")]
+    pub haptics_intensity: f32,
     /// LIGHTING — the persisted applied effect/layer stack + chosen fps, keyed by device pid (4-digit
     /// hex). Lets each lit board resume its effect across a relaunch. Empty by default; ONLY the
     /// lighting page writes it. Declared LAST: it serialises as `[lighting.<pid>]` sub-tables, and TOML
@@ -357,6 +363,10 @@ fn default_dpi_flash_percent() -> u8 {
 
 fn default_host_openrgb_client_addr() -> String {
     "127.0.0.1:6742".to_string()
+}
+
+fn default_haptics_intensity() -> f32 {
+    1.0
 }
 
 /// Default audio-cue volume — comfortable, not loud.
@@ -504,6 +514,8 @@ impl Default for Prefs {
             dpi_flash_saturation: default_dpi_flash_percent(),
             host_openrgb_client: false,
             host_openrgb_client_addr: default_host_openrgb_client_addr(),
+            haptics_profile: 0,
+            haptics_intensity: default_haptics_intensity(),
             lighting: BTreeMap::new(),
         }
     }
@@ -613,6 +625,8 @@ impl Prefs {
         salvage!("dpi_flash_saturation", dpi_flash_saturation);
         salvage!("host_openrgb_client", host_openrgb_client);
         salvage!("host_openrgb_client_addr", host_openrgb_client_addr);
+        salvage!("haptics_profile", haptics_profile);
+        salvage!("haptics_intensity", haptics_intensity);
         // `lighting` is a per-device map — salvage it board-by-board so one corrupt record drops only
         // itself, not every other saved stack.
         if let Some(v) = table.get("lighting") {
@@ -1194,6 +1208,41 @@ pub fn set_host_openrgb_client_addr(v: &str) -> String {
     p.host_openrgb_client_addr.clone_from(&addr);
     match p.save() {
         Ok(()) => format!("openrgb client address → {addr}"),
+        Err(e) => format!("save failed: {e}"),
+    }
+}
+
+/// Read the persisted Sensa wideband tactile profile index (`0..=2`).
+pub fn haptics_profile() -> u8 {
+    Prefs::load().haptics_profile.min(2)
+}
+
+/// Persist the Sensa wideband tactile profile index (`0..=2`).
+pub fn set_haptics_profile(idx: u8) -> String {
+    let clamped = idx.min(2);
+    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut p = Prefs::load();
+    p.haptics_profile = clamped;
+    match p.save() {
+        Ok(()) => format!("haptics profile → {clamped}"),
+        Err(e) => format!("save failed: {e}"),
+    }
+}
+
+/// Read the persisted Sensa wideband tactile intensity scale (`0.0..=1.0`).
+pub fn haptics_intensity() -> f32 {
+    let raw = Prefs::load().haptics_intensity;
+    if raw.is_finite() { raw.clamp(0.0, 1.0) } else { default_haptics_intensity() }
+}
+
+/// Persist the Sensa wideband tactile intensity scale (`0.0..=1.0`).
+pub fn set_haptics_intensity(scale: f32) -> String {
+    let clamped = if scale.is_finite() { scale.clamp(0.0, 1.0) } else { default_haptics_intensity() };
+    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut p = Prefs::load();
+    p.haptics_intensity = clamped;
+    match p.save() {
+        Ok(()) => format!("haptics intensity → {:.0}%", clamped * 100.0),
         Err(e) => format!("save failed: {e}"),
     }
 }
@@ -2009,6 +2058,8 @@ mod tests {
             dpi_flash_saturation: 45,
             host_openrgb_client: !d.host_openrgb_client,
             host_openrgb_client_addr: "192.168.1.50:6742".into(),
+            haptics_profile: 2,
+            haptics_intensity: 0.45,
             lighting: d.lighting.clone(),
         };
         let body = toml::to_string_pretty(&want).unwrap();

@@ -705,10 +705,13 @@ fn cache_spatial_geometry(vid: u16, pid: u16, positions_um: Vec<(i32, i32, i32)>
     map.insert((vid, pid), (positions_um, bounds_um));
 }
 
+/// Cached HUTRR 84 Spatial3D lamp positions (`µm`) paired with chassis bounding box (`µm`).
+pub type SpatialGeometry = (Vec<(i32, i32, i32)>, (i32, i32, i32));
+
 /// Retrieve cached HUTRR 84 Spatial3D lamp positions and micrometer bounds captured during
 /// LampArray probe without issuing extra HID round-trips per UI scan.
 #[must_use]
-pub fn spatial_geometry_for(vid: u16, pid: u16) -> Option<(Vec<(i32, i32, i32)>, (i32, i32, i32))> {
+pub fn spatial_geometry_for(vid: u16, pid: u16) -> Option<SpatialGeometry> {
     spatial_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

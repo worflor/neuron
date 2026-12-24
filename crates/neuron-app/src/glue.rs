@@ -6280,8 +6280,12 @@ pub fn install(app: &AppWindow) -> SharedRt {
         let w = app.as_weak();
         app.global::<State>().on_set_host_haptics_profile(move |idx| {
             crate::host::set_haptics_profile(idx);
+            let clamped = crate::host::haptics_profile_idx();
+            let msg = crate::prefs::set_haptics_profile(clamped as u8);
             if let Some(app) = w.upgrade() {
-                app.global::<State>().set_host_haptics_profile(crate::host::haptics_profile_idx());
+                let st = app.global::<State>();
+                st.set_host_haptics_profile(clamped);
+                st.set_status_line(msg.into());
             }
         });
     });
@@ -6289,8 +6293,12 @@ pub fn install(app: &AppWindow) -> SharedRt {
         let w = app.as_weak();
         app.global::<State>().on_set_host_haptics_intensity(move |val| {
             crate::host::set_haptics_intensity(val);
+            let clamped = crate::host::haptics_intensity();
+            let msg = crate::prefs::set_haptics_intensity(clamped);
             if let Some(app) = w.upgrade() {
-                app.global::<State>().set_host_haptics_intensity(crate::host::haptics_intensity());
+                let st = app.global::<State>();
+                st.set_host_haptics_intensity(clamped);
+                st.set_status_line(msg.into());
             }
         });
     });
@@ -7308,6 +7316,14 @@ pub fn refresh_app_prefs(app: &AppWindow) {
     st.set_weave_material(surface.slug().into());
     st.set_phoenix(crate::prefs::phoenix());
     st.set_host_openrgb_client_addr(crate::prefs::host_openrgb_client_addr().into());
+    {
+        let hp = crate::prefs::haptics_profile();
+        let hi = crate::prefs::haptics_intensity();
+        crate::host::set_haptics_profile(i32::from(hp));
+        crate::host::set_haptics_intensity(hi);
+        st.set_host_haptics_profile(crate::host::haptics_profile_idx());
+        st.set_host_haptics_intensity(crate::host::haptics_intensity());
+    }
     st.set_notif_enabled(crate::prefs::notif_enabled());
     st.set_notif_placement(crate::prefs::notif_placement().into());
     {
