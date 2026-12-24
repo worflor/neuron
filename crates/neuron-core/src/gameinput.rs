@@ -40,11 +40,11 @@ const BATTERY_CHARGING: i32 = 3;
 
 const POLL_ACTIVE: Duration = Duration::from_millis(4);
 /// Idle cadence when GameInput's reading callback can't be trusted to wake the poller.
-const POLL_IDLE: Duration = Duration::from_millis(8);
+const POLL_IDLE: Duration = Duration::from_millis(16);
 /// How long every pad must be unchanged before the poller goes idle.
 const IDLE_AFTER: Duration = Duration::from_secs(2);
 /// While idle on the reading callback, the poller still looks this often (battery, a missed wake).
-const IDLE_CHECK: Duration = Duration::from_millis(100);
+const IDLE_CHECK: Duration = Duration::from_millis(250);
 /// Analog change below which GameInput raises no reading callback (stick noise at rest).
 const WAKE_THRESHOLD: f32 = 0.01;
 /// Motion is published for awareness, not control, so 20 Hz is plenty.

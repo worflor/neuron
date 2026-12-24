@@ -41,6 +41,7 @@ pub struct WsStream {
     /// Bytes of a message whose fragments are still arriving (see [`WsStream::poll`]). Empty
     /// between messages; a control frame may legally arrive mid-message and leaves it untouched.
     partial: Vec<u8>,
+    last_read_timeout: Option<Duration>,
     msg_deadline: Option<Instant>,
     fragments_seen: usize,
 }
@@ -82,7 +83,10 @@ impl WsStream {
         // write call is generous for a local obs-websocket peer; the write timeout persists for
         // the whole connection (later frame sends reuse it), while the read timeout is
         // overwritten per-call by `poll` below.
-        sock.set_read_timeout(Some(Duration::from_millis(750))).ok();
+        let mut last_read_timeout = sock
+            .set_read_timeout(Some(Duration::from_millis(750)))
+            .ok()
+            .map(|()| Duration::from_millis(750));
         sock.set_write_timeout(Some(Duration::from_millis(750))).ok();
         // RFC 6455 Section 4.1 requires a 16-byte unpredictable nonce from OS CSPRNG.
         let nonce = os_random_16()?;
@@ -100,7 +104,6 @@ impl WsStream {
         // Read response headers up to the blank line.
         let hs_start = Instant::now();
         let hs_deadline = hs_start + Duration::from_millis(750);
-        sock.set_read_timeout(Some(Duration::from_millis(750))).ok();
         let mut last_timeout_update = hs_start;
         let mut head = Vec::new();
         let mut b = [0u8; 1];
@@ -113,7 +116,11 @@ impl WsStream {
                 ));
             };
             if now.saturating_duration_since(last_timeout_update) >= Duration::from_millis(15) {
-                sock.set_read_timeout(Some(rem.max(Duration::from_millis(1)))).ok();
+                let next_timeout = rem.max(Duration::from_millis(1));
+                last_read_timeout = sock
+                    .set_read_timeout(Some(next_timeout))
+                    .ok()
+                    .map(|()| next_timeout);
                 last_timeout_update = now;
             }
             let n = match sock.read(&mut b) {
@@ -164,6 +171,7 @@ impl WsStream {
             mask_pool,
             mask_pos: 0,
             partial: Vec::new(),
+            last_read_timeout,
             msg_deadline: None,
             fragments_seen: 0,
         })
@@ -218,7 +226,10 @@ impl WsStream {
                 }
                 None => idle,
             };
-            self.sock.set_read_timeout(Some(wait))?;
+            if self.last_read_timeout != Some(wait) {
+                self.sock.set_read_timeout(Some(wait))?;
+                self.last_read_timeout = Some(wait);
+            }
             let mut b0 = [0u8; 1];
             match self.sock.read(&mut b0) {
                 Ok(0) => {
@@ -413,7 +424,10 @@ impl WsStream {
                     self.msg_deadline = None;
                 return Err(io::Error::new(ErrorKind::TimedOut, "incomplete websocket frame"));
             }
-            self.sock.set_read_timeout(Some(rem))?;
+            if self.last_read_timeout != Some(rem) {
+                self.sock.set_read_timeout(Some(rem))?;
+                self.last_read_timeout = Some(rem);
+            }
             match self.sock.read(buf) {
                 Ok(0) => {
                     self.reset_partial();
@@ -675,11 +689,12 @@ mod tests {
             WsStream {
                 sock: client,
                 mask_pool: [0x5A; 256],
-            mask_pos: 0,
+                mask_pos: 0,
                 partial: Vec::new(),
-            msg_deadline: None,
-            fragments_seen: 0,
-        },
+                last_read_timeout: None,
+                msg_deadline: None,
+                fragments_seen: 0,
+            },
             server,
         )
     }

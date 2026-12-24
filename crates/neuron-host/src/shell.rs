@@ -30,13 +30,14 @@
 //!   in under a second, a fault storm escalates and the shell gives up loudly
 //!   rather than spinning — spectral radius < 1, enforced at construction.
 //!
-//! The shell also owns the sweep cadence: expired leases are pruned every
-//! [`SWEEP_PERIOD`] and each release is published on the bus as
-//! `host.layer.released` — teardown stays observable even when nobody is
-//! resolving frames.
+//! The shell also owns lease expiry: it blocks until a command arrives or
+//! the earliest [`Lease::Heartbeat`](crate::arbiter::Lease::Heartbeat) deadline
+//! (`arbiter.next_expiry()`), then prunes expired leases and publishes each
+//! release on the bus as `host.layer.released` — teardown stays observable
+//! even when nobody is resolving frames, with zero idle wakeups.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -339,21 +340,36 @@ fn serve(
     seed: &mut Vec<(Option<SourceId>, SurfaceInfo)>,
     revoked_owners: &mut std::collections::HashSet<SourceId>,
 ) -> Flow {
-    let mut last_sweep = Instant::now();
     loop {
-        match rx.recv_timeout(SWEEP_PERIOD) {
+        let next_expiry = kernel.arbiter.next_expiry();
+        let recv_res = match next_expiry {
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(deadline) => {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    rx.try_recv().map_err(|e| match e {
+                        TryRecvError::Empty => RecvTimeoutError::Timeout,
+                        TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+                    })
+                } else {
+                    rx.recv_timeout(wait)
+                }
+            }
+        };
+        match recv_res {
             Ok(Cmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => return Flow::Stop,
             Ok(cmd) => apply(kernel, seed, revoked_owners, cmd),
             Err(RecvTimeoutError::Timeout) => {}
         }
-        let now = Instant::now();
-        if now.duration_since(last_sweep) >= SWEEP_PERIOD {
-            last_sweep = now;
-            for r in kernel.arbiter.sweep(now) {
-                kernel.bus.publish(
-                    "host.layer.released",
-                    Value::Text(format!("{}/{}", r.surface, r.owner.0)),
-                );
+        if let Some(deadline) = kernel.arbiter.next_expiry() {
+            let now = Instant::now();
+            if deadline <= now {
+                for r in kernel.arbiter.sweep(now) {
+                    kernel.bus.publish(
+                        "host.layer.released",
+                        Value::Text(format!("{}/{}", r.surface, r.owner.0)),
+                    );
+                }
             }
         }
     }

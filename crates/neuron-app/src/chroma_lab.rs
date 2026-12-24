@@ -1151,42 +1151,58 @@ pub fn refresh(app: &AppWindow) {
     let label = |id: u32| lab.note(id).filter(|n| !n.name.is_empty()).map_or_else(|| format!("#{id}"), |n| n.name.clone());
 
     // ── status: facts while a game paints, otherwise why there's nothing ──
-    let focused = st.get_focused_app().to_string();
-    let exe = focused.trim().trim_end_matches(".exe").to_string();
-    let status = match (&lab.game, lab.serving) {
-        (_, false) if !crate::host::active() => "connections are closed · SYSTEM → connections".to_string(),
-        (_, false) if !crate::prefs::host_chroma() => "chroma games are off · SYSTEM → connections".to_string(),
-        (_, false) => "the native chroma server isn't up · SYSTEM → connections says why".to_string(),
+    use std::borrow::Cow;
+    let focused = st.get_focused_app();
+    let exe = focused.as_str().trim().trim_end_matches(".exe");
+    let status: Cow<'_, str> = match (&lab.game, lab.serving) {
+        (_, false) if !crate::host::active() => Cow::Borrowed("connections are closed · SYSTEM → connections"),
+        (_, false) if !crate::prefs::host_chroma() => Cow::Borrowed("chroma games are off · SYSTEM → connections"),
+        (_, false) => Cow::Borrowed("the native chroma server isn't up · SYSTEM → connections says why"),
         (None, true) if !exe.is_empty() && exe != "—" && !exe.to_lowercase().starts_with("neuron") => {
-            format!("waiting for a chroma game · {exe} isn't painting chroma")
+            Cow::Owned(format!("waiting for a chroma game · {exe} isn't painting chroma"))
         }
-        (None, true) => "waiting for a chroma game".to_string(),
-        (Some(_), true) => String::new(),
+        (None, true) => Cow::Borrowed("waiting for a chroma game"),
+        (Some(_), true) => Cow::Borrowed(""),
     };
-    st.set_chroma_lab_status(status.into());
-    st.set_chroma_lab_game(lab.game.as_deref().map(str::to_lowercase).unwrap_or_default().into());
+    if st.get_chroma_lab_status().as_str() != status.as_ref() {
+        st.set_chroma_lab_status(status.as_ref().into());
+    }
+    let game_str = lab.game.as_deref().map(str::to_lowercase).unwrap_or_default();
+    if st.get_chroma_lab_game().as_str() != game_str {
+        st.set_chroma_lab_game(game_str.into());
+    }
     let fresh = kb
         .or(lab.devices.first())
         .and_then(|d| d.last_frame_ms)
         .is_some_and(|t| now.saturating_sub(t) < 1000);
-    st.set_chroma_lab_fresh(fresh);
-    st.set_chroma_lab_fps(kb.map_or(0, |d| d.fps.round() as i32));
+    if st.get_chroma_lab_fresh() != fresh {
+        st.set_chroma_lab_fresh(fresh);
+    }
+    let fps = kb.map_or(0, |d| d.fps.round() as i32);
+    if st.get_chroma_lab_fps() != fps {
+        st.set_chroma_lab_fps(fps);
+    }
     let scene_now = lab.current_look.map(|id| lab.scene_label(id)).unwrap_or_default();
-    st.set_chroma_lab_scene(scene_now.into());
+    if st.get_chroma_lab_scene().as_str() != scene_now {
+        st.set_chroma_lab_scene(scene_now.into());
+    }
     let playing = kb.and_then(|d| d.open_since.map(|_| d.guess));
-    st.set_chroma_lab_now(
-        match playing {
-            Some(Some(id)) => format!("▶ {}", label(id)),
-            Some(None) => "▶ effect".to_string(),
-            None => String::new(),
-        }
-        .into(),
-    );
-    st.set_chroma_lab_capture(if lab.capture_secs >= 1.0 {
-        format!("save {:.0}s", lab.capture_secs.min(60.0)).into()
+    let now_str: Cow<'_, str> = match playing {
+        Some(Some(id)) => Cow::Owned(format!("▶ {}", label(id))),
+        Some(None) => Cow::Borrowed("▶ effect"),
+        None => Cow::Borrowed(""),
+    };
+    if st.get_chroma_lab_now().as_str() != now_str.as_ref() {
+        st.set_chroma_lab_now(now_str.as_ref().into());
+    }
+    let capture_str: Cow<'_, str> = if lab.capture_secs >= 1.0 {
+        Cow::Owned(format!("save {:.0}s", lab.capture_secs.min(60.0)))
     } else {
-        "".into()
-    });
+        Cow::Borrowed("")
+    };
+    if st.get_chroma_lab_capture().as_str() != capture_str.as_ref() {
+        st.set_chroma_lab_capture(capture_str.as_ref().into());
+    }
 
     // ── the board: live, replaying an effect, or through the lens ──
     let replay_id = u32::try_from(st.get_chroma_lab_replay())

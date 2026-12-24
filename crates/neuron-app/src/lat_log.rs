@@ -60,6 +60,7 @@ fn env_enabled() -> bool {
 }
 
 /// Is latency logging currently on — by environment, or by the flag file existing right now?
+#[cfg(test)]
 pub fn logging_on() -> bool {
     logging_on_in(&neuron::runroot::run_root())
 }
@@ -70,6 +71,7 @@ pub fn logging_on() -> bool {
 /// the app is normally running while its own tests are, so a test that created the real flag file
 /// would silently start a latency capture on the live instance — and a test that deleted it would end
 /// a capture someone was in the middle of taking.
+#[cfg(test)]
 fn logging_on_in(root: &std::path::Path) -> bool {
     env_enabled() || root.join(FLAG_FILE).exists()
 }
@@ -95,6 +97,7 @@ pub fn report_now() -> String {
 pub fn start() {
     let root = neuron::runroot::run_root();
     let log = root.join(LOG_FILE);
+    let flag = root.join(FLAG_FILE);
     if env_enabled() {
         eprintln!("[latency] NEURON_LATENCY set — per-stage input latency -> {}", log.display());
     }
@@ -102,7 +105,7 @@ pub fn start() {
         let mut was_on = false;
         loop {
             std::thread::sleep(TICK);
-            let on = logging_on();
+            let on = env_enabled() || flag.exists();
             if on && !was_on {
                 // Startup and idle samples (config loads, device enumeration, the first paint) are not
                 // input latency, and would sit in every percentile for the rest of the capture. Clear

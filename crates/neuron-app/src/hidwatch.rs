@@ -523,6 +523,7 @@ fn arm_new(
     // PHASE 1 — decide and claim, spawning NOTHING yet. The seed countdown must be fully known before
     // any reader starts: a fast reader could otherwise finish its seed and drive the count to zero,
     // opening the readiness gate, while we are still discovering the collection whose seed matters.
+    let reg = neuron::registry::shared();
     let mut to_spawn = Vec::new();
     for info in infos {
         // Three ways a readable collection earns a reader — each carries its OWN vendor/shape gate,
@@ -545,7 +546,7 @@ fn arm_new(
             && mouse_pids.contains(&info.pid)
             && ((info.usage_page == 0x0001 && info.usage == 0x0000) || info.usage_page >= 0xFF00);
         // Readers outlive this pass, so each owns a clone of its definition.
-        let event_def = neuron::registry::shared().devices.iter().find(|d| {
+        let event_def = reg.devices.iter().find(|d| {
             d.vendor_id == info.vid
                 && d.product_ids().any(|p| p == info.pid)
                 && d.event_pipe_matches(info.usage_page, info.usage, info.feature_len)

@@ -683,12 +683,32 @@ pub fn render_palette_sampled_into(
         Field::Emissive(lights) => pixels.extend(lights.iter().map(|&lin| Rgb::from_linear(lin))),
         Field::Scalar(cells) => {
             let prepared = spectrum.prepare(t);
-            pixels.extend(cells.iter().enumerate().map(|(i, cell)| {
-                let u = if addressing == PaletteAddressing::Field { cell.u } else {
-                    crate::pattern::placement_coordinate(bounds, i / cols.max(1) as usize, i % cols.max(1) as usize)
-                };
-                prepared.at_with_sampling(u, sampling.cyclic, sampling.boundary).scale_f(cell.intensity)
-            }));
+            pixels.reserve(cells.len());
+            if addressing == PaletteAddressing::Field {
+                for cell in cells {
+                    pixels.push(
+                        prepared
+                            .at_with_sampling(cell.u, sampling.cyclic, sampling.boundary)
+                            .scale_f(cell.intensity),
+                    );
+                }
+            } else {
+                let stride = cols.max(1) as usize;
+                let (mut r, mut c) = (0usize, 0usize);
+                for cell in cells {
+                    let u = crate::pattern::placement_coordinate(bounds, r, c);
+                    pixels.push(
+                        prepared
+                            .at_with_sampling(u, sampling.cyclic, sampling.boundary)
+                            .scale_f(cell.intensity),
+                    );
+                    c += 1;
+                    if c == stride {
+                        c = 0;
+                        r += 1;
+                    }
+                }
+            }
         }
     }
 }

@@ -120,7 +120,15 @@ pub struct Confirmation {
     pub dpi_stages: Vec<u16>,
 }
 
-static SINK: OnceLock<Mutex<Option<Sender<Confirmation>>>> = OnceLock::new();
+type ConfirmCallback = std::sync::Arc<dyn Fn(Confirmation) + Send + Sync>;
+
+#[derive(Clone)]
+enum ConfirmTarget {
+    Channel(Sender<Confirmation>),
+    Callback(ConfirmCallback),
+}
+
+static SINK: OnceLock<Mutex<Option<ConfirmTarget>>> = OnceLock::new();
 static LAST_DPI_TARGET: Mutex<Option<(u16, String)>> = Mutex::new(None);
 
 /// The most recent device target `(pid, unit)` passed to [`dpi`] or [`dpi_unit`].
@@ -239,26 +247,34 @@ fn dpi_since_key(pid: u16, unit: Option<&str>, since: Instant) -> Option<u32> {
     (b.dpi > 0 && b.at.is_some_and(|t| t > since)).then_some(b.dpi)
 }
 
-fn cell() -> &'static Mutex<Option<Sender<Confirmation>>> {
+fn cell() -> &'static Mutex<Option<ConfirmTarget>> {
     SINK.get_or_init(|| Mutex::new(None))
 }
 
 /// Register (or, with `None`, detach) the consumer of confirmations. The app's notification engine
 /// passes the producing end of its channel here; a bring-up log sink does the same. Replaces any
-/// prior sink.
+/// prior sink atomically under one lock.
 pub fn set_sink(tx: Option<Sender<Confirmation>>) {
-    if let Ok(mut g) = cell().lock() {
-        *g = tx;
-    }
+    *cell().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = tx.map(ConfirmTarget::Channel);
 }
 
-/// Deliver a confirmation to the registered sink, if any. The `Sender` is cloned out from under the
-/// lock before sending, so no consumer code ever runs while the lock is held. No-op when no sink is
-/// registered. This is the single emission path; everything above it is a typed constructor.
+/// Register a direct zero-hop callback sink for confirmations, avoiding an intermediate
+/// forwarding thread when the consumer maps `Confirmation` into its own channel enum.
+pub fn set_callback(cb: Option<ConfirmCallback>) {
+    *cell().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = cb.map(ConfirmTarget::Callback);
+}
+
+/// Deliver a confirmation to the registered sink, if any. The target is cloned out from under the
+/// lock before invoking, so no consumer code ever runs while the lock is held. No-op when no sink
+/// is registered. This is the single emission path; everything above it is a typed constructor.
 pub fn emit(c: Confirmation) {
-    let tx = cell().lock().ok().and_then(|g| g.clone());
-    if let Some(tx) = tx {
-        let _ = tx.send(c);
+    let target = cell().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    match target {
+        Some(ConfirmTarget::Callback(cb)) => cb(c),
+        Some(ConfirmTarget::Channel(tx)) => {
+            let _ = tx.send(c);
+        }
+        None => {}
     }
 }
 

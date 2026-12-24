@@ -657,8 +657,10 @@ fn run_lane(shared: Arc<(Mutex<Shared>, Condvar)>, seed: Option<HeroSeed>, hero_
             continue;
         };
         let elapsed = neuron::pattern::render_epoch().elapsed();
-        sample_representative_keys(&mut empty_hub, &mut demo_step, elapsed);
         let hero = id == SurfaceId::Hero;
+        if !hero {
+            sample_representative_keys(&mut empty_hub, &mut demo_step, elapsed);
+        }
         let param_preview = desired.param_previews.iter().find(|preview| preview.id == id);
         let selected_catalog = !hero && param_preview.is_none() && desired.selected.as_ref() == Some(&id)
             && desired.tiles.iter().find(|tile| tile.id == id).is_some_and(|tile| same_configuration(&tile.layers, &desired.layers));

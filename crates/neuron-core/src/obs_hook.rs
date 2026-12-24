@@ -15,7 +15,7 @@
 //! macro — and therefore any bindable key, button, or gesture — can switch a
 //! scene or toggle the stream, with no new Action variant and no new UI.
 
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use serde_json::Value;
 
@@ -23,19 +23,20 @@ use serde_json::Value;
 /// `obs_stream`, …); `arg` is the macro's JSON argument (a scene name,
 /// "toggle", …) — the same `serde_json::Value` `run_act` already threads.
 type ObsSink = Box<dyn Fn(&str, &Value) -> (bool, String) + Send + Sync>;
+type SharedObsSink = Arc<dyn Fn(&str, &Value) -> (bool, String) + Send + Sync>;
 
 // RwLock, not OnceLock alone: the app re-installs (or clears) the sink as the
 // CONNECTIONS toggle opens and closes the OBS connection at runtime.
-static OBS_SINK: OnceLock<RwLock<Option<ObsSink>>> = OnceLock::new();
+static OBS_SINK: OnceLock<RwLock<Option<SharedObsSink>>> = OnceLock::new();
 
-fn cell() -> &'static RwLock<Option<ObsSink>> {
+fn cell() -> &'static RwLock<Option<SharedObsSink>> {
     OBS_SINK.get_or_init(|| RwLock::new(None))
 }
 
 /// Install (or replace) the OBS forwarder. The app calls this when it brings
 /// the OBS connection up.
 pub fn set_sink(f: ObsSink) {
-    *cell().write().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    *cell().write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::from(f));
 }
 
 /// Clear the forwarder — OBS verbs then report "not connected". The app calls
@@ -48,8 +49,8 @@ pub fn clear_sink() {
 /// (the caller reports "OBS not connected"); `Some((ok,msg))` = the sink ran.
 #[must_use]
 pub fn dispatch(verb: &str, arg: &Value) -> Option<(bool, String)> {
-    let g = cell().read().unwrap_or_else(|e| e.into_inner());
-    g.as_ref().map(|f| f(verb, arg))
+    let sink = cell().read().unwrap_or_else(|e| e.into_inner()).clone()?;
+    Some(sink(verb, arg))
 }
 
 #[cfg(test)]

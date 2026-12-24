@@ -1338,6 +1338,35 @@ pub struct Radial {
     // speed·dir·dt; wraps naturally in [0,1). A live direction flip just reverses the increment (no jump).
     spin_phase: f64,
     last_t: Duration,
+    /// Cached per-cell `(ang, intensity)` polar geometry for `polar_dims` — avoids `r*c` `atan2` + `sqrt` per frame.
+    polar_dims: (u8, u8),
+    polar: Vec<(f32, f32)>,
+}
+
+impl Radial {
+    fn ensure_polar(&mut self, dims: (u8, u8)) {
+        if self.polar_dims == dims && self.polar.len() == dims.0 as usize * dims.1 as usize {
+            return;
+        }
+        let (r, c) = (dims.0 as usize, dims.1 as usize);
+        self.polar.clear();
+        self.polar.reserve(r * c);
+        let cx = (c as f32 - 1.0) / 2.0;
+        let cy = (r as f32 - 1.0) / 2.0;
+        let max_rad = (cx * cx + cy * cy).sqrt().max(1.0);
+        let inv_tau = 1.0 / (2.0 * std::f32::consts::PI);
+        for y in 0..r {
+            let dy = y as f32 - cy;
+            for x in 0..c {
+                let dx = x as f32 - cx;
+                let ang = dy.atan2(dx) * inv_tau + 0.5;
+                let rad = (dx * dx + dy * dy).sqrt() / max_rad;
+                let intensity = (1.0 - 0.30 * rad).clamp(0.0, 1.0);
+                self.polar.push((ang, intensity));
+            }
+        }
+        self.polar_dims = dims;
+    }
 }
 
 impl Pattern for Radial {
@@ -1356,25 +1385,45 @@ impl Pattern for Radial {
         self.speed = p.f32("speed", 1.0);
     }
 
-    fn advance(&mut self, ctx: &FrameContext, _geom: &LayerGeometry) {
+    fn advance(&mut self, ctx: &FrameContext, geom: &LayerGeometry) {
         const SPIN_RATE: f64 = 0.15;
         let dir = if matches!(self.direction, 1 | 2) { -1.0 } else { 1.0 };
         let dt = ctx.dt.as_secs_f64();
         self.spin_phase = (self.spin_phase + dt * f64::from(self.speed) * SPIN_RATE * dir).rem_euclid(2.0);
+        self.ensure_polar(geom.board_dims);
     }
 
     fn emit(&self, _ctx: &EmitContext, geom: &LayerGeometry) -> Field {
         let (r, c) = (geom.board_dims.0 as usize, geom.board_dims.1 as usize);
-        let mut cells = vec![Cell::default(); r * c];
+        let n = r * c;
+        let spin = self.spin_phase as f32;
+        if self.polar_dims == geom.board_dims && self.polar.len() == n {
+            let fast_wrap = (0.0..2.0).contains(&spin);
+            let cells = self
+                .polar
+                .iter()
+                .map(|&(ang, intensity)| {
+                    let s = ang + spin;
+                    let u = if fast_wrap {
+                        if s >= 2.0 { s - 2.0 } else { s }
+                    } else {
+                        s.rem_euclid(2.0)
+                    };
+                    Cell::new(u, intensity)
+                })
+                .collect();
+            return Field::Scalar(cells);
+        }
+        let mut cells = vec![Cell::default(); n];
         let cx = (c as f32 - 1.0) / 2.0;
         let cy = (r as f32 - 1.0) / 2.0;
         let max_rad = (cx * cx + cy * cy).sqrt().max(1.0);
-        let spin = self.spin_phase as f32;
+        let inv_tau = 1.0 / (2.0 * std::f32::consts::PI);
         for y in 0..r {
+            let dy = y as f32 - cy;
             for x in 0..c {
                 let dx = x as f32 - cx;
-                let dy = y as f32 - cy;
-                let ang = dy.atan2(dx) / (2.0 * std::f32::consts::PI) + 0.5;
+                let ang = dy.atan2(dx) * inv_tau + 0.5;
                 let u = (ang + spin).rem_euclid(2.0);
                 let rad = (dx * dx + dy * dy).sqrt() / max_rad;
                 let intensity = 1.0 - 0.30 * rad;
@@ -1392,6 +1441,7 @@ impl Pattern for Radial {
         let dt = t.saturating_sub(self.last_t).as_secs_f64();
         self.last_t = self.last_t.max(t);
         self.spin_phase = (self.spin_phase + dt * f64::from(self.speed) * 0.15 * if matches!(self.direction, 1 | 2) { -1.0 } else { 1.0 }).rem_euclid(2.0);
+        self.ensure_polar((rows, cols));
         self.emit(&EmitContext { elapsed: t }, &LayerGeometry {
             bounds: Bounds::board(rows, cols), region: Vec::new(), board_dims: (rows, cols),
         })
@@ -2422,35 +2472,30 @@ impl Pattern for Comet {
             return Field::Scalar(Vec::new());
         }
 
-        let mut inten = vec![0.0f32; n];
-        let mut ucoord = vec![0.0f32; n];
+        let mut cells = vec![Cell::new(0.0, 0.0); n];
 
         for b in &self.comets {
             if b.respawn <= 0.0 {
-                draw_comet(&mut inten, &mut ucoord, b, r, c);
+                draw_comet(&mut cells, b, r, c);
             }
         }
 
         if !self.trails {
-            for i in 0..n {
-                let v = self.burst[i];
+            for (cell, &v) in cells.iter_mut().zip(&self.burst) {
                 if v > 0.0 {
                     let bi = v.min(1.0);
-                    if bi > inten[i] {
-                        inten[i] = bi;
-                        ucoord[i] = v.min(1.0);
+                    if bi > cell.intensity {
+                        cell.intensity = bi;
+                        cell.u = bi;
                     }
                 }
             }
-            let cells = (0..n).map(|i| Cell::new(ucoord[i], inten[i])).collect();
             Field::Scalar(cells)
         } else {
-            let mut cells = Vec::with_capacity(n);
-            for i in 0..n {
-                let live = Cell::new(ucoord[i], inten[i]);
+            for (i, cell) in cells.iter_mut().enumerate() {
                 let sediment = self.trail_field.get(i).copied().unwrap_or_default();
                 let burst_v = self.burst.get(i).copied().unwrap_or(0.0);
-                cells.push(compose_comet_cell(live, sediment, burst_v));
+                *cell = compose_comet_cell(*cell, sediment, burst_v);
             }
             Field::Scalar(cells)
         }
@@ -2507,15 +2552,18 @@ impl Pattern for Comet {
 /// Per-comet `trail` length and `bright` head intensity give every comet its own look. Sampled in
 /// sub-cell steps with a small anti-aliased footprint so the streak stays continuous at any slant; each
 /// cell keeps the MAX-intensity contribution (and its u) — the "lighten" of overlapping streaks.
-fn draw_comet(inten: &mut [f32], ucoord: &mut [f32], b: &CometBody, r: usize, c: usize) {
+fn draw_comet(cells: &mut [Cell], b: &CometBody, r: usize, c: usize) {
     const SAMPLE_STEP: f32 = 0.4;
     const REACH: f32 = 1.1;
+    const REACH_SQ: f32 = REACH * REACH;
+    const INV_REACH: f32 = 1.0 / REACH;
     let trail = b.trail.max(2.0);
+    let inv_trail = 1.0 / trail;
     let mut d = 0.0;
     while d <= trail {
         // photographic streak falloff (f^1.6): the head burns sharp and the tail dims fast, so the
         // streak has a crisp leading edge instead of a linear ramp that glows too long at the rear.
-        let f = (1.0 - d / trail).powf(1.6); // 1 at the head → 0 at the tail end
+        let f = (1.0 - d * inv_trail).powf(1.6); // 1 at the head → 0 at the tail end
         let whiteness = ((f - 0.7) / 0.3).clamp(0.0, 1.0); // only the front of the streak whitens
         let v = b.bright * f;
         if v > 0.0 {
@@ -2523,22 +2571,32 @@ fn draw_comet(inten: &mut [f32], ucoord: &mut [f32], b: &CometBody, r: usize, c:
             let bx = px.floor() as isize;
             let by = py.floor() as isize;
             for dy in -1..=2 {
+                let gy = by + dy;
+                if gy < 0 || gy >= r as isize {
+                    continue;
+                }
+                let ddy = py - gy as f32;
+                let ddy2 = ddy * ddy;
+                if ddy2 >= REACH_SQ {
+                    continue;
+                }
+                let row_off = gy as usize * c;
                 for dx in -1..=2 {
                     let gx = bx + dx;
-                    let gy = by + dy;
-                    if gx < 0 || gy < 0 || gx >= c as isize || gy >= r as isize {
+                    if gx < 0 || gx >= c as isize {
                         continue;
                     }
-                    let dist = ((px - gx as f32).powi(2) + (py - gy as f32).powi(2)).sqrt();
-                    let w = (1.0 - dist / REACH).clamp(0.0, 1.0);
-                    if w <= 0.0 {
+                    let ddx = px - gx as f32;
+                    let dist_sq = ddx * ddx + ddy2;
+                    if dist_sq >= REACH_SQ {
                         continue;
                     }
+                    let w = 1.0 - dist_sq.sqrt() * INV_REACH;
                     let sample = v * w;
-                    let i = gy as usize * c + gx as usize;
-                    if sample > inten[i] {
-                        inten[i] = sample;
-                        ucoord[i] = whiteness;
+                    let cell = &mut cells[row_off + gx as usize];
+                    if sample > cell.intensity {
+                        cell.intensity = sample;
+                        cell.u = whiteness;
                     }
                 }
             }
@@ -3043,25 +3101,64 @@ impl Flow {
         if n == 0 {
             return Field::Scalar(cells);
         }
-        let t1 = self.phases[0] as f32;
-        let t2 = self.phases[1] as f32;
-        let t3 = self.phases[2] as f32;
-        for y in 0..r {
-            let ny = if r > 1 { y as f32 / (r as f32 - 1.0) } else { 0.5 };
+        let t1_tau = self.phases[0] as f32 * TAU;
+        let t2_tau = self.phases[1] as f32 * TAU;
+        let t3_tau = self.phases[2] as f32 * TAU;
+        let t4_tau = self.phases[3] as f32 * TAU;
+        let t5_tau = self.phases[4] as f32 * TAU;
+        let inv_r = if r > 1 { 1.0 / (r as f32 - 1.0) } else { 0.0 };
+        let inv_c = if c > 1 { 1.0 / (c as f32 - 1.0) } else { 0.0 };
+
+        // Separable angle-addition factorization: precompute x-only (sin, cos) terms once,
+        // hoist y-only trig to the outer loop → 2*(r+c) trig ops instead of 5*r*c.
+        if c <= 64 {
+            let mut sx1 = [0.0f32; 64];
+            let mut cx1 = [0.0f32; 64];
+            let mut sx2 = [0.0f32; 64];
+            let mut cx2 = [0.0f32; 64];
+            let mut b1_x = [0.0f32; 64];
             for x in 0..c {
-                let nx = if c > 1 { x as f32 / (c as f32 - 1.0) } else { 0.5 };
-                // u: three incommensurate sine flows over space+time → an organic walk across the palette.
-                let h1 = (nx * 1.5 + ny * 0.6 + t1 * TAU).sin();
-                let h2 = (nx * 0.7 - ny * 1.3 + t2 * TAU).sin();
-                let h3 = (ny * 2.1 + t3 * TAU).sin();
-                let drift = h1 * 0.5 + h2 * 0.3 + h3 * 0.2; // -1..1
+                let nx = if c > 1 { x as f32 * inv_c } else { 0.5 };
+                (sx1[x], cx1[x]) = (nx * 1.5).sin_cos();
+                (sx2[x], cx2[x]) = (nx * 0.7).sin_cos();
+                b1_x[x] = (nx * 1.1 - t4_tau).sin() * 0.6;
+            }
+            let (sx1, cx1, sx2, cx2, b1_x) = (&sx1[..c], &cx1[..c], &sx2[..c], &cx2[..c], &b1_x[..c]);
+            for y in 0..r {
+                let ny = if r > 1 { y as f32 * inv_r } else { 0.5 };
+                let (sy1, cy1) = (ny * 0.6 + t1_tau).sin_cos();
+                let (sy2, cy2) = (-ny * 1.3 + t2_tau).sin_cos();
+                let h3_term = (ny * 2.1 + t3_tau).sin() * 0.2;
+                let b2_term = (ny * 1.7 + t5_tau).sin() * 0.4;
+                let row = &mut cells[y * c..(y + 1) * c];
+                for x in 0..c {
+                    let h1 = sx1[x] * cy1 + cx1[x] * sy1;
+                    let h2 = sx2[x] * cy2 + cx2[x] * sy2;
+                    let drift = h1 * 0.5 + h2 * 0.3 + h3_term;
+                    let u = (0.5 + 0.5 * drift).clamp(0.0, 1.0);
+                    let lum = 0.5 + 0.5 * (b1_x[x] + b2_term);
+                    let v = (0.30 + 0.70 * lum).clamp(0.0, 1.0);
+                    row[x] = Cell::new(u, v);
+                }
+            }
+            return Field::Scalar(cells);
+        }
+
+        for y in 0..r {
+            let ny = if r > 1 { y as f32 * inv_r } else { 0.5 };
+            let h3_term = (ny * 2.1 + t3_tau).sin() * 0.2;
+            let b2_term = (ny * 1.7 + t5_tau).sin() * 0.4;
+            let row = &mut cells[y * c..(y + 1) * c];
+            for (x, cell) in row.iter_mut().enumerate().take(c) {
+                let nx = if c > 1 { x as f32 * inv_c } else { 0.5 };
+                let h1 = (nx * 1.5 + ny * 0.6 + t1_tau).sin();
+                let h2 = (nx * 0.7 - ny * 1.3 + t2_tau).sin();
+                let drift = h1 * 0.5 + h2 * 0.3 + h3_term;
                 let u = (0.5 + 0.5 * drift).clamp(0.0, 1.0);
-                // intensity: a SEPARATE, slower luminance undulation so bands stand out in depth.
-                let b1 = (nx * 1.1 - self.phases[3] as f32 * TAU).sin();
-                let b2 = (ny * 1.7 + self.phases[4] as f32 * TAU).sin();
-                let lum = 0.5 + 0.5 * (b1 * 0.6 + b2 * 0.4);
+                let b1 = (nx * 1.1 - t4_tau).sin();
+                let lum = 0.5 + 0.5 * (b1 * 0.6 + b2_term);
                 let v = (0.30 + 0.70 * lum).clamp(0.0, 1.0);
-                cells[y * c + x] = Cell::new(u, v);
+                *cell = Cell::new(u, v);
             }
         }
         Field::Scalar(cells)
@@ -4723,6 +4820,7 @@ pub struct RenderScratch {
     pub output: Vec<Rgb>,
     layer: Vec<Rgb>,
     duck: Vec<f32>,
+    region_mask: Vec<bool>,
 }
 
 impl RenderScratch {
@@ -4731,6 +4829,7 @@ impl RenderScratch {
     pub fn retained_bytes(&self) -> usize {
         (self.output.capacity() + self.layer.capacity()) * std::mem::size_of::<Rgb>()
             + self.duck.capacity() * std::mem::size_of::<f32>()
+            + self.region_mask.capacity()
     }
 }
 
@@ -4788,8 +4887,8 @@ impl Compositor {
     pub fn render_into(&mut self, rows: u8, cols: u8, t: Duration, scratch: &mut RenderScratch) {
         let n = rows as usize * cols as usize;
         let out = &mut scratch.output;
+        out.clear();
         out.resize(n, Rgb::BLACK);
-        out.fill(Rgb::BLACK);
         for (index, layer) in self.layers.iter_mut().enumerate() {
             if !layer.enabled {
                 continue;
@@ -4811,13 +4910,43 @@ impl Compositor {
                 &mut scratch.layer,
             );
             let px = &scratch.layer;
-            if layer.duck {
-                crate::effects::duck_weights(px, |i| layer.covers(i), rows as usize, cols as usize, &mut scratch.duck);
-            }
-            for i in 0..n {
-                if layer.covers(i) {
-                    let under = if layer.duck { crate::effects::duck_px(out[i], scratch.duck[i], layer.opacity) } else { out[i] };
-                    out[i] = crate::effects::blend_px_opacity(under, px[i], layer.blend, layer.opacity);
+            if layer.region.is_empty() {
+                if layer.duck {
+                    crate::effects::duck_weights(px, |_| true, rows as usize, cols as usize, &mut scratch.duck);
+                    for ((dst, &src), &duck) in out.iter_mut().zip(px).zip(&scratch.duck) {
+                        let under = crate::effects::duck_px(*dst, duck, layer.opacity);
+                        *dst = crate::effects::blend_px_opacity(under, src, layer.blend, layer.opacity);
+                    }
+                } else {
+                    for (dst, &src) in out.iter_mut().zip(px) {
+                        *dst = crate::effects::blend_px_opacity(*dst, src, layer.blend, layer.opacity);
+                    }
+                }
+            } else {
+                if layer.duck {
+                    scratch.region_mask.clear();
+                    scratch.region_mask.resize(n, false);
+                    for &idx in &layer.region {
+                        if let Some(slot) = scratch.region_mask.get_mut(idx as usize) {
+                            *slot = true;
+                        }
+                    }
+                    let mask = &scratch.region_mask;
+                    crate::effects::duck_weights(px, |i| mask[i], rows as usize, cols as usize, &mut scratch.duck);
+                    for &idx in &layer.region {
+                        let i = idx as usize;
+                        if i < n {
+                            let under = crate::effects::duck_px(out[i], scratch.duck[i], layer.opacity);
+                            out[i] = crate::effects::blend_px_opacity(under, px[i], layer.blend, layer.opacity);
+                        }
+                    }
+                } else {
+                    for &idx in &layer.region {
+                        let i = idx as usize;
+                        if i < n {
+                            out[i] = crate::effects::blend_px_opacity(out[i], px[i], layer.blend, layer.opacity);
+                        }
+                    }
                 }
             }
         }

@@ -793,14 +793,14 @@ fn render_material_bufs(
     let t = t * 0.5;
     // HQ: render ABOVE the display size (tiles ~168px) so the swatch downsamples crisp, not blurry.
     let (w, h) = (220usize, 132usize); // 5:3 aspect
-    crate::weave::material_previews_rgba(mats, w, h, t)
-        .into_iter()
-        .map(|rgba| {
-            let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w as u32, h as u32);
-            buf.make_mut_bytes().copy_from_slice(&rgba);
-            buf
-        })
-        .collect()
+    crate::weave::material_previews_with(
+        mats,
+        w,
+        h,
+        t,
+        || SharedPixelBuffer::<Rgba8Pixel>::new(w as u32, h as u32),
+        SharedPixelBuffer::make_mut_bytes,
+    )
 }
 
 /// Upload rendered swatches into the gallery rows IN PLACE (UI thread). Row
@@ -11732,9 +11732,15 @@ fn refresh_light_owner(app: &AppWindow, sh: &SharedRt) {
         Suppressed(name) => (false, true, name),
     };
     let st = app.global::<State>();
-    st.set_light_foreign(painting);
-    st.set_light_suppressed(suppressed);
-    st.set_light_foreign_app(name.into());
+    if st.get_light_foreign() != painting {
+        st.set_light_foreign(painting);
+    }
+    if st.get_light_suppressed() != suppressed {
+        st.set_light_suppressed(suppressed);
+    }
+    if st.get_light_foreign_app().as_str() != name {
+        st.set_light_foreign_app(name.into());
+    }
 }
 
 fn install_saved_catalog(app: &AppWindow, result: Result<crate::light_metadata::SavedCatalog, String>) {

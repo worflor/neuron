@@ -116,16 +116,29 @@ impl Rgb {
     }
 
     /// Convert linear light float channels [0.0..=1.0] back to sRGB 8-bit bytes.
+    /// Uses an exact 255-threshold monotonic lookup table (8 comparisons, zero `powf` calls per channel).
     #[must_use]
     pub fn from_linear(linear: [f32; 3]) -> Self {
-        let srgb = |v: f32| {
-            let v = v.clamp(0.0, 1.0);
-            let c = if v <= 0.0031308 {
-                12.92 * v
-            } else {
-                1.055 * v.powf(1.0 / 2.4) - 0.055
-            };
-            (c * 255.0).round().clamp(0.0, 255.0) as u8
+        static THRESHOLDS: std::sync::OnceLock<[f32; 255]> = std::sync::OnceLock::new();
+        let thresh = THRESHOLDS.get_or_init(|| {
+            std::array::from_fn(|k| {
+                let c = (k as f64 + 0.5) / 255.0;
+                let v = if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                };
+                v as f32
+            })
+        });
+        let srgb = |v: f32| -> u8 {
+            if v.is_nan() || v <= 0.0 {
+                return 0;
+            }
+            if v >= 1.0 {
+                return 255;
+            }
+            thresh.partition_point(|&t| v >= t) as u8
         };
         Rgb::new(srgb(linear[0]), srgb(linear[1]), srgb(linear[2]))
     }
@@ -541,7 +554,8 @@ impl LightingDef {
         // data_size of 0x46 regardless of the painted span — short rows still ship 0x46 or
         // the firmware ACKs and ignores the frame. MATRIX (extended 0x0F/0x03) keeps the
         // length-derived data_size (Naga byte-identical).
-        let mut args = cf.args.clone();
+        let mut args = Vec::with_capacity(cf.args.len() + 3 + span.len() * 3);
+        args.extend_from_slice(&cf.args);
         args.push(row as u8);
         args.push(0);
         args.push((span.len() - 1) as u8);
@@ -1195,28 +1209,39 @@ pub struct Broadcast {
     pub recording: bool,
 }
 
-fn broadcast_slot() -> &'static Mutex<Option<Broadcast>> {
-    static B: OnceLock<Mutex<Option<Broadcast>>> = OnceLock::new();
-    B.get_or_init(|| Mutex::new(None))
-}
+// Lock-free bit-packed broadcast state: 0 = None; bit 7 = Some, bits 0..2 = flags.
+static BROADCAST_BITS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const BROADCAST_SOME: u8 = 0x80;
 
 /// Publish the freshest broadcast state for the `onair` pattern to visualise. The app's OBS
 /// follower calls this on every announced change, and pushes a disconnected default when the
 /// connection tears down — so the pattern can never render a stale "live".
 pub fn publish_broadcast(b: Broadcast) {
-    *broadcast_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(b);
+    let bits = BROADCAST_SOME
+        | u8::from(b.connected)
+        | (u8::from(b.streaming) << 1)
+        | (u8::from(b.recording) << 2);
+    BROADCAST_BITS.store(bits, std::sync::atomic::Ordering::Release);
 }
 
 /// The most recently published broadcast state (`None` before the first publish — renders dark,
 /// honest). `pub(crate)` — only the pattern pulls it; the app is the writer.
 pub(crate) fn latest_broadcast() -> Option<Broadcast> {
-    *broadcast_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    let bits = BROADCAST_BITS.load(std::sync::atomic::Ordering::Acquire);
+    if bits & BROADCAST_SOME == 0 {
+        return None;
+    }
+    Some(Broadcast {
+        connected: bits & 1 != 0,
+        streaming: bits & 2 != 0,
+        recording: bits & 4 != 0,
+    })
 }
 
 /// Test-only reset, mirroring [`clear_vitals`].
 #[cfg(test)]
 pub(crate) fn clear_broadcast() {
-    *broadcast_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    BROADCAST_BITS.store(0, std::sync::atomic::Ordering::Release);
 }
 
 // ── the live GAME feed: the Chroma lab pushes, the `gamelight` pattern pulls ──────────────
@@ -1278,26 +1303,33 @@ pub struct HoldState {
     pub sniper: bool,
 }
 
-fn hold_slot() -> &'static Mutex<Option<HoldState>> {
-    static H: OnceLock<Mutex<Option<HoldState>>> = OnceLock::new();
-    H.get_or_init(|| Mutex::new(None))
-}
+// Lock-free bit-packed hold state: 0 = None; bit 7 = Some, bits 0..1 = flags.
+static HOLD_BITS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const HOLD_SOME: u8 = 0x80;
 
 /// Publish the current hold state — the dispatch loop calls this on edges (and cheaply per
-/// tick: one lock, one copy).
+/// tick: one lock-free atomic store).
 pub fn publish_hold(h: HoldState) {
-    *hold_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(h);
+    let bits = HOLD_SOME | u8::from(h.layer) | (u8::from(h.sniper) << 1);
+    HOLD_BITS.store(bits, std::sync::atomic::Ordering::Release);
 }
 
 /// The latest hold state (`None` before the live loop first publishes — renders dark).
 pub(crate) fn latest_hold() -> Option<HoldState> {
-    *hold_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    let bits = HOLD_BITS.load(std::sync::atomic::Ordering::Acquire);
+    if bits & HOLD_SOME == 0 {
+        return None;
+    }
+    Some(HoldState {
+        layer: bits & 1 != 0,
+        sniper: bits & 2 != 0,
+    })
 }
 
 /// Test-only reset, mirroring [`clear_vitals`].
 #[cfg(test)]
 pub(crate) fn clear_hold() {
-    *hold_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    HOLD_BITS.store(0, std::sync::atomic::Ordering::Release);
 }
 
 // ── the SIGNAL channels: macros write, the `signal` pattern pulls ────────────────────────
@@ -1736,7 +1768,7 @@ impl<'a> Lights<'a> {
         let mut next = run_start; // deadline-pacing anchor (separate from the wall-clock phase).
         while !stop() && run_start.elapsed().as_secs_f64() < secs as f64 {
             let fps = fps().clamp(1, MAX_STREAM_FPS);
-            let dt = Duration::from_millis(1000 / u64::from(fps));
+            let dt = Duration::from_secs(1) / fps;
             let frame = produce(crate::pattern::render_elapsed_time(), fps)?;
             anyhow::ensure!(frame.len() == usize::from(self.def.rows) * cols, "producer frame shape mismatch");
             if stop() { break; }
@@ -1815,7 +1847,7 @@ impl<'a> Lights<'a> {
         let mut next = run_start;
         while !stop() && run_start.elapsed().as_secs_f64() < secs as f64 {
             let fps = fps().clamp(1, MAX_STREAM_FPS);
-            let dt = Duration::from_millis(1000 / u64::from(fps));
+            let dt = Duration::from_secs(1) / fps;
             let frame = produce(crate::pattern::render_elapsed_time(), fps)?;
             anyhow::ensure!(frame.len() == self.def.led_count(), "producer frame shape mismatch");
             if stop() {

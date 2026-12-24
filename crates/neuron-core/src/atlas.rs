@@ -433,10 +433,16 @@ fn openrgb_collections(o: &OpenRgb) -> Vec<Collection> {
 
 fn file() -> Option<&'static File> {
     static F: OnceLock<Option<File>> = OnceLock::new();
-    F.get_or_init(|| toml::from_str::<File>(ATLAS).ok()).as_ref()
+    F.get_or_init(|| {
+        toml::from_str::<File>(ATLAS).ok().map(|mut f| {
+            f.keyboard.sort_unstable_by_key(|k| k.pid);
+            f
+        })
+    })
+    .as_ref()
 }
 
-/// Every keyboard in the atlas.
+/// Every keyboard in the atlas (sorted by `pid` for O(log n) lookup).
 #[must_use]
 pub fn keyboards() -> &'static [Keyboard] {
     file().map_or(&[], |f| f.keyboard.as_slice())
@@ -449,14 +455,22 @@ pub fn lookup(vid: u16, pid: u16) -> Option<&'static Keyboard> {
     if vid != crate::dialect::RAZER_VID {
         return None;
     }
-    keyboards().iter().find(|k| k.pid == pid)
+    let list = keyboards();
+    list.binary_search_by_key(&pid, |k| k.pid).ok().map(|i| &list[i])
 }
 
-/// Every mouse in the mouse atlas.
+/// Every mouse in the mouse atlas (sorted by `pid` for O(log n) lookup).
 #[must_use]
 pub fn mice() -> &'static [Mouse] {
     static F: OnceLock<Option<MiceFile>> = OnceLock::new();
-    F.get_or_init(|| toml::from_str::<MiceFile>(MICE).ok()).as_ref().map_or(&[], |f| f.mouse.as_slice())
+    F.get_or_init(|| {
+        toml::from_str::<MiceFile>(MICE).ok().map(|mut f| {
+            f.mouse.sort_unstable_by_key(|m| m.pid);
+            f
+        })
+    })
+    .as_ref()
+    .map_or(&[], |f| f.mouse.as_slice())
 }
 
 /// The mouse atlas entry for a USB VID:PID; Razer only.
@@ -465,7 +479,8 @@ pub fn lookup_mouse(vid: u16, pid: u16) -> Option<&'static Mouse> {
     if vid != crate::dialect::RAZER_VID {
         return None;
     }
-    mice().iter().find(|m| m.pid == pid)
+    let list = mice();
+    list.binary_search_by_key(&pid, |m| m.pid).ok().map(|i| &list[i])
 }
 
 /// The pinned source revisions, as `name@sha8 url (license)` for provenance lines.

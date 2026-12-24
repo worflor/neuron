@@ -781,14 +781,19 @@ pub fn fit_cells(class: DeviceClass, cells: &[Rgb], leds: usize) -> Vec<Rgb> {
 
 /// Byte offset of the newest complete record (`head - 1`), or `None` if the section is too
 /// short to hold the ring.
+#[inline]
+fn ring_record_offset(head_le: u32, stride: usize) -> usize {
+    let head = head_le as usize % RING_DEPTH;
+    RECORD0 + ((head + RING_DEPTH - 1) % RING_DEPTH) * stride
+}
+
 #[must_use]
 pub fn newest_record(section: &[u8], class: DeviceClass) -> Option<usize> {
     let stride = class.layout().stride;
     if section.len() < RECORD0 + RING_DEPTH * stride {
         return None;
     }
-    let head = u32_at(section, 0)? as usize % RING_DEPTH;
-    Some(RECORD0 + ((head + RING_DEPTH - 1) % RING_DEPTH) * stride)
+    Some(ring_record_offset(u32_at(section, 0)?, stride))
 }
 
 /// Decode the newest frame a section holds for `class`. `None` when the section is empty,
@@ -797,6 +802,16 @@ pub fn newest_record(section: &[u8], class: DeviceClass) -> Option<usize> {
 pub fn decode_device(section: &[u8], class: DeviceClass) -> Option<DeviceFrame> {
     let l = class.layout();
     let rec = &section[newest_record(section, class)?..][..l.stride];
+    decode_device_record(rec, class)
+}
+
+/// Decode one `class.layout().stride`-byte ring record snapshot.
+#[must_use]
+pub fn decode_device_record(rec: &[u8], class: DeviceClass) -> Option<DeviceFrame> {
+    let l = class.layout();
+    if rec.len() < l.stride {
+        return None;
+    }
     let devmask = u32_at(rec, 0)?;
     if (devmask >> 16) as u8 != class.bit() {
         return None;
@@ -903,7 +918,7 @@ pub fn sections() -> Vec<(&'static str, usize)> {
 #[cfg(all(windows, feature = "bridge"))]
 #[allow(unsafe_code)]
 pub mod server {
-    use super::{u32_at, u64_at, SECURITY_SDDL, OBJECTS, Origin, Kind, APP_REGISTRY, device_section, decode_device, fit_cells, DeviceClass, DeviceFrame, Effect, AppEntry, parse_app_registry, SessionTable, SESSION_TABLE, parse_session_table, rz_mutex_name, APP_REGISTRY_RECORD0, client_objects};
+    use super::{u32_at, u64_at, SECURITY_SDDL, OBJECTS, Origin, Kind, APP_REGISTRY, device_section, decode_device_record, fit_cells, ring_record_offset, RECORD0, RING_DEPTH, DeviceClass, DeviceFrame, Effect, AppEntry, parse_app_registry, SessionTable, SESSION_TABLE, parse_session_table, rz_mutex_name, APP_REGISTRY_RECORD0, client_objects};
     use std::io;
     use windows_sys::Win32::Foundation::{
         CloseHandle, LocalFree, HANDLE, INVALID_HANDLE_VALUE,
@@ -1266,10 +1281,54 @@ pub mod server {
             })
         }
 
+        /// Volatile snapshot of ONLY the newest ring record for `class` (4-byte head +
+        /// `class.layout().stride` bytes instead of all `RING_DEPTH` slots).
+        fn device_record_bytes(&self, class: DeviceClass) -> Option<Vec<u8>> {
+            let l = class.layout();
+            let min_size = RECORD0 + RING_DEPTH * l.stride;
+            let s = self.sections.iter().find(|s| s.guid == class.section())?;
+            if s.size < min_size {
+                return None;
+            }
+            // SAFETY: `MapViewOfFile` returns a page-aligned base pointer (`s.view` is >= 4-byte
+            // aligned) valid for `s.size >= min_size >= 4` bytes for `self`'s lifetime. A single
+            // 32-bit volatile load avoids a torn `head` on concurrent ring wrap without forming
+            // any Rust reference into shared memory.
+            let head_raw = unsafe { std::ptr::read_volatile(s.view.cast::<u32>()) };
+            let off = ring_record_offset(u32::from_le(head_raw), l.stride);
+            let mut rec = vec![0u8; l.stride];
+            // SAFETY: `off + l.stride <= RECORD0 + RING_DEPTH * l.stride <= s.size`.
+            // Read 8-byte volatile chunks when aligned (true for all current layouts:
+            // `MapViewOfFile` is page-aligned, `RECORD0 == 8`, and all strides % 8 == 0)
+            // without forming any Rust reference into shared memory.
+            unsafe {
+                let src = s.view.add(off);
+                if (src as usize).is_multiple_of(8) {
+                    let mut chunks = rec.chunks_exact_mut(8);
+                    let mut chunk_idx = 0usize;
+                    for dst in chunks.by_ref() {
+                        dst.copy_from_slice(
+                            &std::ptr::read_volatile(src.cast::<u64>().add(chunk_idx)).to_ne_bytes(),
+                        );
+                        chunk_idx += 1;
+                    }
+                    let base = chunk_idx * 8;
+                    for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+                        *b = std::ptr::read_volatile(src.add(base + i));
+                    }
+                } else {
+                    for (i, b) in rec.iter_mut().enumerate() {
+                        *b = std::ptr::read_volatile(src.add(i));
+                    }
+                }
+            }
+            Some(rec)
+        }
+
         /// The newest frame a game wrote for `class`, if any.
         #[must_use]
         pub fn device_frame(&self, class: DeviceClass) -> Option<DeviceFrame> {
-            decode_device(&self.section_bytes(class.section())?, class)
+            decode_device_record(&self.device_record_bytes(class)?, class)
         }
 
         /// The newest frame of every class a game has written.
@@ -1535,12 +1594,16 @@ pub mod server {
     /// slot so a subsequent [`wear_mask`] can claim it.
     pub struct MaskGuard {
         held: Vec<SendHandle>,
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
     impl Drop for MaskGuard {
         fn drop(&mut self) {
-            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            {
+                let mut stopped = self.stop.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                *stopped = true;
+            }
+            self.stop.1.notify_all();
             if let Some(t) = self.thread.take() {
                 crate::worker::join_bounded(t, MASK_GUARD_DROP_DEADLINE, "chroma-arbiter");
             }
@@ -1592,7 +1655,7 @@ pub mod server {
             }
             held.push(SendHandle(h));
         }
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let stop_thread = std::sync::Arc::clone(&stop);
         let thread = crate::worker::spawn_named("chroma-arbiter", move || {
             arbiter_loop(appreg, sessinfo, keyboard, stop_thread);
@@ -1656,12 +1719,14 @@ pub mod server {
         appreg: (usize, usize),
         sessinfo: (usize, usize),
         _keyboard: (usize, usize),
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     ) {
-        use std::sync::atomic::Ordering;
         let mut activated: Option<u32> = None; // the PID we've activated
         let mut discovery = ClientDiscovery::armed(std::time::Instant::now());
-        while !stop.load(Ordering::Relaxed) {
+        if *stop.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            return;
+        }
+        loop {
             if let Some(pid) = activated {
                 // Activated: the only ongoing work is a cheap liveness check. A dead PID
                 // (game closed) → drop it so a relaunch is picked up. Nothing is re-poked.
@@ -1681,7 +1746,14 @@ pub mod server {
                     }
                 }
             }
-            std::thread::sleep(ARBITER_TICK);
+            let guard = stop.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (guard, _) = stop
+                .1
+                .wait_timeout_while(guard, ARBITER_TICK, |stopped| !*stopped)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *guard {
+                break;
+            }
         }
     }
 
@@ -2197,7 +2269,7 @@ pub mod server {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use super::super::{CONTROL_SECTION, parse_roster};
+        use super::super::{CONTROL_SECTION, decode_device, parse_roster};
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
         use windows_sys::Win32::System::Threading::{ReleaseMutex, WaitForSingleObject};
 

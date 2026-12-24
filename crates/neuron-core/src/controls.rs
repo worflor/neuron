@@ -898,12 +898,27 @@ impl HoldEdges {
     /// for every control that was down — no more `release_all()`-on-any-empty over-reach.
     pub fn edges(&mut self, ev: &ControlEvent) -> Vec<InputEdge> {
         let pid = ev.pid;
-        let mut now = ev.hits.clone();
-        normalize_hits(&mut now);
         // Keyed on (identity, stream): the same device's Raw-Input and deferred-button streams
         // report independently, so diffing one against the other would read a press on the grid as
         // a release of a normal button.
-        let prev = self.down.entry(ev.bucket()).or_default();
+        let bucket = ev.bucket();
+        // Fast path: if `ev.hits` is already strictly sorted (canonical) and identical to `prev`,
+        // zero transitions occurred — return immediately with 0 heap allocations.
+        if ev.hits.windows(2).all(|w| w[0] < w[1]) {
+            if let Some(prev) = self.down.get(&bucket) {
+                if *prev == ev.hits {
+                    return Vec::new();
+                }
+            } else if ev.hits.is_empty() {
+                return Vec::new();
+            }
+        }
+        let mut now = ev.hits.clone();
+        normalize_hits(&mut now);
+        let prev = self.down.entry(bucket).or_default();
+        if *prev == now {
+            return Vec::new();
+        }
         let mut out = Vec::with_capacity(now.len().saturating_add(prev.len()));
         // down edges: in `now`, not in `prev`.
         for &(p, u) in &now {
@@ -1222,12 +1237,16 @@ impl ControlObserver {
     }
 }
 
+static CONTROL_OBSERVER_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 impl Drop for ControlObserver {
     fn drop(&mut self) {
-        CONTROL_OBSERVERS
+        let mut g = CONTROL_OBSERVERS
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|(id, _)| *id != self.id);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.retain(|(id, _)| *id != self.id);
+        CONTROL_OBSERVER_COUNT.store(g.len(), std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1236,10 +1255,11 @@ impl Drop for ControlObserver {
 pub fn observe_controls() -> ControlObserver {
     let (tx, rx) = std::sync::mpsc::channel();
     let id = CONTROL_OBSERVER_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    CONTROL_OBSERVERS
+    let mut g = CONTROL_OBSERVERS
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push((id, tx));
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.push((id, tx));
+    CONTROL_OBSERVER_COUNT.store(g.len(), std::sync::atomic::Ordering::Release);
     ControlObserver { id, rx }
 }
 
@@ -1248,16 +1268,22 @@ fn publish_control_observation(
     stream: Stream,
     hits: &[(u16, u16)],
 ) {
+    // Fast path: 0 heap allocations and 0 mutex locks on every input event when no GUI capture
+    // observer is active.
+    if CONTROL_OBSERVER_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
     let ev = ControlEvent {
         pid,
         stream,
         hits: hits.to_vec(),
         raw: Vec::new(),
     };
-    CONTROL_OBSERVERS
+    let mut g = CONTROL_OBSERVERS
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|(_, tx)| tx.send(ev.clone()).is_ok());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.retain(|(_, tx)| tx.send(ev.clone()).is_ok());
+    CONTROL_OBSERVER_COUNT.store(g.len(), std::sync::atomic::Ordering::Release);
 }
 
 /// Record one input source's full current down-set (the same snapshot shape [`HoldEdges`] diffs).
@@ -1268,38 +1294,50 @@ pub(crate) fn note_held(
     stream: Stream,
     hits: &[(u16, u16)],
 ) {
-    let mut set = hits.to_vec();
-    normalize_hits(&mut set);
+    let set = if hits.is_empty() {
+        Vec::new()
+    } else {
+        let mut v = hits.to_vec();
+        normalize_hits(&mut v);
+        v
+    };
+    let need_obs = CONTROL_OBSERVER_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0;
     let mut g = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pos = g.iter().position(|(s, _, _)| s == source);
     if stream == Stream::Keyboard || stream == Stream::RawInput {
-        let prior = g.iter().find(|(s, _, _)| s == source).map(|(_, prior_pid, prior_hits)| (*prior_pid, prior_hits.clone()));
+        let prior = pos.map(|i| (g[i].1, g[i].2.as_slice()));
         for (edge_pid, page, usage, down) in held_key_edges(prior, pid, &set) {
             crate::capture::observe_key_edge(edge_pid, page, usage, down);
         }
     }
     let mut changed = false;
-    match g.iter_mut().position(|(s, _, _)| s == source) {
+    let obs_set = match pos {
         Some(i) if set.is_empty() => {
             g.swap_remove(i);
             changed = true;
+            if need_obs { Some(set) } else { None }
         }
-        _ if set.is_empty() => {}
-        pos => {
-            match pos {
-                Some(i) => {
-                    if g[i].1 != pid || g[i].2 != set {
-                        g[i].1 = pid;
-                        g[i].2 = set.clone();
-                        changed = true;
-                    }
-                }
-                None => {
-                    g.push((source.to_string(), pid, set.clone()));
-                    changed = true;
-                }
+        None if set.is_empty() => if need_obs { Some(set) } else { None },
+        Some(i) => {
+            if g[i].1 != pid || g[i].2 != set {
+                g[i].1 = pid;
+                let out = if need_obs { Some(set.clone()) } else { None };
+                g[i].2 = set;
+                changed = true;
+                out
+            } else if need_obs {
+                Some(set)
+            } else {
+                None
             }
         }
-    }
+        None => {
+            let out = if need_obs { Some(set.clone()) } else { None };
+            g.push((source.to_string(), pid, set));
+            changed = true;
+            out
+        }
+    };
     drop(g);
     // Publish the new held snapshot before waking capture workers. The event is an auto-reset
     // notification, so waking first could let a worker consume it, read the old state, and sleep
@@ -1307,20 +1345,22 @@ pub(crate) fn note_held(
     if changed {
         crate::capture::note_key_transition();
     }
-    publish_control_observation(pid, stream, &set);
+    if let Some(obs) = obs_set {
+        publish_control_observation(pid, stream, &obs);
+    }
 }
 
-type HeldObservationPrior = Option<(Option<crate::registry::CanonicalPid>, Vec<(u16, u16)>)>;
+type HeldObservationPrior<'a> = Option<(Option<crate::registry::CanonicalPid>, &'a [(u16, u16)])>;
 type HeldObservationEdge = (Option<crate::registry::CanonicalPid>, u16, u16, bool);
 
 fn held_key_edges(
-    prior: HeldObservationPrior,
+    prior: HeldObservationPrior<'_>,
     pid: Option<crate::registry::CanonicalPid>,
     hits: &[(u16, u16)],
 ) -> Vec<HeldObservationEdge> {
-    let old_pid = prior.as_ref().and_then(|(old_pid, _)| *old_pid);
+    let old_pid = prior.and_then(|(old_pid, _)| old_pid);
     let same_device = old_pid == pid;
-    let old = prior.as_ref().map_or_else(Vec::new, |(_, previous)| {
+    let old = prior.map_or_else(Vec::new, |(_, previous)| {
         if same_device { previous.iter().copied().filter(|(page, _)| *page == 0x07).collect() } else { Vec::new() }
     });
     let new: Vec<_> = hits.iter().copied().filter(|(page, _)| *page == 0x07).collect();
@@ -1348,9 +1388,9 @@ mod held_observation_tests {
         let pid_b = Some(crate::registry::CanonicalPid::of(0x7A72));
         let first = held_key_edges(None, pid_a, &[(0x07, 0x04), (0x09, 1)]);
         assert_eq!(first, [(pid_a, 0x07, 0x04, true)]);
-        assert!(held_key_edges(Some((pid_a, vec![(0x07, 0x04)])), pid_a, &[(0x07, 0x04)]).is_empty());
-        assert_eq!(held_key_edges(Some((pid_a, vec![(0x07, 0x04)])), pid_a, &[]), [(pid_a, 0x07, 0x04, false)]);
-        assert_eq!(held_key_edges(Some((pid_a, vec![(0x07, 0x04)])), pid_b, &[(0x07, 0x05)]), [(pid_a, 0x07, 0x04, false), (pid_b, 0x07, 0x05, true)]);
+        assert!(held_key_edges(Some((pid_a, &[(0x07, 0x04)])), pid_a, &[(0x07, 0x04)]).is_empty());
+        assert_eq!(held_key_edges(Some((pid_a, &[(0x07, 0x04)])), pid_a, &[]), [(pid_a, 0x07, 0x04, false)]);
+        assert_eq!(held_key_edges(Some((pid_a, &[(0x07, 0x04)])), pid_b, &[(0x07, 0x05)]), [(pid_a, 0x07, 0x04, false), (pid_b, 0x07, 0x05, true)]);
     }
 }
 
@@ -3566,28 +3606,48 @@ mod plan_wait_tests {
 /// The device VID from a device path, as a 4-hex lowercase string ("" if absent). USB paths carry
 /// `vid_XXXX`; Bluetooth paths carry `_vid&SSSSXXXX`, a 4-hex source prefix before the id; a
 /// GameInput pad's path is `gameinput#VVVV:PPPP#…`.
+/// Find the byte index right after the first ASCII case-insensitive occurrence of `tag` in `path`.
+#[inline]
+fn after_ascii_tag<'a>(path: &'a str, tag: &[u8]) -> Option<&'a str> {
+    let bytes = path.as_bytes();
+    if bytes.len() < tag.len() {
+        return None;
+    }
+    bytes
+        .windows(tag.len())
+        .position(|w| w.eq_ignore_ascii_case(tag))
+        .and_then(|i| path.get(i + tag.len()..))
+}
+
+/// Take up to `count` chars after skipping `skip` chars from `s`, ASCII-lowercased into a fresh String.
+#[inline]
+fn lower_take(s: &str, skip: usize, count: usize) -> String {
+    let mut out = String::with_capacity(count);
+    for c in s.chars().skip(skip).take(count) {
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
 pub fn vid_from_path(path: &str) -> String {
-    let p = path.to_lowercase();
-    if let Some(ids) = p.strip_prefix("gameinput#") {
-        return ids.chars().take(4).collect();
+    if let Some(ids) = path.get(..10).filter(|p| p.eq_ignore_ascii_case("gameinput#")).and_then(|_| path.get(10..)) {
+        return lower_take(ids, 0, 4);
     }
-    if let Some(s) = p.split("vid_").nth(1) {
-        return s.chars().take(4).collect();
+    if let Some(s) = after_ascii_tag(path, b"vid_") {
+        return lower_take(s, 0, 4);
     }
-    p.split("vid&").nth(1).map(|s| s.chars().skip(4).take(4).collect()).unwrap_or_default()
+    after_ascii_tag(path, b"vid&").map(|s| lower_take(s, 4, 4)).unwrap_or_default()
 }
 
 /// The device PID (`pid_XXXX`, or Bluetooth's `pid&XXXX`) from a Raw-Input device path, as a
 /// 4-hex lowercase string ("" if absent) — the same key the capture + dispatch tag triggers with.
 pub fn pid_from_path(path: &str) -> String {
-    let p = path.to_lowercase();
-    if let Some(ids) = p.strip_prefix("gameinput#") {
-        return ids.chars().skip(5).take(4).collect();
+    if let Some(ids) = path.get(..10).filter(|p| p.eq_ignore_ascii_case("gameinput#")).and_then(|_| path.get(10..)) {
+        return lower_take(ids, 5, 4);
     }
-    p.split("pid_")
-        .nth(1)
-        .or_else(|| p.split("pid&").nth(1))
-        .map(|s| s.chars().take(4).collect::<String>())
+    after_ascii_tag(path, b"pid_")
+        .or_else(|| after_ascii_tag(path, b"pid&"))
+        .map(|s| lower_take(s, 0, 4))
         .unwrap_or_default()
 }
 
@@ -3617,6 +3677,7 @@ pub(crate) mod win {
         PM_REMOVE, QS_ALLINPUT, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_QUIT,
     };
     /// `WM_INPUT_DEVICE_CHANGE` wParam: the device was removed.
+    const GIDC_ARRIVAL: usize = 1;
     const GIDC_REMOVAL: usize = 2;
 
     // RAWKEYBOARD.Flags bits (windows-sys doesn't name them).
@@ -3835,33 +3896,38 @@ pub(crate) mod win {
         out
     }
 
-    /// Decode the active usages on one page from a report, given its preparsed data.
-    unsafe fn decode(preparsed: &[u8], report: &mut [u8], page: u16) -> Vec<u16> {
+    /// Decode the active usages on one page from a report into `hits`, reusing `scratch`.
+    unsafe fn decode_into(
+        preparsed: &[u8],
+        report: &mut [u8],
+        page: u16,
+        scratch: &mut Vec<u16>,
+        hits: &mut Vec<(u16, u16)>,
+    ) {
         if preparsed.is_empty() {
-            return Vec::new();
+            return;
         }
         let pp = preparsed.as_ptr() as isize; // PHIDP_PREPARSED_DATA
         let max = HidP_MaxUsageListLength(HidP_Input, page, pp);
         if max == 0 {
-            return Vec::new();
+            return;
         }
-        let mut list = vec![0u16; max as usize];
+        scratch.clear();
+        scratch.resize(max as usize, 0);
         let mut len = max;
         let st = HidP_GetUsages(
             HidP_Input,
             page,
             0,
-            list.as_mut_ptr(),
+            scratch.as_mut_ptr(),
             &raw mut len,
             pp,
             report.as_mut_ptr(),
             report.len() as u32,
         );
         if st == HIDP_STATUS_SUCCESS {
-            list.truncate(len as usize);
-            list
-        } else {
-            Vec::new()
+            let count = (len as usize).min(scratch.len());
+            hits.extend(scratch[..count].iter().copied().map(|u| (page, u)));
         }
     }
 
@@ -3977,10 +4043,14 @@ pub(crate) mod win {
             let mut honesty: std::collections::HashMap<String, crate::honesty::Monitor> = std::collections::HashMap::new();
             // The last raw value of each non-control field, so a reading is published when it moves.
             let mut sensor_last: std::collections::HashMap<(String, u16, u16), i32> = std::collections::HashMap::new();
-            // Each HID device handle's path, so a removal (which names only the handle) can be traced.
+            // Each HID device handle's path and preparsed descriptor, cached until GIDC_REMOVAL.
             let mut hid_paths: std::collections::HashMap<isize, String> = std::collections::HashMap::new();
+            let mut hid_preparsed: std::collections::HashMap<isize, Vec<u8>> = std::collections::HashMap::new();
             // The same for keyboards and mice, whose held state lives in `down_sets`.
             let mut kbm_paths: std::collections::HashMap<isize, String> = std::collections::HashMap::new();
+            // Reusable Raw Input and HidP usage scratch buffers — eliminates per-packet allocs.
+            let mut raw_buf: Vec<u8> = Vec::with_capacity(256);
+            let mut usage_scratch: Vec<u16> = Vec::with_capacity(64);
             let mut wheel_rest: std::collections::HashMap<(String, bool), super::WheelAccum> =
                 std::collections::HashMap::new();
             // The mouse last reported to the interceptor as active, and when.
@@ -4087,12 +4157,19 @@ pub(crate) mod win {
                     if msg.message == WM_QUIT {
                         break 'listen;
                     }
+                    if msg.hwnd == hwnd && msg.message == WM_INPUT_DEVICE_CHANGE && msg.wParam == GIDC_ARRIVAL {
+                        let hdev = msg.lParam as isize;
+                        hid_preparsed.remove(&hdev);
+                        hid_paths.remove(&hdev);
+                        kbm_paths.remove(&hdev);
+                    }
                     if msg.hwnd == hwnd && msg.message == WM_INPUT_DEVICE_CHANGE && msg.wParam == GIDC_REMOVAL {
                         // A HID device left: whatever it held is released, and what was learned
                         // about it (sticks, shapes, a descriptor verdict) starts afresh on replug.
                         // A keyboard or mouse that leaves mid-press releases what it held, or
                         // the next press of that control would read as already down.
                         if let Some(path) = kbm_paths.remove(&(msg.lParam as isize)) {
+                            wheel_rest.retain(|(p, _), _| *p != path);
                             if let Some((stream, set)) = down_sets.remove(&path) {
                                 if !set.is_empty() {
                                     let pid = super::source_pid(&pid_from_path(&path));
@@ -4101,6 +4178,7 @@ pub(crate) mod win {
                                 }
                             }
                         }
+                        hid_preparsed.remove(&(msg.lParam as isize));
                         if let Some(path) = hid_paths.remove(&(msg.lParam as isize)) {
                             let pid = super::source_pid(&pid_from_path(&path));
                             crate::analog::publish_sticks(&path, Vec::new());
@@ -4126,15 +4204,18 @@ pub(crate) mod win {
                             header,
                         );
                         if size > 0 && size < 4096 {
-                            let mut buf = vec![0u8; size as usize];
+                            raw_buf.resize(size as usize, 0);
+                            let buf = &mut raw_buf[..size as usize];
+                            let mut out_size = size;
                             let got = GetRawInputData(
                                 msg.lParam as HRAWINPUT,
                                 RID_INPUT,
                                 buf.as_mut_ptr().cast::<c_void>(),
-                                &raw mut size,
+                                &raw mut out_size,
                                 header,
                             );
-                            if got != u32::MAX && got >= header {
+                            if got != u32::MAX && got >= header && (got as usize) <= buf.len() {
+                                let buf = &buf[..got as usize];
                                 // Use read_unaligned on the 1-byte-aligned Vec<u8> buffer and
                                 // never form a &RAWINPUT reference to unaligned bytes.
                                 let ri_hdr = std::ptr::read_unaligned(
@@ -4192,7 +4273,6 @@ pub(crate) mod win {
                                         {
                                             break 'hid;
                                         }
-                                        let pp = preparsed_data(hdev);
                                         let mut hits = Vec::new();
                                         // A device whose descriptor doesn't describe its stream is
                                         // decoded by its layout file instead (see `layout`).
@@ -4211,22 +4291,34 @@ pub(crate) mod win {
                                             hits.extend(dev.observe(&pad.values(), now));
                                             crate::analog::publish_sticks(&path, dev.sticks());
                                         } else {
+                                            let pp = match hid_preparsed.entry(hdev) {
+                                                std::collections::hash_map::Entry::Occupied(mut e) => {
+                                                    if e.get().is_empty() {
+                                                        let retry = preparsed_data(hdev);
+                                                        if !retry.is_empty() {
+                                                            *e.get_mut() = retry;
+                                                        }
+                                                    }
+                                                    e.into_mut()
+                                                }
+                                                std::collections::hash_map::Entry::Vacant(e) => {
+                                                    e.insert(preparsed_data(hdev))
+                                                }
+                                            };
                                             // The HidP usage walk across every probed page — the
                                             // only real CPU on the pump's receive path.
                                             let _t = crate::latency::start(&crate::latency::RAW_DECODE);
                                             for &page in &PROBE_PAGES {
-                                                for u in decode(&pp, &mut report, page) {
-                                                    hits.push((page, u));
-                                                }
+                                                decode_into(pp, &mut report, page, &mut usage_scratch, &mut hits);
                                             }
                                             // Sticks, triggers, hats: controls learned from the
                                             // descriptor's value fields (see `analog`).
                                             let fields = analog_fields
                                                 .entry(path.clone())
-                                                .or_insert_with(|| value_fields(&pp));
+                                                .or_insert_with(|| value_fields(pp));
                                             let mut sticks = Vec::new();
                                             if !fields.is_empty() {
-                                                let values = read_values(&pp, &mut report, fields);
+                                                let values = read_values(pp, &mut report, fields);
                                                 for &(field, raw) in values.iter().filter(|(f, _)| !f.is_control()) {
                                                     if sensor_last.insert((path.clone(), field.page, field.usage), raw) != Some(raw) {
                                                         let (key, reading) = crate::sensors::from_field(&field, raw);
@@ -4291,8 +4383,20 @@ pub(crate) mod win {
                                                     kb.MakeCode | if e0 { 0x100 } else { 0 },
                                                 ),
                                             };
-                                            let path = device_path(hdev);
-                                            kbm_paths.insert(hdev, path.clone());
+                                            let path = if hdev == 0 {
+                                                String::new()
+                                            } else {
+                                                match kbm_paths.get(&hdev) {
+                                                    Some(p) if !p.is_empty() => p.clone(),
+                                                    _ => {
+                                                        let p = device_path(hdev);
+                                                        if !p.is_empty() {
+                                                            kbm_paths.insert(hdev, p.clone());
+                                                        }
+                                                        p
+                                                    }
+                                                }
+                                            };
                                             // DEVICE-SIDE REMAP SHIM: feed every raw keyboard edge
                                             // (with its source pid) to the interceptor so it can
                                             // attribute a hook-swallowed keystroke and inject the
@@ -4413,7 +4517,20 @@ pub(crate) mod win {
                                                 (0x0040, 0x0080, 4),
                                                 (0x0100, 0x0200, 5),
                                             ];
-                                            let path = device_path(hdev);
+                                            let path = if hdev == 0 {
+                                                String::new()
+                                            } else {
+                                                match kbm_paths.get(&hdev) {
+                                                    Some(p) if !p.is_empty() => p.clone(),
+                                                    _ => {
+                                                        let p = device_path(hdev);
+                                                        if !p.is_empty() {
+                                                            kbm_paths.insert(hdev, p.clone());
+                                                        }
+                                                        p
+                                                    }
+                                                }
+                                            };
                                             // MOUSE-SIDE REMAP SHIM: feed middle/X button edges
                                             // (with their canonical source pid) to the
                                             // interceptor so it can attribute a hook-swallowed
@@ -4441,7 +4558,6 @@ pub(crate) mod win {
                                                     }
                                                 }
                                             }
-                                            kbm_paths.insert(hdev, path.clone());
                                             let (_, set) = down_sets.entry(path.clone()).or_insert((super::Stream::Pointer, Vec::new()));
                                             let pid = super::source_pid(&pid_from_path(&path));
                                             // Presses, then releases, each published on its own: a
