@@ -715,19 +715,29 @@ fn eval_keyboard(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 
 
             let c_float = u * cols as f32;
             let in_spacebar = is_ansi_board && r_idx == rows - 1 && (3.5..=9.75).contains(&c_float);
+            let rotary_slots = usize::from(spec.rotary_count.min(3));
             let (cx, cap_w, c_idx) = if in_spacebar {
                 let sb_cx = -well_w + 6.625 * cell_w;
                 let sb_hw = (3.02 * cell_w).max(0.02);
                 (sb_cx, sb_hw, 6usize.min(cols - 1))
             } else {
-                let shifted = (c_float - stagger_u * 0.35).clamp(0.0, (cols - 1) as f32 + 0.999);
-                let ci = (shifted.floor() as usize).min(cols - 1);
-                let kx = -well_w + (ci as f32 + 0.5 + stagger_u * 0.35) * cell_w;
-                (kx.clamp(-well_w + cell_w * 0.45, well_w - cell_w * 0.45), (cell_w * 0.41).max(0.008), ci)
+                // 3-neighbor search prevents staggered ANSI keycaps from clipping on cell seams.
+                let base_c = (c_float - stagger_u * 0.35).floor() as isize;
+                let mut best = (0.0f32, (cell_w * 0.41).max(0.008), 0usize, f32::MAX);
+                for offset in -1isize..=1 {
+                    let cand = (base_c + offset).clamp(0, cols.saturating_sub(1) as isize) as usize;
+                    let kx = (-well_w + (cand as f32 + 0.5 + stagger_u * 0.35) * cell_w)
+                        .clamp(-well_w + cell_w * 0.45, well_w - cell_w * 0.45);
+                    let dist = (px - kx).abs();
+                    if dist < best.3 {
+                        best = (kx, (cell_w * 0.41).max(0.008), cand, dist);
+                    }
+                }
+                (best.0, best.1, best.2)
             };
 
-            // Skip top-right key cell if a rotary knob occupies that corner.
-            let knob_corner = spec.rotary_count > 0 && r_idx == 0 && c_idx >= cols.saturating_sub(1);
+            // Skip top-right key cells occupied by rotary encoder knob(s).
+            let knob_corner = rotary_slots > 0 && r_idx == 0 && c_idx >= cols.saturating_sub(rotary_slots);
             if !knob_corner {
                 let cap_h = (cell_h * 0.39).max(0.008);
                 let d_cap = sd_rounded_box(px - cx, py - cy, cap_w, cap_h, (cap_w.min(cap_h) * 0.25).min(0.016));
@@ -751,20 +761,24 @@ fn eval_keyboard(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 
         }
     }
 
-    // Optional top-right rotary encoder knob (Keychron Q1 Pro, Aula F75, Ajazz AK820, BlackWidow V4 Pro).
-    if spec.rotary_count > 0 {
-        let kr = (well_h * 0.16).clamp(0.055, 0.095);
-        draw_knob(px, py, well_w - kr - 0.02, -well_h + kr + 0.02, kr, aa, None, &mut col);
+    let rotary_slots = usize::from(spec.rotary_count.min(3));
+    if rotary_slots > 0 {
+        let cell_w = (2.0 * well_w) / cols as f32;
+        let kr = (well_h * 0.16).min(cell_w * 0.42).clamp(0.045, 0.095);
+        for k in 0..rotary_slots {
+            let kx = well_w - (k as f32 + 0.5) * cell_w.max(kr * 2.2);
+            draw_knob(px, py, kx, -well_h + kr + 0.015, kr, aa, None, &mut col);
+        }
     }
 
-    // Optional Wooting 80HE / Huntsman LED adjustment bar above arrows.
+    // Optional Wooting 80HE / Huntsman LED adjustment bar anchored cleanly on upper bezel.
     if spec.has_touch_or_led_bar {
-        let bx = well_w * 0.62;
-        let by = -well_h + 0.045;
-        let d_bar = sd_rounded_box(px - bx, py - by, 0.16, 0.016, 0.008);
+        let bx = well_w * 0.60;
+        let by = -(well_h + (half_h - well_h) * 0.5);
+        let d_bar = sd_rounded_box(px - bx, py - by, (well_w * 0.22).min(0.18), 0.014, 0.007);
         let ba = 1.0 - smoothstep(-aa, aa, d_bar);
         if ba > 0.01 {
-            col = add3(col, accent_f, ba * 0.85);
+            col = add3(col, accent_f, ba * 0.90);
         }
     }
 
