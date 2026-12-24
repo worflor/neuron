@@ -3184,10 +3184,10 @@ mod imp {
                             }
                         }
                         Cmd::CopyBoard(reply) => {
-                            let copied_sel = if !selected.is_empty() {
-                                Some(selected.iter().filter(|&&i| strokes.get(i).is_some()).count())
-                            } else {
+                            let copied_sel = if selected.is_empty() {
                                 None
+                            } else {
+                                Some(selected.iter().filter(|&&i| strokes.get(i).is_some()).count())
                             };
                             let target_strokes: Vec<&Stroke> = if copied_sel.is_some() {
                                 selected
@@ -3280,9 +3280,7 @@ mod imp {
                                 }
                                 render_stroke(&mut epx, &mut ed, &mut es, &shifted);
                             }
-                            let res = if !neuron::action::input_armed() {
-                                Err("disarmed")
-                            } else {
+                            let res = if neuron::action::input_armed() {
                                 if shown {
                                     ShowWindow(hwnd, SW_HIDE);
                                 }
@@ -3301,6 +3299,8 @@ mod imp {
                                     );
                                     neuron::screenshot::copy_pixels_to_clipboard(&pixels).map(|()| copied_sel)
                                 })
+                            } else {
+                                Err("disarmed")
                             };
                             let _ = reply.send(res);
                         }
@@ -3390,18 +3390,15 @@ mod imp {
                                         .iter()
                                         .map(|p| neuron::glyph::C::new(f64::from(p.0), f64::from(p.1)))
                                         .collect();
-                                    match neuron::shapes::snap(&body) {
-                                        Some(shape) => {
-                                            s.pts = neuron::shapes::polyline(&shape)
-                                                .iter()
-                                                .map(|&(x, y)| (x as f32, y as f32))
-                                                .collect();
-                                            s.shape = Some(shape);
-                                        }
-                                        None => {
-                                            s.shape = None;
-                                            smooth_stroke(s);
-                                        }
+                                    if let Some(shape) = neuron::shapes::snap(&body) {
+                                        s.pts = neuron::shapes::polyline(&shape)
+                                            .iter()
+                                            .map(|&(x, y)| (x as f32, y as f32))
+                                            .collect();
+                                        s.shape = Some(shape);
+                                    } else {
+                                        s.shape = None;
+                                        smooth_stroke(s);
                                     }
                                 }
                             }
@@ -3592,7 +3589,8 @@ mod imp {
                                     GetSystemMetrics(SM_CYVIRTUALSCREEN),
                                 );
                                 let resized = if nw > 0 && nh > 0 && (nvx, nvy, nw, nh) != (vx, vy, w, h) {
-                                    usize::try_from(nw)
+                                    #[allow(clippy::manual_option_zip)] // allocate LayeredSurface only when new_count is valid
+                                    let res = usize::try_from(nw)
                                         .ok()
                                         .and_then(|wu| {
                                             usize::try_from(nh)
@@ -3614,7 +3612,8 @@ mod imp {
                                                 ),
                                             )
                                             .map(|new_surf| (new_count, new_surf))
-                                        })
+                                        });
+                                    res
                                 } else {
                                     None
                                 };
@@ -5331,21 +5330,8 @@ mod imp {
                     );
                     draw_ping_glyph(px, cx, cy, big * smooth(ent), kind, color, amask, ease_out(ent));
                 }
-                // AFFIRM: the ✓ draws on cleanly over a soft expanding ripple.
-                PingKind::Yes => {
-                    ping_ring(
-                        px,
-                        cx,
-                        cy,
-                        7.0 + (1.0 - life) * 26.0,
-                        2.6,
-                        (life * 0.8).min(1.0),
-                        &m,
-                    );
-                    draw_ping_glyph(px, cx, cy, big, kind, color, amask, ease_out(ent));
-                }
-                // NEGATE: the ✗ draws on cleanly over a soft expanding ripple.
-                PingKind::No => {
+                // AFFIRM (✓) / NEGATE (✗): draw cleanly over a soft expanding ripple.
+                PingKind::Yes | PingKind::No => {
                     ping_ring(
                         px,
                         cx,
@@ -7381,7 +7367,7 @@ mod wb_state_tests {
                     "DWM AC_SRC_ALPHA violated: under={valid_under:#x} color={color:#x} a={a} out={out:#x}"
                 );
             }
-            let t = if rng.next_u64() & 15 == 0 {
+            let t = if rng.next_u64().trailing_zeros() >= 4 {
                 f32::NAN
             } else {
                 rng.f32(-2.0, 3.0)

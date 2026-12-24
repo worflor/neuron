@@ -1359,7 +1359,7 @@ impl Radial {
             let dy = y as f32 - cy;
             for x in 0..c {
                 let dx = x as f32 - cx;
-                let ang = dy.atan2(dx) * inv_tau + 0.5;
+                let ang = (dy.atan2(dx) * inv_tau + 0.5).rem_euclid(1.0);
                 let rad = (dx * dx + dy * dy).sqrt() / max_rad;
                 let intensity = (1.0 - 0.30 * rad).clamp(0.0, 1.0);
                 self.polar.push((ang, intensity));
@@ -1423,7 +1423,7 @@ impl Pattern for Radial {
             let dy = y as f32 - cy;
             for x in 0..c {
                 let dx = x as f32 - cx;
-                let ang = dy.atan2(dx) * inv_tau + 0.5;
+                let ang = (dy.atan2(dx) * inv_tau + 0.5).rem_euclid(1.0);
                 let u = (ang + spin).rem_euclid(2.0);
                 let rad = (dx * dx + dy * dy).sqrt() / max_rad;
                 let intensity = 1.0 - 0.30 * rad;
@@ -3149,7 +3149,7 @@ impl Flow {
             let h3_term = (ny * 2.1 + t3_tau).sin() * 0.2;
             let b2_term = (ny * 1.7 + t5_tau).sin() * 0.4;
             let row = &mut cells[y * c..(y + 1) * c];
-            for (x, cell) in row.iter_mut().enumerate().take(c) {
+            for (x, dst) in row.iter_mut().enumerate() {
                 let nx = if c > 1 { x as f32 * inv_c } else { 0.5 };
                 let h1 = (nx * 1.5 + ny * 0.6 + t1_tau).sin();
                 let h2 = (nx * 0.7 - ny * 1.3 + t2_tau).sin();
@@ -3158,7 +3158,7 @@ impl Flow {
                 let b1 = (nx * 1.1 - t4_tau).sin();
                 let lum = 0.5 + 0.5 * (b1 * 0.6 + b2_term);
                 let v = (0.30 + 0.70 * lum).clamp(0.0, 1.0);
-                *cell = Cell::new(u, v);
+                *dst = Cell::new(u, v);
             }
         }
         Field::Scalar(cells)

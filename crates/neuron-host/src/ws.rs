@@ -41,9 +41,9 @@ pub struct WsStream {
     /// Bytes of a message whose fragments are still arriving (see [`WsStream::poll`]). Empty
     /// between messages; a control frame may legally arrive mid-message and leaves it untouched.
     partial: Vec<u8>,
-    last_read_timeout: Option<Duration>,
     msg_deadline: Option<Instant>,
     fragments_seen: usize,
+    last_read_timeout: Option<Duration>,
 }
 
 impl WsStream {
@@ -104,6 +104,12 @@ impl WsStream {
         // Read response headers up to the blank line.
         let hs_start = Instant::now();
         let hs_deadline = hs_start + Duration::from_millis(750);
+        if last_read_timeout != Some(Duration::from_millis(750)) {
+            last_read_timeout = sock
+                .set_read_timeout(Some(Duration::from_millis(750)))
+                .ok()
+                .map(|()| Duration::from_millis(750));
+        }
         let mut last_timeout_update = hs_start;
         let mut head = Vec::new();
         let mut b = [0u8; 1];
@@ -116,11 +122,8 @@ impl WsStream {
                 ));
             };
             if now.saturating_duration_since(last_timeout_update) >= Duration::from_millis(15) {
-                let next_timeout = rem.max(Duration::from_millis(1));
-                last_read_timeout = sock
-                    .set_read_timeout(Some(next_timeout))
-                    .ok()
-                    .map(|()| next_timeout);
+                let want = rem.max(Duration::from_millis(1));
+                last_read_timeout = sock.set_read_timeout(Some(want)).ok().map(|()| want);
                 last_timeout_update = now;
             }
             let n = match sock.read(&mut b) {
@@ -171,9 +174,9 @@ impl WsStream {
             mask_pool,
             mask_pos: 0,
             partial: Vec::new(),
-            last_read_timeout,
             msg_deadline: None,
             fragments_seen: 0,
+            last_read_timeout,
         })
     }
 
@@ -691,9 +694,9 @@ mod tests {
                 mask_pool: [0x5A; 256],
                 mask_pos: 0,
                 partial: Vec::new(),
-                last_read_timeout: None,
                 msg_deadline: None,
                 fragments_seen: 0,
+                last_read_timeout: None,
             },
             server,
         )
