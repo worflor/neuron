@@ -89,6 +89,8 @@ struct HostState {
     chroma_policy: Arc<PaintPolicy>,
     /// External-paint policy for `OpenRGB` clients, fed by the "openrgb tools" settings lane.
     openrgb_policy: Arc<PaintPolicy>,
+    /// Why the REST (HTTP :54235) Chroma face didn't bind, if it failed.
+    chroma_http_error: Option<String>,
     /// Why the NATIVE (Win32 SHM) Chroma face didn't come up, if it didn't: an elevation note
     /// (`Global\` objects need `SeCreateGlobalPrivilege`) vs "Razer's server already owns the
     /// objects". `None` = it came up, or was never asked to. Surfaced honestly in [`Status`].
@@ -386,18 +388,46 @@ impl Drop for HostEventsListener {
 /// the stamp on every signal delivered — including the retained snapshot a fresh subscribe
 /// replays, which is harmless (it only makes the very first poll after bring-up see "dirty").
 fn host_events_loop(handle: HostHandle, stop: &AtomicBool) {
-    use std::sync::mpsc::RecvTimeoutError;
-    let mut rx = handle.subscribe("host");
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+    let mut rx_host = handle.subscribe("host");
+    let mut rx_wyvrn = handle.subscribe("wyvrn");
     while !stop.load(Ordering::Relaxed) {
-        if let Some(r) = &rx { match r.recv_timeout(Duration::from_millis(250)) {
-            Ok(_) => {
-                HOST_EVENTS_STAMP.fetch_add(1, Ordering::Relaxed);
+        // Drain any queued WYVRN telemetry events (`wyvrn.active_game`, `wyvrn.last_event`,
+        // `wyvrn.haptic_active`, `wyvrn.event_count`) so the UI refreshes immediately without
+        // waiting on a separate thread.
+        if let Some(rw) = &rx_wyvrn {
+            loop {
+                match rw.try_recv() {
+                    Ok(_) => {
+                        HOST_EVENTS_STAMP.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        rx_wyvrn = None;
+                        break;
+                    }
+                }
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => rx = None,
-        } } else {
-            thread::sleep(Duration::from_millis(250));
-            rx = handle.subscribe("host");
+        } else {
+            rx_wyvrn = handle.subscribe("wyvrn");
+        }
+        if let Some(r) = &rx_host {
+            match r.recv_timeout(Duration::from_millis(125)) {
+                Ok(_) => {
+                    HOST_EVENTS_STAMP.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    rx_host = None;
+                    rx_wyvrn = None;
+                }
+            }
+        } else {
+            thread::sleep(Duration::from_millis(125));
+            rx_host = handle.subscribe("host");
+            if rx_wyvrn.is_none() {
+                rx_wyvrn = handle.subscribe("wyvrn");
+            }
         }
     }
 }
@@ -437,8 +467,48 @@ pub struct Status {
     /// and `OpenRGB` tool connections (socket-scoped), each cross-referenced
     /// against the arbiter's claims — so the card can say "Overwatch is
     /// painting your keyboard" from the same leased truth the boards obey.
+    pub chroma_http_error: Option<String>,
+    /// `(present, total)` protected broker `Global\{GUID}` sections (`15/15` = WYVRN-ready,
+    /// `14/15` = older broker upgrade needed, `0/15` = not installed). `(0, 0)` off Windows.
+    pub chroma_shm_sections: (usize, usize),
+    /// Live status of the elevated Chroma broker setup helper (empty when idle).
+    pub chroma_setup_status: String,
+    /// True while the Chroma broker setup helper is checking or awaiting elevation.
+    pub chroma_setup_busy: bool,
+    /// All live native Chroma SHM client process names currently registered.
+    pub chroma_shm_roster: Vec<String>,
+    /// Live WYVRN (SetEventName + Sensa HD haptics) telemetry snapshot.
+    pub wyvrn: WyvrnStatus,
+    /// Per-surface arbiter ownership truth (honest winner + runner-up, including WYVRN).
+    pub surface_owners: Vec<SurfaceOwner>,
     pub chroma_clients: Vec<ClientStatus>,
     pub openrgb_clients: Vec<ClientStatus>,
+}
+
+/// Live WYVRN game integration and Sensa HD / ERM haptics snapshot for the UI.
+#[derive(Clone, Debug, Default)]
+pub struct WyvrnStatus {
+    pub active: bool,
+    pub active_game: String,
+    pub pid: u32,
+    pub catalog_games: usize,
+    pub overlay_present: bool,
+    pub event_count: u64,
+    pub last_event: String,
+    pub haptic_active: bool,
+    pub wideband_sinks: Vec<String>,
+    pub gamepad_sinks: Vec<String>,
+    /// True when a wideband haptic headset is connected but `NEURON_SENSA_WRITE=1` is off.
+    pub sensa_write_gated: bool,
+}
+
+/// Per-surface arbiter ownership truth row for LIGHTING → VISITORS.
+#[derive(Clone, Debug, Default)]
+pub struct SurfaceOwner {
+    pub surface: String,
+    pub winner: String,
+    pub runner_up: String,
+    pub live: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -662,17 +732,21 @@ pub fn apply_protocol_prefs() {
     let want_orgb = crate::prefs::host_openrgb();
     match (want_chroma, s.chroma.is_some()) {
         (true, false) => {
-            s.chroma = match ChromaHttpServer::bind_with_policy(
+            match ChromaHttpServer::bind_with_policy(
                 CHROMA_ADDR,
                 s.handle.clone(),
                 Arc::clone(&s.chroma_policy),
             ) {
-                Ok(srv) => Some(srv),
+                Ok(srv) => {
+                    s.chroma = Some(srv);
+                    s.chroma_http_error = None;
+                }
                 Err(err) => {
                     eprintln!("neuron-host: Chroma HTTP bind failed on {CHROMA_ADDR}: {err}");
-                    None
+                    s.chroma = None;
+                    s.chroma_http_error = Some(err.to_string());
                 }
-            };
+            }
         }
         (false, true) => {
             // Off reads as off at once: release the REST sessions' layers rather than leaving
@@ -682,8 +756,12 @@ pub fn apply_protocol_prefs() {
                     s.handle.release_owner(owner);
                 }
             }
+            s.chroma_http_error = None;
         }
-        _ => {}
+        (false, false) => {
+            s.chroma_http_error = None;
+        }
+        (true, true) => {}
     }
     // The native (SHM) face of the same switch: bring the server up, or release its game
     // layers (which drops the last `Arc`, unmapping the objects) — so the game lighting
@@ -1046,6 +1124,8 @@ struct ChromaShm {
     wyvrn_active: Arc<AtomicBool>,
     #[cfg(windows)]
     wyvrn_owner: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(windows)]
+    wyvrn_status: Arc<Mutex<WyvrnStatus>>,
 }
 
 /// 30 Hz background pump that reads `Global\{280F4D44-6AC8-4B21-9F33-EFD0548D76B4}` via
@@ -1058,6 +1138,15 @@ struct WyvrnPump {
 }
 
 #[cfg(windows)]
+fn friendly_haptic_label(path: &str, fallback: &str) -> String {
+    u16::from_str_radix(&neuron::controls::pid_from_path(path), 16)
+        .map_or_else(
+            |_| fallback.to_string(),
+            |p| neuron::badge::name(neuron::registry::CanonicalPid::of(p)),
+        )
+}
+
+#[cfg(windows)]
 impl WyvrnPump {
     fn start(
         server: ChromaShmHandle,
@@ -1065,6 +1154,7 @@ impl WyvrnPump {
         policy: Arc<PaintPolicy>,
         wyvrn_active: Arc<AtomicBool>,
         wyvrn_owner: Arc<std::sync::atomic::AtomicU64>,
+        wyvrn_status: Arc<Mutex<WyvrnStatus>>,
     ) -> Option<Self> {
         use neuron_host::adapters::chroma_shm::server::process_alive;
         use neuron_host::adapters::wyvrn::{EventRingReader, HapticCatalog, WyvrnAdapter};
@@ -1084,15 +1174,18 @@ impl WyvrnPump {
                     catalog.merge_overlay(loaded);
                 }
             }
+            let mut overlay_present = false;
             if !stop_flag.load(Ordering::Acquire) {
                 if let Some(appdata) = std::env::var_os("APPDATA") {
                     let user_wyvrn = std::path::PathBuf::from(appdata).join("neuron").join("wyvrn");
+                    overlay_present = user_wyvrn.is_dir();
                     if let Ok(overlay) = HapticCatalog::index_from_dir_cancellable(&user_wyvrn, Some(&stop_flag)) {
                         catalog.merge_overlay(overlay);
                     }
                 }
             }
 
+            let catalog_games = catalog.available_game_count();
             let mut adapter = WyvrnAdapter::with_policy(catalog, policy);
             adapter.set_cancel_flag(Arc::clone(&stop_flag));
             let mut reader = EventRingReader::new();
@@ -1104,15 +1197,26 @@ impl WyvrnPump {
             let mut liveness_ticks: u32 = 0;
             let mut wb_devs = neuron::haptics::wideband_devices();
             let mut pads = neuron::haptics::devices();
+            {
+                let mut st = wyvrn_status.lock().unwrap_or_else(PoisonError::into_inner);
+                st.catalog_games = catalog_games;
+                st.overlay_present = overlay_present;
+                st.wideband_sinks = wb_devs.iter().map(|d| friendly_haptic_label(d, "Sensa headset")).collect();
+                st.gamepad_sinks = pads.iter().map(|d| friendly_haptic_label(d, "Gamepad")).collect();
+                st.sensa_write_gated = !wb_devs.is_empty() && !neuron::sensa::sensa_writes_enabled();
+            }
 
             while !stop_flag.load(Ordering::Acquire) {
                 let now = Instant::now();
                 let now_secs = now.saturating_duration_since(pump_origin).as_secs_f64();
+                let mut snapshot_dirty = false;
                 for rec in server.poll_wyvrn_events(&mut reader) {
                     if stop_flag.load(Ordering::Acquire) {
                         break;
                     }
-                    adapter.handle_wire_line(&rec, &mut host, now);
+                    if adapter.handle_wire_line(&rec, &mut host, now) {
+                        snapshot_dirty = true;
+                    }
                 }
 
                 // Detect crashed games and refresh haptic device lists at ~1 Hz.
@@ -1145,6 +1249,7 @@ impl WyvrnPump {
                     if let Some(pid) = adapter.active_pid() {
                         if !process_alive(pid) {
                             adapter.unload_game(&mut host);
+                            snapshot_dirty = true;
                         }
                     }
                 }
@@ -1259,12 +1364,33 @@ impl WyvrnPump {
                         }
                     }
                 }
+                if snapshot_dirty || liveness_ticks.is_multiple_of(10) {
+                    let mut st = wyvrn_status.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.active = is_active;
+                    st.active_game = adapter.active_game().unwrap_or_default().to_string();
+                    st.pid = adapter.active_pid().unwrap_or(0);
+                    st.catalog_games = adapter.catalog_game_count();
+                    st.overlay_present = overlay_present;
+                    st.event_count = adapter.event_count();
+                    st.last_event = adapter.last_event().unwrap_or_default().to_string();
+                    st.haptic_active = !active_wb.is_empty() || !active_pads.is_empty();
+                    st.wideband_sinks = wb_devs.iter().map(|d| friendly_haptic_label(d, "Sensa headset")).collect();
+                    st.gamepad_sinks = pads.iter().map(|d| friendly_haptic_label(d, "Gamepad")).collect();
+                    st.sensa_write_gated = !wb_devs.is_empty() && !neuron::sensa::sensa_writes_enabled();
+                }
                 thread::sleep(Duration::from_millis(33));
             }
 
             // Clean teardown: release arbiter layers and zero any active motors.
             wyvrn_active.store(false, Ordering::Release);
             wyvrn_owner.store(0, Ordering::Release);
+            {
+                let mut st = wyvrn_status.lock().unwrap_or_else(PoisonError::into_inner);
+                st.active = false;
+                st.active_game.clear();
+                st.pid = 0;
+                st.haptic_active = false;
+            }
             adapter.unload_game(&mut host);
             for dev in active_wb.drain() {
                 let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
@@ -1388,12 +1514,14 @@ fn spawn_chroma_shm(
     let lab = crate::chroma_lab::start(Arc::clone(&server));
     let wyvrn_active = Arc::new(AtomicBool::new(false));
     let wyvrn_owner = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let wyvrn_status = Arc::new(Mutex::new(WyvrnStatus::default()));
     let wyvrn = WyvrnPump::start(
         Arc::clone(&server),
         h.clone(),
         Arc::clone(&policy),
         Arc::clone(&wyvrn_active),
         Arc::clone(&wyvrn_owner),
+        Arc::clone(&wyvrn_status),
     );
     (
         Some(ChromaShm {
@@ -1407,6 +1535,7 @@ fn spawn_chroma_shm(
             wyvrn,
             wyvrn_active,
             wyvrn_owner,
+            wyvrn_status,
         }),
         None,
     )
@@ -1572,21 +1701,21 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
     // Synapse) — a second neuron instance is already excluded by the election above. Each
     // adapter degrades independently to serving=false, shown honestly in the SYSTEM card, never
     // a silent green light.
-    let chroma = crate::prefs::host_chroma()
-        .then(|| {
-            match ChromaHttpServer::bind_with_policy(
-                CHROMA_ADDR,
-                host.handle(),
-                Arc::clone(&chroma_policy),
-            ) {
-                Ok(srv) => Some(srv),
-                Err(err) => {
-                    eprintln!("neuron-host: Chroma HTTP bind failed on {CHROMA_ADDR}: {err}");
-                    None
-                }
+    let (chroma, chroma_http_error) = if crate::prefs::host_chroma() {
+        match ChromaHttpServer::bind_with_policy(
+            CHROMA_ADDR,
+            host.handle(),
+            Arc::clone(&chroma_policy),
+        ) {
+            Ok(srv) => (Some(srv), None),
+            Err(err) => {
+                eprintln!("neuron-host: Chroma HTTP bind failed on {CHROMA_ADDR}: {err}");
+                (None, Some(err.to_string()))
             }
-        })
-        .flatten();
+        }
+    } else {
+        (None, None)
+    };
     let orgb_self_slot = SelfAddrSlot::new();
     let orgb = crate::prefs::host_openrgb()
         .then(|| {
@@ -1628,6 +1757,7 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
         cue_layers: HashMap::new(),
         chroma_policy,
         openrgb_policy,
+        chroma_http_error,
         chroma_native_error,
         chroma_native_retry_at: Instant::now() + Duration::from_secs(5),
         _host_events: host_events,
@@ -1779,6 +1909,160 @@ fn native_chroma_status(
     (false, None)
 }
 
+#[cfg(windows)]
+fn chroma_shm_roster_and_wyvrn(chroma_shm: Option<&ChromaShm>) -> (Vec<String>, WyvrnStatus) {
+    let Some(shm) = chroma_shm else {
+        let wb = neuron::haptics::wideband_devices();
+        let pads = neuron::haptics::devices();
+        return (
+            Vec::new(),
+            WyvrnStatus {
+                wideband_sinks: wb.iter().map(|d| friendly_haptic_label(d, "Sensa headset")).collect(),
+                gamepad_sinks: pads.iter().map(|d| friendly_haptic_label(d, "Gamepad")).collect(),
+                sensa_write_gated: !wb.is_empty() && !neuron::sensa::sensa_writes_enabled(),
+                ..WyvrnStatus::default()
+            },
+        );
+    };
+    let mut roster: Vec<String> = Vec::new();
+    for app in shm.handle.registered_apps() {
+        if neuron_host::adapters::chroma_shm::server::process_alive(app.id) {
+            let name = crate::purge::process_name(app.id)
+                .unwrap_or_else(|| format!("pid {}", app.id));
+            if !roster.iter().any(|existing| existing == &name) {
+                roster.push(name);
+            }
+        }
+    }
+    let wyvrn = shm
+        .wyvrn_status
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    (roster, wyvrn)
+}
+
+#[cfg(not(windows))]
+fn chroma_shm_roster_and_wyvrn(_chroma_shm: Option<&ChromaShm>) -> (Vec<String>, WyvrnStatus) {
+    (Vec::new(), WyvrnStatus::default())
+}
+
+#[cfg(windows)]
+fn broker_sections_and_setup() -> ((usize, usize), String, bool) {
+    (
+        neuron_host::adapters::chroma_shm::server::seeded_sections_count(),
+        crate::chroma_setup::status_line(),
+        crate::chroma_setup::in_progress(),
+    )
+}
+
+#[cfg(not(windows))]
+fn broker_sections_and_setup() -> ((usize, usize), String, bool) {
+    ((0, 0), String::new(), false)
+}
+
+fn format_claim_owner(
+    claim: &neuron_host::shell::Claim,
+    base_owner: SourceId,
+    shm_src: Option<SourceId>,
+    shm_game: Option<&str>,
+    wyvrn_owner: Option<SourceId>,
+    wyvrn_game: Option<&str>,
+) -> String {
+    if claim.owner == base_owner {
+        return "your lighting".into();
+    }
+    if wyvrn_owner.is_some_and(|w| claim.owner == w) {
+        return match wyvrn_game.filter(|g| !g.is_empty()) {
+            Some(g) => format!("WYVRN · {g}"),
+            None => "WYVRN".into(),
+        };
+    }
+    if shm_src.is_some_and(|s| claim.owner == s) {
+        return match shm_game.filter(|g| !g.is_empty()) {
+            Some(g) => format!("{g} (native)"),
+            None => "Chroma (native)".into(),
+        };
+    }
+    claim
+        .label
+        .as_deref()
+        .filter(|l| !l.is_empty())
+        .unwrap_or("visitor")
+        .to_string()
+}
+
+/// Trigger or retry elevated installation/upgrade of the protected Chroma broker (Windows).
+pub fn retry_chroma_broker_setup() {
+    #[cfg(windows)]
+    {
+        crate::chroma_setup::retry();
+        let mut g = guard();
+        if let Some(s) = g.as_mut() {
+            s.chroma_native_retry_at = Instant::now();
+        }
+    }
+}
+
+/// Fire a short, safe tactile test pulse across connected haptic sinks (respecting `writes_paused`
+/// and `NEURON_SENSA_WRITE`), returning a concise honest status string for the UI.
+pub fn test_haptics_pulse() -> String {
+    if neuron::writes::writes_paused() {
+        return "device writes are paused".into();
+    }
+    let pads = neuron::haptics::devices();
+    let wb = neuron::haptics::wideband_devices();
+    if pads.is_empty() && wb.is_empty() {
+        return "no haptic devices connected".into();
+    }
+    let mut fired: Vec<String> = Vec::new();
+    for pad in &pads {
+        neuron::knob::demo(pad);
+        let who = u16::from_str_radix(&neuron::controls::pid_from_path(pad), 16)
+            .map_or_else(|_| "gamepad".into(), |p| neuron::badge::name(neuron::registry::CanonicalPid::of(p)));
+        fired.push(who);
+    }
+    let mut sensa_gated = false;
+    static SENSA_TEST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !wb.is_empty() {
+        if neuron::sensa::sensa_writes_enabled() {
+            let gen = SENSA_TEST_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            let pulse = neuron::haptics::WidebandHaptic {
+                amplitude: 0.45,
+                frequency_hz: 110.0,
+                transient: 0.5,
+            };
+            for dev in &wb {
+                let _ = neuron::haptics::set_wideband(dev, pulse);
+            }
+            let wb_clone = wb.clone();
+            let _ = crate::worker::spawn_detached("sensa-test-pulse-off", move || {
+                thread::sleep(Duration::from_millis(160));
+                if SENSA_TEST_GEN.load(Ordering::Acquire) != gen {
+                    return;
+                }
+                for dev in &wb_clone {
+                    let _ = neuron::haptics::set_wideband(dev, neuron::haptics::WidebandHaptic::OFF);
+                }
+            });
+            for dev in &wb {
+                let who = u16::from_str_radix(&neuron::controls::pid_from_path(dev), 16)
+                    .map_or_else(|_| "Sensa headset".into(), |p| neuron::badge::name(neuron::registry::CanonicalPid::of(p)));
+                fired.push(who);
+            }
+        } else {
+            sensa_gated = true;
+        }
+    }
+    if !fired.is_empty() && sensa_gated {
+        format!("pulsed {} · Sensa headset gated (set NEURON_SENSA_WRITE=1)", fired.join(" + "))
+    } else if !fired.is_empty() {
+        format!("pulsed {}", fired.join(" + "))
+    } else {
+        "Sensa headset detected · set NEURON_SENSA_WRITE=1 to enable writes".into()
+    }
+}
+
 fn status_of(g: Option<&HostState>) -> Status {
     match g {
         Some(s) => {
@@ -1808,6 +2092,39 @@ fn status_of(g: Option<&HostState>) -> Status {
                 .unwrap_or_default();
             let (chroma_native_serving, chroma_native_game) =
                 native_chroma_status(s.chroma_shm.as_ref(), &s.handle, s.base_owner, now);
+            let (chroma_shm_roster, wyvrn) = chroma_shm_roster_and_wyvrn(s.chroma_shm.as_ref());
+            #[cfg(windows)]
+            let (shm_src, wyvrn_owner_id) = s.chroma_shm.as_ref().map_or((None, None), |shm| {
+                let wid = shm.wyvrn_owner.load(Ordering::Acquire);
+                (Some(shm.src), (wid != 0).then_some(SourceId(wid)))
+            });
+            #[cfg(not(windows))]
+            let (shm_src, wyvrn_owner_id): (Option<SourceId>, Option<SourceId>) = (None, None);
+            let shm_game_name = chroma_native_game.as_ref().map(|g| g.game.as_str());
+            let wyvrn_game_name = (!wyvrn.active_game.is_empty()).then_some(wyvrn.active_game.as_str());
+            let surface_owners: Vec<SurfaceOwner> = s
+                .bridge
+                .surfaces
+                .iter()
+                .zip(boards.iter())
+                .map(|(surf, (_, claims))| {
+                    let winner = claims.first().map_or_else(
+                        || "idle".into(),
+                        |c| format_claim_owner(c, s.base_owner, shm_src, shm_game_name, wyvrn_owner_id, wyvrn_game_name),
+                    );
+                    let runner_up = claims
+                        .get(1)
+                        .map(|c| format_claim_owner(c, s.base_owner, shm_src, shm_game_name, wyvrn_owner_id, wyvrn_game_name))
+                        .unwrap_or_default();
+                    let live = claims.first().is_some_and(|c| c.owner != s.base_owner);
+                    SurfaceOwner {
+                        surface: surf.name.clone(),
+                        winner,
+                        runner_up,
+                        live,
+                    }
+                })
+                .collect();
             Status {
                 active: true,
                 devices: s.bridge.surfaces.len(),
@@ -1815,6 +2132,17 @@ fn status_of(g: Option<&HostState>) -> Status {
                 chroma_serving: s.chroma.is_some(),
                 chroma_native_serving,
                 chroma_native_game,
+                chroma_http_error: if s.chroma.is_some() {
+                    None
+                } else {
+                    s.chroma_http_error.clone()
+                },
+                chroma_shm_sections: (0, 0),
+                chroma_setup_status: String::new(),
+                chroma_setup_busy: false,
+                chroma_shm_roster,
+                wyvrn,
+                surface_owners,
                 // Only meaningful WHILE the native face isn't serving; cleared once it is.
                 chroma_native_error: if chroma_native_serving {
                     None
@@ -1843,7 +2171,13 @@ fn status_of(g: Option<&HostState>) -> Status {
                 openrgb_clients,
             }
         }
-        None => Status::default(),
+        None => {
+            let (_, wyvrn) = chroma_shm_roster_and_wyvrn(None);
+            Status {
+                wyvrn,
+                ..Status::default()
+            }
+        }
     }
 }
 
@@ -1901,7 +2235,13 @@ fn kind_word(kind: neuron_host::api::SurfaceKind) -> &'static str {
 
 /// The SYSTEM card readout.
 pub fn status() -> Status {
-    status_of(guard().as_ref())
+    let mut out = status_of(guard().as_ref());
+    // Probe broker section mappings and setup helper status outside the global HOST mutex.
+    let (sections, setup_status, setup_busy) = broker_sections_and_setup();
+    out.chroma_shm_sections = sections;
+    out.chroma_setup_status = setup_status;
+    out.chroma_setup_busy = setup_busy;
+    out
 }
 
 /// Is the host live (i.e. should the app route lighting through it rather
@@ -3000,6 +3340,7 @@ mod tests {
             cue_layers: HashMap::new(),
             chroma_policy: PaintPolicy::opaque(),
             openrgb_policy: PaintPolicy::opaque(),
+            chroma_http_error: None,
             chroma_native_error: None,
             chroma_native_retry_at: Instant::now(),
             _host_events: host_events,

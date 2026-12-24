@@ -123,8 +123,8 @@ component ConnStatus inherits HorizontalLayout {
     in property <bool> lit;
     in property <string> text;
     spacing: 6px;
-    VerticalLayout { alignment: center; ConnLamp { lit: root.lit; } }
-    Mono { text: root.text; color: Theme.text-faint; }
+    VerticalLayout { alignment: center; horizontal-stretch: 0; ConnLamp { lit: root.lit; } }
+    Mono { text: root.text; color: Theme.text-faint; overflow: elide; }
 }
 
 // The quiet inline disclosure for a status line's detail rows — a WORD beside the readout, not a
@@ -846,7 +846,7 @@ export component SettingsPanel inherits VerticalLayout {
                 SwitchRow {
                     rule: false;
                     label: "device writes";
-                    desc: "lighting, dpi and other settings reach your devices";
+                    desc: "lighting, dpi, haptics and other settings reach your devices";
                     checked: !State.writes-paused;
                     toggled(v) => { State.toggle-writes-paused(); }
                 }
@@ -1196,10 +1196,20 @@ export component SettingsPanel inherits VerticalLayout {
                     checked: State.host-chroma;
                     toggled(v) => { State.set-host-chroma(v); }
                 }
-                if State.host-enabled && (State.host-chroma-streams.length > 0 || State.host-chroma-live) : Block {
+                if State.host-enabled && State.host-chroma : Block {
                     HorizontalLayout {
-                        spacing: 10px;
-                        ConnStatus { horizontal-stretch: 0; lit: State.host-chroma-live; text: State.host-chroma-live ? "a game is painting" : "waiting for a game"; }
+                        spacing: 12px;
+                        ConnStatus { horizontal-stretch: 0; lit: State.host-chroma-http-live; text: State.host-chroma-http-label; }
+                        ConnStatus { horizontal-stretch: 0; lit: State.host-chroma-shm-live; text: State.host-chroma-shm-label; }
+                        ConnStatus { horizontal-stretch: 1; lit: State.host-wyvrn-live; text: State.host-wyvrn-label; }
+                        if State.host-chroma-broker-needs-action : Button {
+                            text: State.host-chroma-broker-action-label;
+                            busy: State.host-chroma-setup-busy;
+                            clicked => { State.retry-chroma-broker(); }
+                        }
+                    }
+                    if State.host-chroma-streams.length > 0 || State.host-chroma-live : HorizontalLayout {
+                        spacing: 12px;
                         if State.host-chroma-streams.length > 0 : MoreLink {
                             open: State.host-chroma-detail-open;
                             clicked => { State.host-chroma-detail-open = !State.host-chroma-detail-open; }
@@ -1209,7 +1219,30 @@ export component SettingsPanel inherits VerticalLayout {
                             closed-text: "lab in LIGHTING ›";
                             clicked => { State.chroma-lab-open = true; State.page = 1; }
                         }
-                        Rectangle {}
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    if State.host-chroma-setup-status != "" : Mono {
+                        text: State.host-chroma-setup-status;
+                        color: Theme.text-mid;
+                        font-size: Theme.fs-small;
+                        wrap: word-wrap;
+                    }
+                    if State.host-wyvrn-detail != "" : Mono {
+                        text: State.host-wyvrn-detail;
+                        color: Theme.text-faint;
+                        font-size: Theme.fs-small;
+                        wrap: word-wrap;
+                    }
+                    if State.host-haptics-line != "" : HorizontalLayout {
+                        spacing: 8px;
+                        ConnStatus { horizontal-stretch: 0; lit: State.host-haptics-active; text: "haptics"; }
+                        Mono {
+                            horizontal-stretch: 1;
+                            text: State.host-haptics-line;
+                            color: Theme.text-faint;
+                            font-size: Theme.fs-small;
+                            wrap: word-wrap;
+                        }
                     }
                     if State.host-chroma-detail-open && State.host-chroma-streams.length > 0 : VerticalLayout {
                         spacing: 4px;

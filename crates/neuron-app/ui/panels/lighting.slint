@@ -4,12 +4,12 @@
 
 import { Theme, Signal } from "../theme.slint";
 import { ChromaLab } from "chromalab.slint";
-import { Card, SectionTitle, SubLabel, Label, Button, Field, Mono, Divider, PanelHead, Contact, Pill, Slider, Toggle, SplitToggle, SplitButton, IconButton, ColorPicker, SwatchRow, Palette, SelectableRow, SelectTick, GuideButton, FaderRow, Picker, RampName, ContextMenu } from "../widgets/controls.slint";
+import { Card, SectionTitle, SubLabel, Label, Button, Field, Mono, Divider, PanelHead, Contact, Pill, Slider, Toggle, SplitToggle, SplitButton, IconButton, ColorPicker, SwatchRow, Palette, SelectableRow, SelectTick, GuideButton, FaderRow, Picker, RampName, ContextMenu, Lamp } from "../widgets/controls.slint";
 import { SensePicker, SenseOffers, RollButton, RollDrawer } from "../widgets/colorsense.slint";
 import { ListView } from "std-widgets.slint";
 import { DeviceRender } from "../widgets/render.slint";
 import { State } from "../state.slint";
-import { EffectTileMeta, EffectParam, LightingStackRow, PaletteChip } from "../models.slint";
+import { EffectTileMeta, EffectParam, LightingStackRow, PaletteChip, SurfaceOwnerRow } from "../models.slint";
 
 // LIGHTING — ONE spatial surface. The render IS the page: the live device picture is the calm centre,
 // the truth, and the paint surface. Everything orbits it.
@@ -2232,6 +2232,57 @@ export component LightingPanel inherits VerticalLayout {
                     }
                 }
             }
+            // LIVE OWNERSHIP — per-surface arbiter truth across base, WYVRN, SHM, REST, and OpenRGB.
+            if State.host-enabled && State.host-surface-owners.length > 0 : VerticalLayout {
+                spacing: 6px;
+                SubLabel { text: "LIVE OWNERSHIP"; }
+                for row in State.host-surface-owners : HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout { alignment: center; horizontal-stretch: 0; Lamp { lit: row.live; } }
+                    Mono {
+                        width: 160px;
+                        horizontal-stretch: 0;
+                        text: row.surface;
+                        color: Theme.text-mid;
+                        font-size: Theme.fs-small;
+                        overflow: elide;
+                    }
+                    Mono {
+                        horizontal-stretch: 1;
+                        text: row.runner-up != "" ? row.winner + " · over " + row.runner-up : row.winner;
+                        color: row.live ? Theme.text : Theme.text-faint;
+                        font-size: Theme.fs-small;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // HAPTICS & SENSA — connected wideband / ERM tactile sinks + safe test pulse.
+            if State.host-haptics-line != "" : HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout { alignment: center; horizontal-stretch: 0; Lamp { lit: State.host-haptics-active; } }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    SubLabel { text: "HAPTICS & SENSA"; }
+                    Mono {
+                        text: State.host-haptics-line;
+                        color: Theme.text-faint;
+                        font-size: Theme.fs-small;
+                        wrap: word-wrap;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Button {
+                        text: "test pulse";
+                        enabled: !State.writes-paused && State.host-haptics-available;
+                        clicked => { State.test-haptics-pulse(); }
+                    }
+                }
+            }
+
             // CHROMA LAB — what the connected game paints, read as layers; hide, name, bind and
             // restyle it right beside the lane that blends it.
             VerticalLayout {

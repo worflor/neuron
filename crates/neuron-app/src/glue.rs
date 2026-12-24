@@ -21,7 +21,7 @@ use crate::mic;
 use crate::migrate;
 use crate::runtime::{self, AppRuntime};
 use crate::ui::{
-    AppRuleRow, AppWindow, BadgeView, BeaconMacro, ChromaDeviceRow, ChromaStreamRow, CheckCell, CheckLine, ClipboardOperationRow, ClipboardVariable, DeviceRow, DiagRow, EffectParam,
+    AppRuleRow, AppWindow, BadgeView, BeaconMacro, ChromaDeviceRow, ChromaStreamRow, SurfaceOwnerRow, CheckCell, CheckLine, ClipboardOperationRow, ClipboardVariable, DeviceRow, DiagRow, EffectParam,
     EffectRow, EffectTileMeta, GlyphChip, ImportLine, KnobRow, LightingLayerChoice, LightingPresetChoice, MacroBlock, MacroCard, MaterialCard, OrganRow,
     PingKind, PocketCard, ProfileRow, RadialSector, RhythmBindRow, RuleRow, SpectrumFrame, GradientPreset, PairChip,
     SpectrumStop, LightingStackRow,
@@ -4179,15 +4179,8 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_feel_pad(move || {
             let Some(app) = w.upgrade() else { return };
             let st = app.global::<State>();
-            match neuron::haptics::devices().into_iter().next() {
-                Some(device) => {
-                    neuron::knob::demo(&device);
-                    let who = u16::from_str_radix(&neuron::controls::pid_from_path(&device), 16)
-                        .map_or_else(|_| "the pad".to_string(), |p| neuron::badge::name(neuron::registry::CanonicalPid::of(p)));
-                    st.set_status_line(format!("feel it · {who}").into());
-                }
-                None => st.set_status_line("no pad with motors is connected".into()),
-            }
+            let msg = crate::host::test_haptics_pulse();
+            st.set_status_line(msg.into());
         });
     });
     // A DEVICE BADGE edit: set (or return to automatic) a device's emblem and name; every surface
@@ -6263,6 +6256,25 @@ pub fn install(app: &AppWindow) -> SharedRt {
             }
         });
     });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_retry_chroma_broker(move || {
+            if let Some(app) = w.upgrade() {
+                crate::host::retry_chroma_broker_setup();
+                refresh_host_status(&app);
+                app.global::<State>().set_status_line("requesting Chroma broker setup…".into());
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_test_haptics_pulse(move || {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::host::test_haptics_pulse();
+                app.global::<State>().set_status_line(msg.into());
+            }
+        });
+    });
     // VISITORS — how external paint (games via Chroma, tools via OpenRGB) combines with your own
     // lighting. Two independent lanes, one universal hands-off list, one "my lighting always wins"
     // switch. Each persists then pushes the live policy via `apply_protocol_prefs` (which refreshes
@@ -7221,7 +7233,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
     st.set_writes_paused(neuron::writes::writes_paused());
     st.set_input_armed(neuron::action::input_armed());
     refresh_app_prefs(app);
-    st.set_pad_haptics_connected(!neuron::haptics::devices().is_empty());
+    st.set_pad_haptics_connected(!neuron::haptics::devices().is_empty() || !neuron::haptics::wideband_devices().is_empty());
     refresh_undo_state(app);
     refresh_weave_knobs(app);
     render_material_cards(app, 0.0);
@@ -11354,21 +11366,6 @@ pub(crate) fn preview_vitals(t: f32) -> neuron::lighting::Vitals {
     }
 }
 
-/// A demo AUDIO METER frame for the unselected tile — the board as ONE tinted surface whose
-/// brightness pumps like loudness and whose colour drifts like tone, which is exactly what the real
-/// meter does to the device. Synthetic on purpose: the live analyser reads silence as black, and a
-/// black catalog tile reads as broken, not quiet (the honest live render plays on the selected
-/// preview + the device).
-pub(crate) fn preview_meter_demo_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
-    let sp = preset_layer("audiometer").spectrum;
-    let (r, c) = (rows as usize, cols as usize);
-    // loudness pumps at roughly a beat; tone wanders slowly across the spectrum.
-    let loud = 0.22 + 0.78 * (t * std::f32::consts::PI * 1.1).sin().abs().powf(1.4);
-    let tone = 0.5 + 0.5 * (t * 0.45).sin();
-    let col = sp.at(0.0, tone).scale_f(loud);
-    vec![col; r * c]
-}
-
 /// A demo frame for the GATED indicator tiles (On Air / Mic Light / Mode Held) — a painted patch
 /// that switches on, holds, and drops to a faint standby, looping. Each slug paints a DIFFERENT
 /// patch shape so the three stop being identical solid walls: On Air a centred banner, Mic Light a
@@ -13131,7 +13128,7 @@ fn refresh_host_paint_devices(app: &AppWindow) {
         let rows = st.get_devices();
         (0..rows.row_count())
             .filter_map(|i| rows.row_data(i))
-            .filter(|d| d.cap_light && d.kind != "mic" && d.kind != "output")
+            .filter(|d| d.cap_light)
             .map(|d| ChromaDeviceRow {
                 id: d.id.clone(),
                 name: d.name.clone(),
@@ -13168,12 +13165,15 @@ pub fn refresh_host_status(app: &AppWindow) {
     // repopulate the old password. The field is seeded ONCE at startup (in `install`, right after
     // the first `refresh_host_status`) and is user-owned thereafter; the saved secret only
     // changes on accept/Save.
-    let line = |gate: bool, serving: bool, port: u16| -> String {
+    let line = |gate: bool, serving: bool, port: u16, err: Option<&str>| -> String {
         match (gate, s.active, serving) {
             (false, _, _) => "off".into(),
             (true, false, _) => "waiting for connections to open".into(),
             (true, true, true) => format!("ready on 127.0.0.1:{port}"),
-            (true, true, false) => format!("port {port} is in use, maybe by Razer Synapse"),
+            (true, true, false) => match err {
+                Some(reason) if !reason.is_empty() => format!("port {port} unavailable ({reason})"),
+                _ => format!("port {port} is already in use"),
+            },
         }
     };
     // Once a client is actually connected, the row stops talking about ports and starts
@@ -13277,7 +13277,7 @@ pub fn refresh_host_status(app: &AppWindow) {
                     format!("native {reason}")
                 }
             } else {
-                line(crate::prefs::host_chroma(), s.chroma_serving, 54235)
+                line(crate::prefs::host_chroma(), s.chroma_serving, 54235, s.chroma_http_error.as_deref())
             }
         })
     };
@@ -13285,15 +13285,106 @@ pub fn refresh_host_status(app: &AppWindow) {
     st.set_host_chroma_streams(ModelRc::new(VecModel::from(chroma_streams)));
     st.set_host_openrgb_status(
         client_line(&s.openrgb_clients)
-            .unwrap_or_else(|| line(crate::prefs::host_openrgb(), s.openrgb_serving, 6742))
+            .unwrap_or_else(|| line(crate::prefs::host_openrgb(), s.openrgb_serving, 6742, None))
             .into(),
     );
     // The live lamps: lit only when the gate is on AND it's actually up. Games/tools light when the
     // port is bound; OBS lights when the websocket authenticates. Dark otherwise (off, port busy, or
     // still looking), so the lamp coming on is the honest "it connected" moment.
+    let chroma_on = crate::prefs::host_chroma();
     st.set_host_chroma_live(
-        crate::prefs::host_chroma() && (s.chroma_serving || s.chroma_native_serving),
+        chroma_on && (s.chroma_serving || s.chroma_native_serving || s.wyvrn.active),
     );
+    st.set_host_chroma_http_live(chroma_on && s.chroma_serving);
+    st.set_host_chroma_http_label(
+        if !chroma_on {
+            "HTTP :54235 off".into()
+        } else if !s.active {
+            "HTTP :54235 waiting".into()
+        } else if s.chroma_serving {
+            "HTTP :54235".into()
+        } else {
+            "HTTP :54235 unavailable".into()
+        },
+    );
+    let (present_sec, total_sec) = s.chroma_shm_sections;
+    st.set_host_chroma_shm_live(chroma_on && s.chroma_native_serving);
+    st.set_host_chroma_shm_label(if total_sec > 0 {
+        format!("SHM {present_sec}/{total_sec}").into()
+    } else if s.chroma_native_serving {
+        "SHM live".into()
+    } else {
+        "SHM".into()
+    });
+    let broker_upgrade = total_sec > 0 && present_sec > 0 && present_sec < total_sec;
+    let broker_missing = total_sec > 0 && present_sec == 0 && !s.chroma_native_serving;
+    let needs_broker_action = chroma_on && s.active && (broker_upgrade || broker_missing);
+    st.set_host_chroma_broker_needs_action(needs_broker_action);
+    st.set_host_chroma_broker_action_label(if broker_upgrade {
+        "upgrade broker".into()
+    } else if broker_missing {
+        "install broker".into()
+    } else {
+        "".into()
+    });
+    st.set_host_chroma_setup_status(s.chroma_setup_status.clone().into());
+    st.set_host_chroma_setup_busy(s.chroma_setup_busy);
+    st.set_host_chroma_roster(s.chroma_shm_roster.join(" · ").into());
+
+    st.set_host_wyvrn_live(chroma_on && s.chroma_native_serving && (s.wyvrn.active || (total_sec > 0 && present_sec == total_sec)));
+    st.set_host_wyvrn_label(if s.wyvrn.active {
+        format!("WYVRN · {}", s.wyvrn.active_game).into()
+    } else if broker_upgrade {
+        "WYVRN (upgrade broker)".into()
+    } else if s.wyvrn.catalog_games > 0 {
+        format!("WYVRN · {} games", s.wyvrn.catalog_games).into()
+    } else {
+        "WYVRN".into()
+    });
+    let wyvrn_detail = if s.wyvrn.active {
+        let mut parts = vec![format!("{} (pid {})", s.wyvrn.active_game, s.wyvrn.pid)];
+        if s.wyvrn.event_count > 0 {
+            parts.push(format!("{} events", s.wyvrn.event_count));
+        }
+        if !s.wyvrn.last_event.is_empty() {
+            parts.push(format!("last: {}", s.wyvrn.last_event));
+        }
+        parts.join(" · ")
+    } else if s.wyvrn.catalog_games > 0 {
+        let overlay = if s.wyvrn.overlay_present { " · user overlay" } else { "" };
+        format!("{} games indexed{overlay} · waiting for game events", s.wyvrn.catalog_games)
+    } else if broker_upgrade {
+        format!("broker has {present_sec}/{total_sec} sections — upgrade broker to enable the WYVRN event ring")
+    } else {
+        String::new()
+    };
+    st.set_host_wyvrn_detail(wyvrn_detail.into());
+
+    let mut haptic_parts: Vec<String> = Vec::new();
+    if !s.wyvrn.wideband_sinks.is_empty() {
+        let gate_note = if s.wyvrn.sensa_write_gated { " (gated: NEURON_SENSA_WRITE=1)" } else { "" };
+        haptic_parts.push(format!("wideband: {}{gate_note}", s.wyvrn.wideband_sinks.join(", ")));
+    }
+    if !s.wyvrn.gamepad_sinks.is_empty() {
+        haptic_parts.push(format!("gamepad: {}", s.wyvrn.gamepad_sinks.join(", ")));
+    }
+    let haptics_available = !s.wyvrn.wideband_sinks.is_empty() || !s.wyvrn.gamepad_sinks.is_empty();
+    st.set_host_haptics_available(haptics_available);
+    st.set_host_haptics_active(s.wyvrn.haptic_active);
+    st.set_host_haptics_line(haptic_parts.join(" · ").into());
+    st.set_pad_haptics_connected(haptics_available);
+
+    let owner_rows: Vec<SurfaceOwnerRow> = s
+        .surface_owners
+        .iter()
+        .map(|row| SurfaceOwnerRow {
+            surface: row.surface.clone().into(),
+            winner: row.winner.clone().into(),
+            runner_up: row.runner_up.clone().into(),
+            live: row.live,
+        })
+        .collect();
+    st.set_host_surface_owners(ModelRc::new(VecModel::from(owner_rows)));
     st.set_host_openrgb_live(crate::prefs::host_openrgb() && s.openrgb_serving);
     st.set_host_openrgb_client_live(crate::prefs::host_openrgb_client() && s.openrgb_client_live);
     st.set_host_openrgb_client_status(

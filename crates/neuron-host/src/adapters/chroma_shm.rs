@@ -1078,19 +1078,31 @@ pub mod server {
         }
     }
 
+    /// Count how many of the expected `Global\{GUID}` broker sections are currently present.
+    /// Returns `(present, total)` so the UI can distinguish not installed (`0/N`), an older
+    /// broker missing the WYVRN ring (`(N-1)/N`), and fully ready (`N/N`). Opens existing
+    /// mappings read-only; no privilege, section creation, or device I/O is involved.
+    #[must_use]
+    pub fn seeded_sections_count() -> (usize, usize) {
+        let all = super::sections();
+        let mut present = 0usize;
+        for (guid, _) in all {
+            let name = wide(&format!("Global\\{{{guid}}}"));
+            let mapping = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr()) };
+            if !mapping.is_null() {
+                present += 1;
+                unsafe { CloseHandle(mapping) };
+            }
+        }
+        (present, all.len())
+    }
+
     /// Cheap readiness probe for a tray that started before the protected broker. It opens
     /// existing mappings only; no privilege, section creation or device I/O is involved.
     #[must_use]
     pub fn seeded_sections_present() -> bool {
-        for (guid, _) in super::sections() {
-            let name = wide(&format!("Global\\{{{guid}}}"));
-            let mapping = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr()) };
-            if mapping.is_null() {
-                return false;
-            }
-            unsafe { CloseHandle(mapping) };
-        }
-        true
+        let (present, total) = seeded_sections_count();
+        present == total
     }
 
     /// Why [`ShmServer::create`] declined.

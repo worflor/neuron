@@ -882,7 +882,6 @@ fn representative(slug: &str, entry: &mut Cached, hub: &ProcessInputHub, now: In
         "typingheat" => crate::glue::preview_thermal_frame(rows, cols, t).into(),
         "reactive" => crate::glue::preview_reactive_frame(rows, cols, t).into(),
         "ripple" => crate::glue::preview_ripple_frame(rows, cols, t).into(),
-        "audiometer" => crate::glue::preview_meter_demo_frame(rows, cols, t).into(),
         "signal" => crate::glue::preview_signal_frame(rows, cols, t).into(),
         "onair" | "miclight" | "modeheld" => crate::glue::preview_indicator_frame(slug, rows, cols, t).into(),
         "vitals" => neuron::pattern::render_vitals_bounds(crate::glue::preview_vitals(t), rows, cols, neuron::pattern::Bounds::board(rows, cols), (t * 0.18).rem_euclid(1.0)).into(),

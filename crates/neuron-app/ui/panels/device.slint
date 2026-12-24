@@ -1315,7 +1315,7 @@ export component DevicePanel inherits VerticalLayout {
             // the controls act on a SELECTED channel — with none, don't present live-looking controls
             if State.devices.length == 0 : VerticalLayout {
                 padding-top: 24px;
-                Mono { text: "no channel · plug in a Razer device to tune it"; color: Theme.text-faint; }
+                Mono { text: "no channel · plug in a supported device to tune it"; color: Theme.text-faint; }
             }
             // AUDIO endpoint (mic / output) selected — its own volume + mute card (acts on THIS
             // endpoint, not the system default).
@@ -1968,7 +1968,7 @@ export component DevicePanel inherits VerticalLayout {
                                 gated: State.sel-can-hyperpoll;
                             }
                             if !State.sel-can-hyperpoll : GateNote {
-                                text: "2000–8000 Hz needs Razer's HyperPolling Wireless Dongle";
+                                text: "2000–8000 Hz requires a high-rate polling dongle or wired mode";
                             }
                             if State.sel-can-hyperpoll : GateNote {
                                 text: "separate from REPORT RATE above";
