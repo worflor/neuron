@@ -93,6 +93,43 @@ impl VisualKind {
     }
 }
 
+/// Inferred chassis surface finish derived purely from bulk density (zero per-PID tables).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MaterialFinish {
+    MagUltralight,
+    #[default]
+    BeadBlastPbt,
+    CncAlSteel,
+}
+
+impl MaterialFinish {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MagUltralight => "MAG-ULTRALIGHT",
+            Self::BeadBlastPbt => "BEAD-BLAST PBT",
+            Self::CncAlSteel => "CNC AL / STEEL",
+        }
+    }
+}
+
+/// Continuous hardware morphology vector computed purely from real millimeter bounds,
+/// optional mass, and capability flags (zero per-PID hardcoding).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MorphologyDna {
+    pub alpha_w: f32,
+    pub alpha_h: f32,
+    pub rho_mass: f32,
+    pub density_g_cm3: f32,
+    pub s_hump: f32,
+    pub w_pinch: f32,
+    pub p_waist: f32,
+    pub p_palm: f32,
+    pub cant_deg: f32,
+    pub ergo_asymmetry: f32,
+    pub finish: MaterialFinish,
+}
+
 /// Pure hardware-metadata input to the procedural shader codec.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HardwareVisualSpec {
@@ -102,9 +139,17 @@ pub struct HardwareVisualSpec {
     /// Optional real physical outer dimensions `[width_mm, depth_mm, height_mm]` (e.g. from
     /// HUTRR 84 `Spatial3D` bounds or hardware spec). Drives exact orthographic aspect ratio.
     pub dims_mm: Option<[f32; 3]>,
+    /// Optional physical mass in grams (when known from descriptor/spec). Drives density & finish.
+    pub mass_g: Option<f32>,
     /// Optional normalized 2D LED coordinates `(u, v)` in `0.0..=1.0` projected from `Spatial3D`
     /// or sparse `LightingDef::leds`.
     pub sparse_leds: Vec<[f32; 2]>,
+    /// Optional normalized Z-depth (`0.0..=1.0`) parallel to `sparse_leds` for 3D zone separation.
+    pub sparse_led_z: Vec<f32>,
+    /// Optional live normalized audio level (`0.0..=1.0`) for Mic/Output gain halo (`< 0.0` = unset).
+    pub audio_level: f32,
+    /// Audio mute indicator for Mic/Output rendering.
+    pub muted: bool,
     pub wireless: bool,
     pub connected: bool,
     pub charging: bool,
@@ -141,7 +186,11 @@ impl Default for HardwareVisualSpec {
             rows: 0,
             cols: 0,
             dims_mm: None,
+            mass_g: None,
             sparse_leds: Vec::new(),
+            sparse_led_z: Vec::new(),
+            audio_level: -1.0,
+            muted: false,
             wireless: false,
             connected: true,
             charging: false,
@@ -165,19 +214,133 @@ impl Default for HardwareVisualSpec {
 }
 
 impl HardwareVisualSpec {
-    /// Populate `dims_mm` and `sparse_leds` directly from a HUTRR 84 `ZoneGeometry::Spatial3D`.
+    /// Populate `dims_mm`, `sparse_leds`, and `sparse_led_z` directly from a HUTRR 84
+    /// `ZoneGeometry::Spatial3D`, handling both unsigned `[0..bounds]` and signed centered frames.
     pub fn apply_spatial_3d(&mut self, positions_um: &[(i32, i32, i32)], bounds_um: (i32, i32, i32)) {
         let bx = (bounds_um.0.max(1) as f32) / 1000.0;
         let by = (bounds_um.1.max(1) as f32) / 1000.0;
         let bz = (bounds_um.2.max(1) as f32) / 1000.0;
         self.dims_mm = Some([bx, by, bz]);
+
+        let (mut min_x, mut max_x) = (0i32, bounds_um.0.max(1));
+        let (mut min_y, mut max_y) = (0i32, bounds_um.1.max(1));
+        let (mut min_z, mut max_z) = (0i32, bounds_um.2.max(1));
+        let has_neg = positions_um.iter().any(|&(x, y, z)| x < 0 || y < 0 || z < 0);
+        if has_neg && !positions_um.is_empty() {
+            min_x = i32::MAX;
+            max_x = i32::MIN;
+            min_y = i32::MAX;
+            max_y = i32::MIN;
+            min_z = i32::MAX;
+            max_z = i32::MIN;
+            for &(x, y, z) in positions_um {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+                min_z = min_z.min(z);
+                max_z = max_z.max(z);
+            }
+        }
+        let span_x = (max_x.saturating_sub(min_x)).max(1) as f32;
+        let span_y = (max_y.saturating_sub(min_y)).max(1) as f32;
+        let span_z = (max_z.saturating_sub(min_z)).max(1) as f32;
+
         self.sparse_leds = positions_um
             .iter()
             .map(|&(x, y, _z)| [
-                clamp01(x as f32 / bounds_um.0.max(1) as f32),
-                clamp01(y as f32 / bounds_um.1.max(1) as f32),
+                clamp01(x.saturating_sub(min_x) as f32 / span_x),
+                clamp01(y.saturating_sub(min_y) as f32 / span_y),
             ])
             .collect();
+        self.sparse_led_z = positions_um
+            .iter()
+            .map(|&(_x, _y, z)| clamp01(z.saturating_sub(min_z) as f32 / span_z))
+            .collect();
+    }
+}
+
+#[inline]
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * clamp01(t)
+}
+
+/// Compute the continuous Morphology DNA vector from physical bounds, mass, and capabilities.
+#[must_use]
+pub fn compute_morphology(spec: &HardwareVisualSpec) -> MorphologyDna {
+    let default_dims = match spec.kind {
+        VisualKind::Keyboard => [360.0, 140.0, 38.0],
+        VisualKind::Mouse => {
+            if spec.cap_plate || spec.ergo_flare {
+                [74.0, 120.0, 42.0]
+            } else {
+                [63.0, 126.0, 39.0]
+            }
+        }
+        VisualKind::StreamDeck => {
+            if spec.rotary_count > 0 || spec.has_touch_or_led_bar {
+                [140.0, 138.0, 110.0]
+            } else {
+                [118.0, 84.0, 25.0]
+            }
+        }
+        VisualKind::Controller => [160.0, 106.0, 66.0],
+        VisualKind::SpaceMouse => [77.0, 77.0, 54.0],
+        VisualKind::TourBox => [116.0, 101.0, 44.0],
+        VisualKind::AudioInterface => [180.0, 117.0, 47.5],
+        VisualKind::LightMat => [360.0, 278.0, 4.6],
+        VisualKind::MidiDeck => [318.0, 181.0, 44.0],
+        VisualKind::Mic => [90.0, 90.0, 213.0],
+        VisualKind::Headset => [170.0, 95.0, 200.0],
+        VisualKind::Output => [110.0, 140.0, 180.0],
+        VisualKind::Generic => [140.0, 110.0, 32.0],
+    };
+
+    let raw = spec.dims_mm.unwrap_or(default_dims);
+    let w = if raw[0].is_finite() && raw[0] > 1.0 { raw[0] } else { default_dims[0] };
+    let d = if raw[1].is_finite() && raw[1] > 1.0 { raw[1] } else { default_dims[1] };
+    let h = if raw[2].is_finite() && raw[2] > 1.0 { raw[2] } else { default_dims[2] };
+
+    let mass_g = spec
+        .mass_g
+        .filter(|m| m.is_finite() && *m > 0.0)
+        .unwrap_or(if spec.cap_plate { 128.0 } else { 100.0 });
+
+    let vol_cm3 = ((w * d * h) / 1000.0).max(1.0);
+    let density_g_cm3 = (mass_g / vol_cm3).clamp(0.05, 2.5);
+    let alpha_w = (w / d).clamp(0.35, 4.5);
+    let alpha_h = (h / d).clamp(0.01, 2.5);
+    let rho_mass = clamp01((mass_g - 48.0) / (135.0 - 48.0));
+
+    let ergo_asymmetry = if spec.ergo_flare || spec.cap_plate { 1.0 } else { 0.0 };
+    let s_hump = (0.56 - 0.14 * ((alpha_h - 0.30) / 0.08) + 0.04 * ergo_asymmetry - 0.03 * rho_mass)
+        .clamp(0.44, 0.63);
+    let w_pinch = (0.11 + 0.08 * (1.0 - rho_mass) - 0.04 * ((alpha_w - 0.50) / 0.16))
+        .clamp(0.04, 0.17);
+    let p_waist = lerp(2.7, 5.1, 0.55 * rho_mass + 0.45 * ergo_asymmetry);
+    let p_palm = lerp(2.2, 2.9, 0.6 * rho_mass);
+    let cant_deg = ergo_asymmetry * (8.5 + 2.5 * rho_mass);
+
+    let finish = if density_g_cm3 > 0.65 {
+        MaterialFinish::CncAlSteel
+    } else if density_g_cm3 < 0.22 {
+        MaterialFinish::MagUltralight
+    } else {
+        MaterialFinish::BeadBlastPbt
+    };
+
+    MorphologyDna {
+        alpha_w,
+        alpha_h,
+        rho_mass,
+        density_g_cm3,
+        s_hump,
+        w_pinch,
+        p_waist,
+        p_palm,
+        cant_deg,
+        ergo_asymmetry,
+        finish,
     }
 }
 
@@ -270,11 +433,13 @@ fn smin(a: f32, b: f32, k: f32) -> f32 {
 
 /// Parse the button count from a side-plate label like `"12-button"`, `"6-button"`, `"2-button"`.
 fn parse_plate_buttons(plate: &str) -> u8 {
-    let digits: String = plate.chars().take_while(char::is_ascii_digit).collect();
-    match digits.parse::<u8>().ok() {
-        Some(n) if n >= 10 => 12,
-        Some(n) if n >= 5 => 6,
-        Some(n) if n >= 1 => 2,
+    let n = plate
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .fold(0u16, |acc, b| acc.saturating_mul(10).saturating_add(u16::from(b - b'0')));
+    match n {
+        10.. => 12,
+        5..=9 => 6,
         _ => 2,
     }
 }
@@ -285,8 +450,10 @@ fn sample_led(spec: &HardwareVisualSpec, row: usize, col: usize, rows: usize, co
         return [0.0, 0.0, 0.0];
     }
     if !spec.frame.is_empty() && rows > 0 && cols > 0 {
-        let idx = (row * cols + col).min(spec.frame.len().saturating_sub(1));
-        let rgb = spec.frame[idx];
+        let idx = row.saturating_mul(cols).saturating_add(col);
+        let Some(&rgb) = spec.frame.get(idx) else {
+            return [0.0, 0.0, 0.0];
+        };
         return [
             f32::from(rgb[0]) / 255.0,
             f32::from(rgb[1]) / 255.0,
@@ -364,6 +531,7 @@ where
 }
 
 /// Draw a machined rotary encoder knob with subtle knurled rim at `(kx, ky)` radius `r`.
+#[allow(clippy::too_many_arguments)]
 fn draw_knob(px: f32, py: f32, kx: f32, ky: f32, r: f32, aa: f32, halo: Option<[f32; 3]>, col: &mut [f32; 3]) {
     let dx = px - kx;
     let dy = py - ky;
@@ -546,7 +714,7 @@ fn eval_keyboard(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 
             };
 
             let c_float = u * cols as f32;
-            let in_spacebar = is_ansi_board && r_idx == rows - 1 && c_float >= 3.5 && c_float <= 9.75;
+            let in_spacebar = is_ansi_board && r_idx == rows - 1 && (3.5..=9.75).contains(&c_float);
             let (cx, cap_w, c_idx) = if in_spacebar {
                 let sb_cx = -well_w + 6.625 * cell_w;
                 let sb_hw = (3.02 * cell_w).max(0.02);
@@ -614,38 +782,29 @@ fn eval_keyboard(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 
 /// Render an ergonomic or symmetrical mouse grounded in real W/L ratio (`0.503` Viper V3 Pro
 /// to `0.632` Naga V2 Pro), analytical 3D dome shading, scroll wheel, and emergent thumb plate.
 fn eval_mouse(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] {
-    // Real W/L ratio from dims_mm (note: mouse dims_mm is [W, L, H] or [L, W, H]; take min/max).
-    let wl_ratio = spec
-        .dims_mm
-        .filter(|d| d[0] > 1.0 && d[1] > 1.0)
-        .map_or(if spec.cap_plate || spec.ergo_flare { 0.61 } else { 0.52 }, |d| {
-            let w = d[0].min(d[1]);
-            let l = d[0].max(d[1]);
-            (w / l).clamp(0.46, 0.68)
-        });
+    let dna = compute_morphology(spec);
+    let wl_ratio = dna.alpha_w.clamp(0.46, 0.68);
     let half_l = 0.60;
     let half_w = half_l * wl_ratio;
-    let has_flare = spec.cap_plate || spec.ergo_flare;
 
     let mouse_sdf = |x: f32, y: f32| -> f32 {
-        let flare = if has_flare {
-            let dy = (y - 0.06).abs();
-            if x < 0.0 && dy < 0.40 {
-                0.065 * (1.0 - dy / 0.40).powf(1.4)
-            } else {
-                0.0
-            }
+        let s = clamp01((y + half_l) / (2.0 * half_l));
+        let waist = 1.0 - dna.w_pinch * (-0.5 * ((s - 0.44) / 0.15).powi(2)).exp();
+        let ergo_wing = if x < 0.0 {
+            dna.ergo_asymmetry * 0.085 * (-0.5 * ((s - 0.52) / 0.21).powi(2)).exp()
         } else {
             0.0
         };
-        let sx = x + flare * 0.55;
-        let front = sd_rounded_box(sx, y + 0.16, half_w * 0.96, half_l * 0.72, half_w * 0.68);
-        let palm = sd_circle(sx * (0.34 / half_w.max(0.20)), (y - 0.18) * 0.88, 0.35);
+        let sx = (x + ergo_wing) / waist.max(0.75);
+        let front = sd_rounded_box(sx, y + 0.16, half_w * 0.96, half_l * 0.72, half_w * 0.66);
+        let palm_y = -half_l + dna.s_hump * (2.0 * half_l) + 0.14;
+        let palm = sd_circle(sx * (0.34 / half_w.max(0.20)), (y - palm_y) * 0.88, 0.35);
         smin(front, palm, 0.18)
     };
 
     let accent_f = accent_rgb(spec);
-    let (d_body, mut col, inside) = shade_chassis(px, py, aa, 0.24, spec, mouse_sdf);
+    let bevel = (0.16 + dna.alpha_h * 0.24).clamp(0.14, 0.32);
+    let (d_body, mut col, inside) = shade_chassis(px, py, aa, bevel, spec, mouse_sdf);
 
     let (link_col, link_a) = eval_link_motif(px, py, 0.0, -half_l - 0.01, aa, spec.wireless, accent_f);
     if inside < 0.5 && link_a > 0.01 {
@@ -661,18 +820,21 @@ fn eval_mouse(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] 
         return col;
     }
 
-    let seam_v = sd_segment(px, py, 0.0, -0.56, 0.0, -0.14);
-    let seam_h = sd_segment(px, py, -half_w * 0.92, -0.14, half_w * 0.92, -0.14);
-    let seam_a = (1.0 - smoothstep(0.0, aa * 1.15, seam_v.min(seam_h))) * 0.65;
+    // Cantilevered paddle split seam driven by MorphologyDna hump apex
+    let y_split = -half_l + (dna.s_hump * 0.76) * (2.0 * half_l);
+    let seam_v = sd_segment(px, py, 0.0, -half_l * 0.94, 0.0, y_split);
+    let seam_h = sd_segment(px, py, -half_w * 0.92, y_split, half_w * 0.92, y_split);
+    let seam_a = (1.0 - smoothstep(0.0, aa * 1.15, seam_v.min(seam_h))) * 0.68;
     col = mix3(col, WELL_DARK, seam_a);
 
-    let d_wheel = sd_rounded_box(px, py + 0.35, 0.044, 0.115, 0.022);
+    let wheel_y = -half_l * 0.56;
+    let d_wheel = sd_rounded_box(px, py - wheel_y, 0.044, 0.112, 0.022);
     let in_wheel = 1.0 - smoothstep(-aa, aa, d_wheel);
     if in_wheel > 0.001 {
         let mut wcol = WELL_DARK;
         if spec.cap_scroll {
             let rib = ((py * 95.0).sin() * 0.5 + 0.5).powf(2.0);
-            wcol = mix3(WELL_DARK, CHASSIS_HI, rib * 0.55);
+            wcol = mix3(WELL_DARK, CHASSIS_HI, rib * 0.58);
         }
         let led_w = sample_led(spec, 0, 0, 1, 4);
         let wheel_rim = 1.0 - smoothstep(0.0, aa * 2.2, d_wheel.abs());
@@ -680,10 +842,14 @@ fn eval_mouse(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] 
         col = mix3(col, wcol, in_wheel);
     }
 
+    // Tactile capsule DPI switch positioned directly behind the scroll wheel
     if spec.cap_dpi {
-        let ring = sd_circle(px, py - 0.03, 0.072).abs();
-        let ring_a = (1.0 - smoothstep(0.0, aa * 1.1, ring)) * 0.35;
-        col = mix3(col, LINE_EDGE, ring_a);
+        let dpi_y = y_split + 0.048;
+        let d_dpi = sd_rounded_box(px, py - dpi_y, 0.026, 0.044, 0.018);
+        let dpi_a = (1.0 - smoothstep(-aa, aa, d_dpi)) * 0.65;
+        col = mix3(col, WELL_DARK, dpi_a);
+        let dpi_rim = (1.0 - smoothstep(0.0, aa * 1.1, d_dpi.abs())) * 0.55;
+        col = mix3(col, LINE_EDGE, dpi_rim);
     }
 
     if spec.cap_light {
@@ -989,8 +1155,8 @@ fn eval_midi_deck(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32;
     if py >= key_top && py <= key_bot && px.abs() <= hw - 0.08 {
         let u = (px + (hw - 0.08)) / (2.0 * (hw - 0.08));
         let k = (u * 15.0).fract();
-        let is_gap = k < 0.06 || k > 0.94;
-        let is_black = py < key_top + (key_bot - key_top) * 0.58 && (k < 0.22 || k > 0.78);
+        let is_gap = !(0.06..=0.94).contains(&k);
+        let is_black = py < key_top + (key_bot - key_top) * 0.58 && !(0.22..=0.78).contains(&k);
         let kcol = if is_gap || is_black { WELL_DARK } else { mix3(CHASSIS_BASE, CHASSIS_HI, 0.72) };
         col = mix3(col, kcol, 0.92);
     }
@@ -1191,6 +1357,20 @@ pub fn render_rgba(spec: &HardwareVisualSpec, width: u32, height: u32) -> Vec<u8
                 VisualKind::Generic => eval_generic(px, py, aa, spec),
             };
 
+            if !spec.sparse_leds.is_empty() && spec.kind != VisualKind::Generic {
+                let count = spec.sparse_leds.len();
+                for (i, &[u, v]) in spec.sparse_leds.iter().enumerate() {
+                    let lx = (u * 2.0 - 1.0) * (aspect * 0.72);
+                    let ly = (v * 2.0 - 1.0) * 0.62;
+                    let z_scale = spec.sparse_led_z.get(i).copied().map_or(1.0, |z| lerp(0.75, 1.18, z));
+                    let d = sd_circle(px - lx, py - ly, 0.030 * z_scale);
+                    let glow = 1.0 - smoothstep(-0.008, 0.055, d);
+                    if glow > 0.01 {
+                        let led = sample_led(spec, 0, i, 1, count);
+                        col = add3(col, led, glow * 0.65 * z_scale);
+                    }
+                }
+            }
             let tick_a = eval_datum_ticks(px, py, aspect, aa);
             if tick_a > 0.005 {
                 col = mix3(col, TICK_FAINT, tick_a);
@@ -1275,6 +1455,63 @@ mod tests {
         assert_eq!(parse_plate_buttons("12-button"), 12);
         assert_eq!(parse_plate_buttons("6-button"), 6);
         assert_eq!(parse_plate_buttons("2-button"), 2);
+        assert_eq!(parse_plate_buttons("999-button"), 12);
         assert_eq!(parse_plate_buttons(""), 2);
+    }
+
+    #[test]
+    fn compute_morphology_distinguishes_ultralight_vs_ergo_and_guards_nan() {
+        let viper = HardwareVisualSpec {
+            kind: VisualKind::Mouse,
+            dims_mm: Some([63.9, 127.1, 39.9]),
+            mass_g: Some(54.0),
+            ..Default::default()
+        };
+        let naga = HardwareVisualSpec {
+            kind: VisualKind::Mouse,
+            dims_mm: Some([75.5, 119.5, 43.5]),
+            mass_g: Some(134.0),
+            cap_plate: true,
+            ergo_flare: true,
+            ..Default::default()
+        };
+        let d_viper = compute_morphology(&viper);
+        let d_naga = compute_morphology(&naga);
+        assert_eq!(d_viper.finish, MaterialFinish::MagUltralight);
+        assert_eq!(d_viper.cant_deg, 0.0);
+        assert!(d_viper.w_pinch > d_naga.w_pinch);
+        assert!(d_naga.p_waist > d_viper.p_waist);
+        assert!(d_naga.cant_deg > 8.0);
+
+        let bad = HardwareVisualSpec {
+            kind: VisualKind::Mouse,
+            dims_mm: Some([f32::NAN, 0.0, -5.0]),
+            mass_g: Some(f32::NAN),
+            ..Default::default()
+        };
+        let d_bad = compute_morphology(&bad);
+        assert!(d_bad.alpha_w.is_finite() && d_bad.s_hump.is_finite() && d_bad.p_waist.is_finite());
+    }
+
+    #[test]
+    fn spatial_3d_signed_coordinates_normalize_without_pinning() {
+        let mut spec = HardwareVisualSpec { cap_light: true, ..Default::default() };
+        spec.apply_spatial_3d(&[(-50_000, -40_000, 0), (50_000, 40_000, 15_000)], (100_000, 80_000, 15_000));
+        assert_eq!(spec.sparse_leds.len(), 2);
+        assert_eq!(spec.sparse_led_z.len(), 2);
+        assert!(spec.sparse_leds[0][0] <= 0.01);
+        assert!(spec.sparse_leds[1][0] >= 0.99);
+        assert!(spec.sparse_led_z[1] >= 0.99);
+    }
+
+    #[test]
+    fn sample_led_short_frame_returns_off_beyond_len() {
+        let spec = HardwareVisualSpec {
+            cap_light: true,
+            frame: vec![[255, 0, 0], [0, 255, 0]],
+            ..Default::default()
+        };
+        assert_eq!(sample_led(&spec, 0, 0, 2, 3), [1.0, 0.0, 0.0]);
+        assert_eq!(sample_led(&spec, 1, 2, 2, 3), [0.0, 0.0, 0.0]);
     }
 }

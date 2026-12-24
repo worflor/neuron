@@ -8563,14 +8563,23 @@ fn refresh_selected_device_visual(app: &AppWindow, row: Option<&DeviceRow>) {
             .bytes()
             .fold(0x811c_9dc5u32, |h, b| h.wrapping_mul(0x0100_0193) ^ u32::from(b))
     });
-    let cap_haptics = (row.kind == "output" || row.kind == "headset")
-        && !neuron::haptics::wideband_devices().is_empty();
+    let row_name_lower = row.name.to_ascii_lowercase();
+    let wb_match = neuron::haptics::wideband_devices().iter().any(|wb| {
+        let wbl = wb.to_ascii_lowercase();
+        !wbl.is_empty() && (row_name_lower.contains(&wbl) || wbl.contains(&row_name_lower))
+    });
+    let cap_haptics = row.kind == "headset" || (row.kind == "output" && wb_match);
     let kind = neuron::device_visual::VisualKind::from_metadata(
         row.kind.as_str(),
         row.name.as_str(),
         row.cap_dpi,
         cap_haptics,
     );
+    let audio_level = if row.kind == "mic" || row.kind == "output" {
+        (st.get_device_volume() / 100.0).clamp(0.0, 1.0)
+    } else {
+        -1.0
+    };
     let spec = neuron::device_visual::HardwareVisualSpec {
         kind,
         rows: u8::try_from(row.led_rows.max(0)).unwrap_or(u8::MAX),
@@ -8589,15 +8598,31 @@ fn refresh_selected_device_visual(app: &AppWindow, row: Option<&DeviceRow>) {
         learned: row.learned,
         accent: [ac.red(), ac.green(), ac.blue()],
         seed: pid_seed,
+        audio_level,
+        muted: st.get_device_muted(),
         frame: Vec::new(),
         ..Default::default()
     };
+    let dna = neuron::device_visual::compute_morphology(&spec);
     const W: u32 = 320;
     const H: u32 = 136;
     let rgba = neuron::device_visual::render_rgba(&spec, W, H);
     let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, W, H);
     st.set_selected_device_visual(slint::Image::from_rgba8_premultiplied(buf));
     st.set_selected_device_visual_ready(true);
+    st.set_selected_morph_finish(dna.finish.label().into());
+    st.set_selected_morph_dims(
+        spec.dims_mm
+            .map(|[w, d, h]| format!("{w:.1} × {d:.1} × {h:.1} mm"))
+            .unwrap_or_default()
+            .into(),
+    );
+    st.set_selected_morph_ratios(
+        format!("W/D {:.2} · H/D {:.2} · {:.1}° cant", dna.alpha_w, dna.alpha_h, dna.cant_deg)
+            .into(),
+    );
+    st.set_selected_spatial_zone_count(i32::try_from(spec.sparse_leds.len()).unwrap_or(i32::MAX));
+    st.set_selected_morph_learned(spec.learned);
 }
 
 fn refresh_selected_device_visual_current(app: &AppWindow) {
