@@ -190,6 +190,7 @@ pub mod argb_ecosystem;
 pub mod signal;
 pub mod eink_industrial;
 pub mod open_desk;
+pub mod hardware_forensics;
 pub mod oem_rgb;
 pub mod semantic_display;
 pub mod osc;

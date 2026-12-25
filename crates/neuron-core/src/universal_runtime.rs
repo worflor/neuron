@@ -199,6 +199,10 @@ pub enum DeskLightingSink {
     },
     /// NZXT Hue 2 / Smart Device V2 / Kraken 2024 Elite direct RAM-only GRB ARGB channel.
     NzxtHue2(crate::argb_ecosystem::NzxtHue2Backend),
+    /// OEM / laptop / handheld USB-HID & I2C-HID RAM-only keyboard RGB controller
+    /// (ASUS ROG/TUF/Ally, Lenovo Legion/LOQ/IdeaPad/Spectrum, Tongfang/Mechrevo/XMG ITE8291,
+    /// Acer ENE K5130 I2C-HID, Dell AlienFX, MSI SteelSeries `0x0E`, HyperX, EVision, Royal Kludge).
+    OemKeyboardRgb(crate::oem_rgb::OemKeyboardRgbBackend),
 }
 
 impl DeskLightingSink {
@@ -227,6 +231,7 @@ impl DeskLightingSink {
             Self::NzxtHue2(b) => Cow::Owned(ZoneGeometry::Linear {
                 count: b.led_count,
             }),
+            Self::OemKeyboardRgb(b) => Cow::Owned(b.zone_geometry()),
         }
     }
 
@@ -250,6 +255,7 @@ impl DeskLightingSink {
             Self::Lifx { backend, .. } => &backend.name,
             Self::Govee { backend, .. } => &backend.name,
             Self::NzxtHue2(b) => &b.name,
+            Self::OemKeyboardRgb(b) => b.name.as_deref().unwrap_or("oem-keyboard-rgb"),
         }
     }
 
@@ -275,6 +281,7 @@ impl DeskLightingSink {
         let usb_vid = match self {
             Self::Razer(dev) => Some(dev.def.vendor_id),
             Self::NzxtHue2(_) => Some(crate::argb_ecosystem::VID_NZXT),
+            Self::OemKeyboardRgb(b) => Some(b.vid),
             Self::DualSense(_) => Some(0x054Cu16),
             Self::StatusBeacon(b) => Some(match b.kind {
                 crate::status_beacon::BeaconKind::Blink1 => crate::status_beacon::VID_BLINK1,
@@ -382,6 +389,13 @@ impl DeskLightingSink {
                     nzxt.blackout_with_policy(pixels, policy)
                 } else {
                     nzxt.push_rgb_frame_with_policy(pixels, policy)
+                }
+            }
+            Self::OemKeyboardRgb(oem) => {
+                if is_explicit_blackout {
+                    oem.blackout()
+                } else {
+                    oem.push_rgb_frame_with_policy(pixels, policy)
                 }
             }
         }

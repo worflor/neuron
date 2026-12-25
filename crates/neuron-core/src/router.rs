@@ -701,7 +701,13 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
     {
         hints.push(DescriptorProbeHint::Ch57xMacroPad);
     }
-    if crate::oem_rgb::classify_oem_rgb(vid, pid).is_some()
+    if crate::oem_rgb::classify_oem_rgb_descriptor(
+        vid,
+        pid,
+        candidate.usage_page,
+        usize::from(candidate.feature_len),
+    )
+    .is_some()
         && candidate.usage_page >= 0xFF00
         && !hints.contains(&DescriptorProbeHint::OemRgb)
     {
@@ -1931,9 +1937,11 @@ impl UniversalDeviceRouter {
                             )));
                         }
                         DescriptorProbeHint::OemRgb => {
-                            if let Some(family) = crate::oem_rgb::classify_oem_rgb(
+                            if let Some(family) = crate::oem_rgb::classify_oem_rgb_descriptor(
                                 candidate.link.vid,
                                 candidate.link.pid,
+                                candidate.usage_page,
+                                usize::from(candidate.feature_len),
                             ) {
                                 return Some(Box::new(crate::oem_rgb::OemKeyboardRgbBackend::new(
                                     candidate.name.clone(),

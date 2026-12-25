@@ -187,6 +187,215 @@ pub const VID_SONIX_EVISION: u16 = 0x320F;
 pub const VID_SINOWEALTH_RK: u16 = 0x258A;
 pub const VID_KINGSTON_HYPERX: u16 = 0x0951;
 pub const VID_ASUS_AURA: u16 = 0x0B05;
+pub const VID_ENE_I2C: u16 = 0x0CF2;
+pub const PID_ENE_K5130: u16 = 0x5130;
+pub const VID_MSI_STEELSERIES: u16 = 0x1038;
+
+/// Verified ASUS ROG / TUF / ROG Ally Aura N-Key USB PIDs (`VID 0x0B05`, `UsagePage 0xFF31`).
+pub const ASUS_AURA_NKEY_PIDS: &[u16] = &[
+    0x17E0, 0x1807, 0x1822, 0x1837, 0x183D, 0x184A, 0x1854, 0x1866, 0x1869, 0x18C6, 0x19B6,
+    0x1A30, 0x1ABE, 0x1B2C, 0x1B4C, 0x1B6E, 0x1BF2, 0x1BF3, 0x1CD7, 0x1CD8, 0x1CE6, 0x1CE7,
+    0x4B42, 0x8502, 0x8854,
+];
+
+/// Verified Lenovo Legion / LOQ / IdeaPad Gaming 4-zone ITE USB PIDs (`33B` `0xCC 0x16`).
+pub const LENOVO_ITE_4ZONE_PIDS: &[u16] = &[
+    0xC955, 0xC963, 0xC965, 0xC973, 0xC975, 0xC983, 0xC984, 0xC985, 0xC993, 0xC994, 0xC995,
+    0xC693,
+];
+
+/// Verified Tongfang / Mechrevo / TUXEDO / XMG / Eluktronics / Avell ITE `IT8291E` rev 0.03 PIDs.
+pub const TONGFANG_ITE8291_PIDS: &[u16] = &[0x6004, 0x6006, 0x600B, 0xCE00];
+
+/// Encode ASUS Aura N-Key direct-mode initialization (`0x5D 0xBC 0x01/0x00`).
+/// Enabling byte `0x01` is required on single-zone & 4-zone ROG/Zephyrus keyboards.
+#[must_use]
+pub const fn encode_asus_aura_direct_init(enable_byte: bool) -> [u8; 65] {
+    let mut pkt = [0u8; 65];
+    pkt[0] = 0x5D;
+    pkt[1] = 0xBC;
+    pkt[2] = if enable_byte { 0x01 } else { 0x00 };
+    pkt
+}
+
+/// Encode ASUS Aura N-Key 4-zone + lightbar direct frame (`64B` `0x5D 0xBC 0x00 0x01 0x04`).
+#[must_use]
+pub const fn encode_asus_aura_4zone_direct(zones: [[u8; 3]; 4]) -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    pkt[0] = 0x5D;
+    pkt[1] = 0xBC;
+    pkt[2] = 0x00;
+    pkt[3] = 0x01;
+    pkt[4] = 0x04;
+    let mut i = 0;
+    while i < 4 {
+        let off = 9 + i * 3;
+        pkt[off] = zones[i][0];
+        pkt[off + 1] = zones[i][1];
+        pkt[off + 2] = zones[i][2];
+        i += 1;
+    }
+    pkt
+}
+
+/// Encode ASUS Aura N-Key volatile commit (`0x5D 0xB4`).
+#[must_use]
+pub const fn encode_asus_aura_commit() -> [u8; 65] {
+    let mut pkt = [0u8; 65];
+    pkt[0] = 0x5D;
+    pkt[1] = 0xB4;
+    pkt
+}
+
+/// Encode Lenovo ITE 24-zone (`51B` `0x04 0x08`) three-packet volatile frame (`0xC195`/`0xC693`).
+#[must_use]
+pub fn encode_legion_24zone_frames(zones: &[[u8; 3]; 24]) -> [[u8; 51]; 3] {
+    let mut pkts = [[0u8; 51]; 3];
+    for p in 0..3usize {
+        let pkt = &mut pkts[p];
+        pkt[0] = 0x04;
+        pkt[1] = 0x08;
+        pkt[2] = if p == 2 { 0x01 } else { 0x00 }; // commit on 3rd packet
+        let base_zone = (p * 8) as u8;
+        for i in 0..8usize {
+            pkt[3 + i * 2] = base_zone + (i as u8);
+            pkt[3 + i * 2 + 1] = 0x00;
+            let rgb = zones[p * 8 + i];
+            let coff = 19 + i * 4;
+            pkt[coff] = rgb[0];
+            pkt[coff + 1] = rgb[1];
+            pkt[coff + 2] = rgb[2];
+            pkt[coff + 3] = 0x01; // commit bit
+        }
+    }
+    pkts
+}
+
+/// Encode Lenovo Gen-10 `IT8258` (`0xC197`) 960-byte volatile direct-mode enable/disable (`0x07 0xD0`).
+#[must_use]
+pub const fn encode_legion_gen10_direct_mode(enable: bool, profile_id: u8) -> [u8; 960] {
+    let mut pkt = [0u8; 960];
+    pkt[0] = 0x07;
+    pkt[1] = 0xD0;
+    pkt[2] = 0x02; // u16le payload len = 2
+    pkt[3] = 0x00;
+    pkt[4] = if enable { 0x01 } else { 0x02 };
+    pkt[5] = profile_id;
+    pkt
+}
+
+/// Encode Lenovo Gen-10 `IT8258` (`0xC197`) 960-byte volatile per-key direct frame (`0x07 0xA1`,
+/// up to 191 LEDs per packet with `u16le` payload length header).
+#[must_use]
+pub fn encode_legion_gen10_direct_frame(entries: &[(u16, [u8; 3])]) -> [u8; 960] {
+    let mut pkt = [0u8; 960];
+    let count = entries.len().min(191);
+    let payload_len = (count * 5) as u16;
+    pkt[0] = 0x07;
+    pkt[1] = 0xA1;
+    pkt[2..4].copy_from_slice(&payload_len.to_le_bytes());
+    for (i, &(led_id, [r, g, b])) in entries.iter().take(count).enumerate() {
+        let off = 4 + i * 5;
+        let id_le = led_id.to_le_bytes();
+        pkt[off] = id_le[0];
+        pkt[off + 1] = id_le[1];
+        pkt[off + 2] = r;
+        pkt[off + 3] = g;
+        pkt[off + 4] = b;
+    }
+    pkt
+}
+
+/// Encode Tongfang / Mechrevo / XMG / TUXEDO `IT8291E` rev 0.03 9-byte HID Feature report
+/// (leading `0x00` Report ID + 8-byte command). Clamps `speed <= 10` (blocking unsafe `speed = 11`)
+/// and `brightness <= 50`, and always sets `save = 0` (volatile RAM).
+#[must_use]
+pub const fn encode_ite8291_set_effect(active: bool, effect_id: u8, speed: u8, brightness: u8) -> [u8; 9] {
+    let spd = if speed > 10 { 10 } else { speed };
+    let bri = if brightness > 50 { 50 } else { brightness };
+    [
+        0x00,
+        0x08,
+        if active { 0x02 } else { 0x01 },
+        effect_id,
+        spd,
+        bri,
+        0x00,
+        0x00,
+        0x00, // save = 0 (volatile RAM)
+    ]
+}
+
+/// Encode `IT8291E` rev 0.03 9-byte `SET_ROW_INDEX` (`0x16`) HID Feature report (`row = 0..=5`).
+#[must_use]
+pub const fn encode_ite8291_set_row_index(row: u8) -> [u8; 9] {
+    let r = if row > 5 { 5 } else { row };
+    [0x00, 0x16, 0x00, r, 0x00, 0x00, 0x00, 0x00, 0x00]
+}
+
+/// Encode `IT8291E` rev 0.03 65-byte planar B-G-R row transfer (`[0x00, B*21, G*21, R*21, 0x00]`).
+#[must_use]
+pub fn encode_ite8291_row_frame(cols: &[[u8; 3]]) -> [u8; 65] {
+    let mut pkt = [0u8; 65];
+    for (c, &[r, g, b]) in cols.iter().take(21).enumerate() {
+        pkt[1 + c] = b;
+        pkt[22 + c] = g;
+        pkt[43 + c] = r;
+    }
+    pkt
+}
+
+/// Encode Acer `ENE KB5130` (`0CF2:5130` I2C-HID) 11-byte `0xA4` Set Lighting Feature report.
+/// Enforces safety guard: rejects animation modes (`mode > 0x02`) on single-LED target `0x65`
+/// (which can hang `i2c_designware` until reboot).
+#[must_use]
+pub const fn encode_ene_k5130_set_lighting(
+    target: u8,
+    mode: u8,
+    brightness_0_100: u8,
+    rgb: [u8; 3],
+    zone_mask: u16,
+) -> Option<[u8; 11]> {
+    if target == 0x65 && mode > 0x02 {
+        return None;
+    }
+    let bri = if brightness_0_100 > 100 { 100 } else { brightness_0_100 };
+    let dir = if target == 0x83 { 0x01 } else { 0x00 };
+    let mask_le = zone_mask.to_le_bytes();
+    Some([
+        0xA4,
+        target,
+        mode,
+        bri,
+        0x00,
+        dir,
+        rgb[0],
+        rgb[1],
+        rgb[2],
+        mask_le[0],
+        mask_le[1],
+    ])
+}
+
+/// Encode MSI SteelSeries (`0x1038:0x1122/0x113A/0x113E`) volatile per-key `0x0E` packet.
+/// Strictly uses `0x0E` (static RAM mode `0x01`) — `0x0B` hardware effect uploads are
+/// intentionally forbidden due to the `msi-perkeyrgb#24` zero-length brick hazard.
+#[must_use]
+pub fn encode_msi_steelseries_per_key_0e(region: u8, keys: &[(u8, [u8; 3])]) -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    pkt[0] = 0x0E;
+    pkt[1] = region;
+    for (i, &(keycode, [r, g, b])) in keys.iter().take(4).enumerate() {
+        let off = 4 + i * 12;
+        pkt[off] = r;
+        pkt[off + 1] = g;
+        pkt[off + 2] = b;
+        // Reactive RGB = 0, duration = 0, effect_id = 0, mode = 1 (steady)
+        pkt[off + 9] = 0x01;
+        pkt[off + 11] = keycode;
+    }
+    pkt
+}
 
 /// Build a 64-byte EVision / Redragon / Glorious GMMK checksummed HID packet (`0x04` report ID,
 /// 16-bit LE additive checksum over bytes `3..64` stored in `pkt[1..=2]`).
@@ -357,30 +566,55 @@ pub fn encode_rk_per_key_rgb_packets(pixels: &[[u8; 3]]) -> Vec<[u8; 65]> {
     out
 }
 
-/// Recognized OEM / budget Amazon keyboard RGB controller family.
+/// Recognized OEM / laptop / budget keyboard RGB controller family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OemRgbFamily {
     AlienFxElc,
     LenovoLegion4Zone,
+    LenovoLegion24Zone,
     LenovoLegion7,
+    LenovoSpectrumGen10,
+    Ite8291PerKey,
+    EneK5130I2cHid,
+    MsiSteelSeriesPerKey,
     EvisionPerKey,
     HyperXAlloy,
     AsusAura,
     RoyalKludge,
 }
 
-/// Classify a `(vid, pid)` pair into an OEM/budget keyboard RGB family if known.
+/// Classify a `(vid, pid)` pair into an OEM/laptop/budget keyboard RGB family if known.
 #[must_use]
-pub const fn classify_oem_rgb(vid: u16, pid: u16) -> Option<OemRgbFamily> {
+pub fn classify_oem_rgb(vid: u16, pid: u16) -> Option<OemRgbFamily> {
     if is_alienfx_elc(vid, pid) {
         return Some(OemRgbFamily::AlienFxElc);
     }
+    if vid == VID_ASUS_AURA && ASUS_AURA_NKEY_PIDS.contains(&pid) {
+        return Some(OemRgbFamily::AsusAura);
+    }
     if vid == VID_ITE_LEGION {
-        return match pid {
-            PID_LEGION_4ZONE => Some(OemRgbFamily::LenovoLegion4Zone),
-            PID_LEGION_7 | PID_LEGION_7S => Some(OemRgbFamily::LenovoLegion7),
-            _ => None,
-        };
+        if TONGFANG_ITE8291_PIDS.contains(&pid) {
+            return Some(OemRgbFamily::Ite8291PerKey);
+        }
+        if pid == 0xC195 {
+            return Some(OemRgbFamily::LenovoLegion24Zone);
+        }
+        if pid == 0xC197 {
+            return Some(OemRgbFamily::LenovoSpectrumGen10);
+        }
+        if matches!(pid, PID_LEGION_7 | PID_LEGION_7S) {
+            return Some(OemRgbFamily::LenovoLegion7);
+        }
+        if LENOVO_ITE_4ZONE_PIDS.contains(&pid) {
+            return Some(OemRgbFamily::LenovoLegion4Zone);
+        }
+        return None;
+    }
+    if vid == VID_ENE_I2C && pid == PID_ENE_K5130 {
+        return Some(OemRgbFamily::EneK5130I2cHid);
+    }
+    if vid == VID_MSI_STEELSERIES && matches!(pid, 0x1122 | 0x113A | 0x113E) {
+        return Some(OemRgbFamily::MsiSteelSeriesPerKey);
     }
     if vid == VID_KINGSTON_HYPERX && matches!(pid, 0x16E5 | 0x16E6 | 0x16F8 | 0x171F) {
         return Some(OemRgbFamily::HyperXAlloy);
@@ -394,6 +628,29 @@ pub const fn classify_oem_rgb(vid: u16, pid: u16) -> Option<OemRgbFamily> {
         return Some(OemRgbFamily::RoyalKludge);
     }
     None
+}
+
+/// Descriptor-first classifier that recognizes both known PIDs and future/unknown
+/// laptop RGB controllers by `(vid, usage_page, feature_report_len)` across USB-HID and I2C-HID.
+#[must_use]
+pub fn classify_oem_rgb_descriptor(
+    vid: u16,
+    pid: u16,
+    usage_page: u16,
+    feature_report_len: usize,
+) -> Option<OemRgbFamily> {
+    if vid == VID_ITE_LEGION && usage_page == 0xFF89 {
+        match feature_report_len {
+            33 => return Some(OemRgbFamily::LenovoLegion4Zone),
+            51 => return Some(OemRgbFamily::LenovoLegion24Zone),
+            960 => return Some(OemRgbFamily::LenovoSpectrumGen10),
+            _ => {}
+        }
+    }
+    if vid == VID_ASUS_AURA && usage_page == 0xFF31 {
+        return Some(OemRgbFamily::AsusAura);
+    }
+    classify_oem_rgb(vid, pid)
 }
 
 /// Unified policy-gated [`crate::facet::CapabilityBackend`] for OEM & budget Amazon keyboard RGB.
@@ -467,9 +724,74 @@ impl OemKeyboardRgbBackend {
                 }
             }
             OemRgbFamily::LenovoLegion4Zone => {
-                let mean = crate::universal_bridge::mean_rgb(pixels);
-                let z = (mean[0], mean[1], mean[2]);
-                let pkt = encode_legion_4zone_static([z, z, z, z], 2);
+                let mut z = [(0u8, 0u8, 0u8); 4];
+                for (i, slot) in z.iter_mut().enumerate() {
+                    let px = if pixels.is_empty() {
+                        [0, 0, 0]
+                    } else {
+                        pixels[(i * pixels.len() / 4).min(pixels.len() - 1)]
+                    };
+                    *slot = (px[0], px[1], px[2]);
+                }
+                let pkt = encode_legion_4zone_static(z, 2);
+                self.transport.set_feature(&pkt)?;
+            }
+            OemRgbFamily::LenovoLegion24Zone => {
+                let mut zones = [[0u8; 3]; 24];
+                if !pixels.is_empty() {
+                    for (i, slot) in zones.iter_mut().enumerate() {
+                        *slot = pixels[(i * pixels.len() / 24).min(pixels.len() - 1)];
+                    }
+                }
+                for pkt in encode_legion_24zone_frames(&zones) {
+                    self.transport.set_feature(&pkt)?;
+                }
+            }
+            OemRgbFamily::LenovoSpectrumGen10 => {
+                let mut entries = [(0u16, [0u8; 3]); 191];
+                let count = pixels.len().min(191);
+                for (i, &rgb) in pixels.iter().take(count).enumerate() {
+                    entries[i] = ((i + 1) as u16, rgb);
+                }
+                let pkt = encode_legion_gen10_direct_frame(&entries[..count]);
+                self.transport.set_feature(&pkt)?;
+            }
+            OemRgbFamily::Ite8291PerKey => {
+                let eff = encode_ite8291_set_effect(!is_explicit_blackout, 0x33, 5, 50);
+                self.transport.set_feature(&eff)?;
+                for row in 0..6u8 {
+                    let sel = encode_ite8291_set_row_index(row);
+                    self.transport.set_feature(&sel)?;
+                    let start = usize::from(row) * 21;
+                    let slice = if start < pixels.len() {
+                        &pixels[start..(start + 21).min(pixels.len())]
+                    } else {
+                        &[]
+                    };
+                    let row_pkt = encode_ite8291_row_frame(slice);
+                    self.transport.write_output(&row_pkt)?;
+                }
+            }
+            OemRgbFamily::EneK5130I2cHid => {
+                for zone in 0..4u8 {
+                    let rgb = if is_explicit_blackout || pixels.is_empty() {
+                        [0, 0, 0]
+                    } else {
+                        pixels[(usize::from(zone) * pixels.len() / 4).min(pixels.len() - 1)]
+                    };
+                    let mode = if is_explicit_blackout { 0x01 } else { 0x02 };
+                    if let Some(pkt) = encode_ene_k5130_set_lighting(0x21, mode, 100, rgb, 1u16 << zone) {
+                        self.transport.set_feature(&pkt)?;
+                    }
+                }
+            }
+            OemRgbFamily::MsiSteelSeriesPerKey => {
+                let mut keys = [(0u8, [0u8; 3]); 4];
+                let count = pixels.len().min(4);
+                for (i, &rgb) in pixels.iter().take(count).enumerate() {
+                    keys[i] = (i as u8, rgb);
+                }
+                let pkt = encode_msi_steelseries_per_key_0e(0, &keys[..count]);
                 self.transport.set_feature(&pkt)?;
             }
             OemRgbFamily::LenovoLegion7 => {
@@ -496,11 +818,13 @@ impl OemKeyboardRgbBackend {
                 }
             }
             OemRgbFamily::AsusAura => {
+                let init = encode_asus_aura_direct_init(true);
+                self.transport.set_feature(&init)?;
                 let mean = crate::universal_bridge::mean_rgb(pixels);
                 let pkt = encode_asus_aura_direct_rgb(0, mean);
                 self.transport.set_feature(&pkt)?;
-                let apply = encode_asus_aura_apply();
-                self.transport.set_feature(&apply)?;
+                let commit = encode_asus_aura_commit();
+                self.transport.set_feature(&commit)?;
             }
             OemRgbFamily::RoyalKludge => {
                 for_each_rk_per_key_rgb_packet(pixels, |pkt| self.transport.set_feature(pkt))?;
@@ -510,20 +834,32 @@ impl OemKeyboardRgbBackend {
     }
 }
 
+impl OemKeyboardRgbBackend {
+    /// Physical zone geometry for spatial canvas resampling.
+    #[must_use]
+    pub const fn zone_geometry(&self) -> crate::facet::ZoneGeometry {
+        match self.family {
+            OemRgbFamily::LenovoLegion4Zone | OemRgbFamily::EneK5130I2cHid => {
+                crate::facet::ZoneGeometry::Linear { count: 4 }
+            }
+            OemRgbFamily::LenovoLegion24Zone => crate::facet::ZoneGeometry::Linear { count: 24 },
+            OemRgbFamily::AlienFxElc | OemRgbFamily::AsusAura => crate::facet::ZoneGeometry::Single,
+            OemRgbFamily::Ite8291PerKey => crate::facet::ZoneGeometry::Matrix { rows: 6, cols: 21 },
+            OemRgbFamily::LenovoSpectrumGen10 => {
+                crate::facet::ZoneGeometry::Matrix { rows: 9, cols: 22 }
+            }
+            _ => crate::facet::ZoneGeometry::Matrix { rows: 6, cols: 18 },
+        }
+    }
+}
+
 impl crate::facet::CapabilityBackend for OemKeyboardRgbBackend {
     fn describe(&self) -> crate::facet::HardwareDescriptor {
-        let zones = match self.family {
-            OemRgbFamily::LenovoLegion4Zone => vec![crate::facet::ZoneGeometry::Linear { count: 4 }],
-            OemRgbFamily::AlienFxElc | OemRgbFamily::AsusAura => {
-                vec![crate::facet::ZoneGeometry::Single]
-            }
-            _ => vec![crate::facet::ZoneGeometry::Matrix { rows: 6, cols: 18 }],
-        };
         crate::facet::HardwareDescriptor {
             dialect: "oem-keyboard-rgb",
             name: self.name.clone(),
             capabilities: vec!["lighting-rgb", "ram-only"],
-            zones,
+            zones: vec![self.zone_geometry()],
         }
     }
 }
@@ -549,5 +885,64 @@ mod tests {
         assert!(is_lenovo_legion_rgb(VID_ITE_LEGION, PID_LEGION_4ZONE));
         let leg = encode_legion_4zone_static([(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255)], 2);
         assert_eq!(&leg[..8], &[0xCC, 0x16, 0x01, 0x01, 2, 255, 0, 0]);
+    }
+
+    #[test]
+    fn apex_laptop_codecs_and_safety_guards_match_verified_specs() {
+        // ASUS Aura N-Key activated in classify_oem_rgb + descriptor fallback
+        assert_eq!(classify_oem_rgb(VID_ASUS_AURA, 0x19B6), Some(OemRgbFamily::AsusAura));
+        assert_eq!(classify_oem_rgb(VID_ASUS_AURA, 0x1B4C), Some(OemRgbFamily::AsusAura));
+        assert_eq!(
+            classify_oem_rgb_descriptor(VID_ASUS_AURA, 0x9999, 0xFF31, 64),
+            Some(OemRgbFamily::AsusAura)
+        );
+        let init = encode_asus_aura_direct_init(true);
+        assert_eq!(&init[0..3], &[0x5D, 0xBC, 0x01]);
+        let z4 = encode_asus_aura_4zone_direct([[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]]);
+        assert_eq!(&z4[0..5], &[0x5D, 0xBC, 0x00, 0x01, 0x04]);
+        assert_eq!(&z4[9..21], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+
+        // Lenovo ITE 4-zone, 24-zone, Gen-10 Spectrum + descriptor auto-detection
+        assert_eq!(classify_oem_rgb(VID_ITE_LEGION, 0xC955), Some(OemRgbFamily::LenovoLegion4Zone));
+        assert_eq!(classify_oem_rgb(VID_ITE_LEGION, 0xC195), Some(OemRgbFamily::LenovoLegion24Zone));
+        assert_eq!(classify_oem_rgb(VID_ITE_LEGION, 0xC197), Some(OemRgbFamily::LenovoSpectrumGen10));
+        assert_eq!(
+            classify_oem_rgb_descriptor(VID_ITE_LEGION, 0xC999, 0xFF89, 51),
+            Some(OemRgbFamily::LenovoLegion24Zone)
+        );
+        let z24 = [[0x11, 0x22, 0x33]; 24];
+        let pkts24 = encode_legion_24zone_frames(&z24);
+        assert_eq!(pkts24[0][2], 0x00);
+        assert_eq!(pkts24[1][2], 0x00);
+        assert_eq!(pkts24[2][2], 0x01); // commit on 3rd packet
+        assert_eq!(&pkts24[0][19..23], &[0x11, 0x22, 0x33, 0x01]);
+
+        let gen10 = encode_legion_gen10_direct_frame(&[(0x0001, [255, 0, 128]), (0x0002, [0, 255, 64])]);
+        assert_eq!(&gen10[0..4], &[0x07, 0xA1, 10, 0]); // u16le len = 2 * 5 = 10
+        assert_eq!(&gen10[4..9], &[0x01, 0x00, 255, 0, 128]);
+
+        // Tongfang / Mechrevo / XMG / TUXEDO IT8291E rev 0.03
+        assert_eq!(classify_oem_rgb(VID_ITE_LEGION, 0xCE00), Some(OemRgbFamily::Ite8291PerKey));
+        let eff = encode_ite8291_set_effect(true, 0x33, 11, 80);
+        assert_eq!(eff[4], 10); // speed 11 clamped to safe max 10
+        assert_eq!(eff[5], 50); // brightness clamped to 50
+        assert_eq!(eff[8], 0);  // save = 0 (volatile RAM)
+        let row = encode_ite8291_row_frame(&[[0xAA, 0xBB, 0xCC]]);
+        assert_eq!(row[1], 0xCC);  // Blue planar offset 1
+        assert_eq!(row[22], 0xBB); // Green planar offset 22
+        assert_eq!(row[43], 0xAA); // Red planar offset 43
+
+        // Acer ENE KB5130 I2C-HID safety guard on target 0x65
+        assert_eq!(classify_oem_rgb(VID_ENE_I2C, PID_ENE_K5130), Some(OemRgbFamily::EneK5130I2cHid));
+        assert!(encode_ene_k5130_set_lighting(0x65, 0x07, 100, [255, 0, 0], 1).is_none());
+        let ene = encode_ene_k5130_set_lighting(0x21, 0x02, 100, [10, 20, 30], 0x000F);
+        assert_eq!(ene, Some([0xA4, 0x21, 0x02, 100, 0x00, 0x00, 10, 20, 30, 0x0F, 0x00]));
+
+        // MSI SteelSeries per-key uses 0x0E volatile only (never 0x0B)
+        assert_eq!(classify_oem_rgb(VID_MSI_STEELSERIES, 0x113A), Some(OemRgbFamily::MsiSteelSeriesPerKey));
+        let msi = encode_msi_steelseries_per_key_0e(0, &[(0x1E, [255, 128, 0])]);
+        assert_eq!(msi[0], 0x0E);
+        assert_eq!(msi[13], 0x01); // steady mode
+        assert_eq!(msi[15], 0x1E); // keycode
     }
 }

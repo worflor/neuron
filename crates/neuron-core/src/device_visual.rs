@@ -21,6 +21,7 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum VisualKind {
     Keyboard,
+    Laptop,
     Mouse,
     Mic,
     Headset,
@@ -61,6 +62,27 @@ impl VisualKind {
         }
         if lower.contains("mpk") || lower.contains("launchpad") || lower.contains("midi") {
             return Self::MidiDeck;
+        }
+        if lower.contains("blade")
+            || lower.contains("zephyrus")
+            || lower.contains("strix")
+            || lower.contains("tuf gaming")
+            || lower.contains("legion")
+            || lower.contains("loq")
+            || lower.contains("ideapad")
+            || lower.contains("nitro")
+            || lower.contains("predator")
+            || lower.contains("omen")
+            || lower.contains("victus")
+            || lower.contains("tongfang")
+            || lower.contains("clevo")
+            || lower.contains("mechrevo")
+            || lower.contains("thunderobot")
+            || lower.contains("tuxedo")
+            || lower.contains("xmg")
+            || lower.contains("laptop")
+        {
+            return Self::Laptop;
         }
         match kind {
             "keyboard" => Self::Keyboard,
@@ -274,6 +296,7 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 pub fn compute_morphology(spec: &HardwareVisualSpec) -> MorphologyDna {
     let default_dims = match spec.kind {
         VisualKind::Keyboard => [360.0, 140.0, 38.0],
+        VisualKind::Laptop => [355.0, 245.0, 18.0],
         VisualKind::Mouse => {
             if spec.cap_plate || spec.ergo_flare {
                 [74.0, 120.0, 42.0]
@@ -1420,6 +1443,96 @@ fn eval_output(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3]
     col
 }
 
+/// Render a sleek CNC unibody gaming laptop deck (Razer Blade / ROG / Legion / Tongfang / Clevo):
+/// recessed ANSI keyboard well + backlit keys + centered glass trackpad + upper display hinge lip.
+fn eval_laptop(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] {
+    let accent_f = accent_rgb(spec);
+    let (hw, hh) = chassis_half_extents(spec, 1.45, 1.24, 0.72);
+    let (_d_body, mut col, inside) = shade_chassis(px, py, aa, 0.08, spec, |x, y| {
+        sd_rounded_box(x, y, hw, hh, 0.065)
+    });
+    if inside <= 0.001 {
+        return col;
+    }
+
+    // Upper display hinge bevel strip along top edge.
+    let hinge_y = -hh + 0.065;
+    let d_hinge = sd_rounded_box(px, py - hinge_y, hw * 0.72, 0.026, 0.012);
+    let in_hinge = 1.0 - smoothstep(-aa, aa, d_hinge);
+    if in_hinge > 0.005 {
+        col = mix3(col, WELL_DARK, in_hinge * 0.85);
+        let h_rim = 1.0 - smoothstep(0.0, aa * 1.2, d_hinge.abs());
+        col = mix3(col, LINE_EDGE, h_rim * 0.55);
+    }
+
+    // Recessed keyboard deck well in upper-middle half.
+    let kb_cy = -hh * 0.14;
+    let kb_hw = hw * 0.84;
+    let kb_hh = hh * 0.42;
+    let d_well = sd_rounded_box(px, py - kb_cy, kb_hw, kb_hh, 0.032);
+    let in_well = 1.0 - smoothstep(-aa, aa, d_well);
+    if in_well > 0.001 {
+        col = mix3(col, WELL_DARK, in_well * 0.86);
+        let well_rim = 1.0 - smoothstep(0.0, aa * 1.25, d_well.abs());
+        col = mix3(col, LINE_SOFT, well_rim * 0.72);
+
+        let rows = usize::from(spec.rows.clamp(1, 6));
+        let cols = usize::from(spec.cols.clamp(4, 19));
+        let pad = 0.025;
+        let iw = (kb_hw - pad) * 2.0;
+        let ih = (kb_hh - pad) * 2.0;
+        let cell_w = iw / (cols as f32);
+        let cell_h = ih / (rows as f32);
+        let rel_x = (px + kb_hw - pad) / cell_w;
+        let rel_y = (py - (kb_cy - kb_hh + pad)) / cell_h;
+        if rel_x >= 0.0 && rel_x < (cols as f32) && rel_y >= 0.0 && rel_y < (rows as f32) {
+            let r_idx = (rel_y.floor() as usize).min(rows - 1);
+            let c_idx = (rel_x.floor() as usize).min(cols - 1);
+            let cx = -kb_hw + pad + (c_idx as f32 + 0.5) * cell_w;
+            let cy = (kb_cy - kb_hh + pad) + (r_idx as f32 + 0.5) * cell_h;
+            let cap_w = cell_w * 0.41;
+            let cap_h = cell_h * 0.39;
+            let d_cap = sd_rounded_box(px - cx, py - cy, cap_w, cap_h, 0.008);
+            let in_cap = 1.0 - smoothstep(-aa, aa, d_cap);
+            let led = sample_led(spec, r_idx, c_idx, rows, cols);
+            let led_luma = led[0].max(led[1]).max(led[2]);
+            if d_cap > 0.0 && d_cap < cell_w.min(cell_h) * 0.34 && led_luma > 0.01 {
+                let b = (1.0 - d_cap / (cell_w.min(cell_h) * 0.34)).powf(2.0) * 0.48;
+                col = add3(col, led, b);
+            }
+            if in_cap > 0.001 {
+                let mut cap_col = mix3(CHASSIS_BASE, CHASSIS_HI, 0.24);
+                let top_lip = (1.0 - smoothstep(0.0, aa * 1.3, (py - (cy - cap_h)).abs()))
+                    * (1.0 - smoothstep(cap_w * 0.72, cap_w * 0.98, (px - cx).abs()));
+                cap_col = mix3(cap_col, LINE_EDGE, top_lip * 0.38);
+                if led_luma > 0.01 {
+                    cap_col = add3(cap_col, led, 0.42);
+                }
+                col = mix3(col, cap_col, in_cap);
+            }
+        }
+    }
+
+    // Centered precision glass trackpad in lower palm rest.
+    let tp_cy = hh * 0.56;
+    let d_tp = sd_rounded_box(px, py - tp_cy, hw * 0.34, hh * 0.28, 0.032);
+    let in_tp = 1.0 - smoothstep(-aa, aa, d_tp);
+    if in_tp > 0.005 {
+        let tp_col = mix3(CHASSIS_BASE, CHASSIS_HI, 0.14 + 0.10 * clamp01(0.5 - (py - tp_cy) / (hh * 0.56)));
+        col = mix3(col, tp_col, in_tp * 0.72);
+        let tp_rim = 1.0 - smoothstep(0.0, aa * 1.25, d_tp.abs());
+        col = mix3(col, LINE_EDGE, tp_rim * 0.65);
+    }
+
+    // Subtle lid-status / power pip on front right lip.
+    let d_pip = sd_circle(px - hw * 0.82, py - (hh - 0.055), 0.015);
+    let pip_a = 1.0 - smoothstep(-aa, aa, d_pip);
+    if pip_a > 0.01 {
+        col = add3(col, accent_f, pip_a * if spec.connected { 0.85 } else { 0.25 });
+    }
+    col
+}
+
 /// Render a generic / universal HID device whose form factor emerges from `(rows, cols)`, `sparse_leds`, + caps.
 fn eval_generic(px: f32, py: f32, aa: f32, spec: &HardwareVisualSpec) -> [f32; 3] {
     if (spec.rows >= 2 && spec.cols >= 2) || (spec.rows >= 1 && spec.cols >= 4) {
@@ -1485,6 +1598,7 @@ pub fn render_rgba(spec: &HardwareVisualSpec, width: u32, height: u32) -> Vec<u8
             let px = (((x as f32 + 0.5) / w as f32) * 2.0 - 1.0) * aspect;
             let mut col = match spec.kind {
                 VisualKind::Keyboard => eval_keyboard(px, py, aa, spec),
+                VisualKind::Laptop => eval_laptop(px, py, aa, spec),
                 VisualKind::Mouse => eval_mouse(px, py, aa, spec),
                 VisualKind::Mic => eval_mic(px, py, aa, spec),
                 VisualKind::Headset => eval_headset(px, py, aa, spec),
@@ -1542,6 +1656,7 @@ mod tests {
     fn renders_all_13_visual_kinds_without_panicking_or_blank_output() {
         let cases = [
             HardwareVisualSpec { kind: VisualKind::Keyboard, rows: 6, cols: 22, dims_mm: Some([466.0, 152.5, 44.0]), cap_light: true, cap_game_mode: true, rotary_count: 1, has_touch_or_led_bar: true, ..Default::default() },
+            HardwareVisualSpec { kind: VisualKind::Laptop, rows: 6, cols: 16, dims_mm: Some([355.0, 245.0, 18.0]), cap_light: true, connected: true, ..Default::default() },
             HardwareVisualSpec { kind: VisualKind::Mouse, dims_mm: Some([75.5, 119.5, 43.5]), wireless: true, battery_frac: 0.72, cap_dpi: true, cap_scroll: true, cap_light: true, cap_plate: true, plate: "12-button".into(), ..Default::default() },
             HardwareVisualSpec { kind: VisualKind::Mic, dims_mm: Some([90.2, 90.2, 213.1]), cap_light: true, ..Default::default() },
             HardwareVisualSpec { kind: VisualKind::Headset, cap_light: true, cap_haptics: true, ..Default::default() },
