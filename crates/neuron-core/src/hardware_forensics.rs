@@ -23,9 +23,10 @@
 //!   (`0x50..=0x57`), Gigabyte Z390 (`0x68`), and general-call (`0x00`) hazards.
 
 /// Physical HID transport bus reported by the OS (`hidraw` / Windows `Hidclass`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum HidBus {
     /// USB HID (`0x0003` on Linux `hidraw`, `Hidusb.sys` on Windows).
+    #[default]
     Usb,
     /// I2C HID (`0x0018` on Linux `hidraw`, `Hidi2c.sys` / `ACPI\PNP0C50` on Windows).
     I2c,
@@ -1750,6 +1751,80 @@ pub const fn encode_creative_g6_static_rgb(rgb: [u8; 3], alpha: u8) -> [u8; 65] 
     pkt[11] = rgb[1]; // G
     pkt[12] = rgb[0]; // R
     pkt
+}
+
+/// One parsed device record from a Linux `hid-recorder(1)` (`hid-tools` / `udev-hid-bpf`) capture.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HidRecorderDevice {
+    pub name: String,
+    pub bus: HidBus,
+    pub vid: u16,
+    pub pid: u16,
+    pub report_descriptor: Vec<u8>,
+}
+
+/// Parse plaintext `hid-recorder(1)` captures (`N:`, `I: <bus> <vid> <pid>`, `R: <len> <hex bytes>`)
+/// so real-world `.hid` bug-report dumps and `udev-hid-bpf` fixtures can be ingested directly into
+/// Neuron's HID descriptor parser and classifier without external dependencies.
+#[must_use]
+pub fn parse_hid_recorder_text(text: &str) -> Vec<HidRecorderDevice> {
+    let mut devices = Vec::new();
+    let mut cur: Option<HidRecorderDevice> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("D:") {
+            let _ = rest;
+            if let Some(done) = cur.take() {
+                if !done.report_descriptor.is_empty() {
+                    devices.push(done);
+                }
+            }
+            cur = Some(HidRecorderDevice::default());
+            continue;
+        }
+        let dev = cur.get_or_insert_with(HidRecorderDevice::default);
+        if let Some(rest) = line.strip_prefix("N:") {
+            dev.name = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("I:") {
+            let mut parts = rest.split_whitespace();
+            if let (Some(b), Some(v), Some(p)) = (parts.next(), parts.next(), parts.next()) {
+                if let (Ok(bus_id), Ok(vid), Ok(pid)) = (
+                    u16::from_str_radix(b, 16),
+                    u16::from_str_radix(v, 16),
+                    u16::from_str_radix(p, 16),
+                ) {
+                    dev.bus = match bus_id {
+                        0x0003 => HidBus::Usb,
+                        0x0018 => HidBus::I2c,
+                        0x0005 => HidBus::Bluetooth,
+                        other => HidBus::Other(other),
+                    };
+                    dev.vid = vid;
+                    dev.pid = pid;
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("R:") {
+            let mut parts = rest.split_whitespace();
+            // First token is decimal byte length; remaining tokens are hex bytes.
+            if parts.next().is_some() {
+                for tok in parts {
+                    if let Ok(byte) = u8::from_str_radix(tok, 16) {
+                        dev.report_descriptor.push(byte);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(done) = cur {
+        if !done.report_descriptor.is_empty() {
+            devices.push(done);
+        }
+    }
+    devices
 }
 
 #[cfg(test)]

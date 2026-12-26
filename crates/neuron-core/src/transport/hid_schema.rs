@@ -295,7 +295,7 @@ impl CompiledReportMap {
         }
 
         let mut map = Self {
-            origin: ReportMapOrigin::WindowsHidParser,
+            origin: ReportMapOrigin::RawDescriptor,
             ..Self::default()
         };
         let mut g = Globals::default();
