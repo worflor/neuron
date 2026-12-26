@@ -26,7 +26,7 @@ use crate::transport::Transport;
 // ============================================================================
 
 pub const VID_NZXT: u16 = 0x1E71;
-pub const NZXT_HUE2_PIDS: &[u16] = &[0x2001, 0x2006, 0x200E, 0x200F, 0x3012];
+pub const NZXT_HUE2_PIDS: &[u16] = &[0x2001, 0x2006, 0x200E, 0x200F, 0x2012, 0x2021, 0x3012];
 pub const NZXT_MAX_LEDS_PER_CHANNEL: usize = 40;
 
 #[must_use]

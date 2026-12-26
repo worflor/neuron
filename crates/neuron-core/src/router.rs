@@ -175,7 +175,7 @@ impl DescriptorProbeHint {
             Self::SteelSeries => 39,
             Self::CompxMouse => 39,
             Self::Ch57xMacroPad => 39,
-            Self::OemRgb => 38,
+            Self::OemRgb => 39,
             Self::DeskAudio => 38,
             Self::CoolingHub => 38,
             Self::StreamDeck => 38,
@@ -779,6 +779,7 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
     if vid == crate::argb_ecosystem::VID_ASUS
         && candidate.usage_page >= 0xFF00
         && (candidate.output_len >= 64 || candidate.input_len >= 64)
+        && !hints.contains(&DescriptorProbeHint::OemRgb)
         && !hints.contains(&DescriptorProbeHint::AsusRogWireless)
     {
         hints.push(DescriptorProbeHint::AsusRogWireless);

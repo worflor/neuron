@@ -63,7 +63,21 @@ impl VisualKind {
         if lower.contains("mpk") || lower.contains("launchpad") || lower.contains("midi") {
             return Self::MidiDeck;
         }
-        if lower.contains("blade")
+        if lower.contains("rog ally")
+            || lower.contains("legion go")
+            || lower.contains("msi claw")
+            || lower.contains("ayaneo")
+        {
+            return Self::Controller;
+        }
+        let is_monitor_name = lower.contains("monitor")
+            || lower.contains("ultragear")
+            || lower.contains("odyssey")
+            || lower.contains("oled")
+            || lower.contains("xg27")
+            || lower.contains("pg32");
+        if !is_monitor_name
+            && (lower.contains("blade")
             || lower.contains("zephyrus")
             || lower.contains("strix")
             || lower.contains("tuf gaming")
@@ -80,7 +94,7 @@ impl VisualKind {
             || lower.contains("thunderobot")
             || lower.contains("tuxedo")
             || lower.contains("xmg")
-            || lower.contains("laptop")
+            || lower.contains("laptop"))
         {
             return Self::Laptop;
         }

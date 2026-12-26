@@ -1,5 +1,6 @@
-// SPDX-FileCopyrightText: 2026 Michael Bickford
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-FileCopyrightText: 2026 Woflo Labs
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
 //! Motherboard, ACPI/WMI, SMBIOS, GPU I2C, Razer Blade EC-over-USB, Lid Display,
 //! and Cross-Bus HID Forensics ("the neuron inside of neuron").
@@ -480,7 +481,7 @@ fn read_live_smbios_identity_platform() -> Option<SmbiosIdentity> {
         fn GetSystemFirmwareTable(
             firmware_table_provider_signature: u32,
             firmware_table_id: u32,
-            p_firmware_table_buffer: *mut u8,
+            p_firmware_table_buffer: *mut core::ffi::c_void,
             buffer_size: u32,
         ) -> u32;
     }
@@ -491,8 +492,14 @@ fn read_live_smbios_identity_platform() -> Option<SmbiosIdentity> {
     }
     let mut buf = vec![0u8; needed as usize];
     // SAFETY: `buf` has exact capacity `needed` bytes.
-    let written =
-        unsafe { GetSystemFirmwareTable(RSMB_SIGNATURE, 0, buf.as_mut_ptr(), needed) } as usize;
+    let written = unsafe {
+        GetSystemFirmwareTable(
+            RSMB_SIGNATURE,
+            0,
+            buf.as_mut_ptr().cast::<core::ffi::c_void>(),
+            needed,
+        )
+    } as usize;
     if written <= 8 || written > buf.len() {
         return None;
     }
@@ -931,8 +938,17 @@ pub fn build_razer_90b_packet(tx_id: u8, cmd_class: u8, cmd_id: u8, args: &[u8])
 /// Call for `row = 0..6` (retrying on `RAZER_CMD_BUSY = 0x01`), then follow with
 /// [`encode_razer_blade_activate_custom_frame`].
 #[must_use]
+/// Wrap a 90-byte Razer report with explicit leading `0x00` Report ID (`[u8; 91]`) for
+/// userspace `Transport::set_feature` (`HidD_SetFeature` / `HIDIOCSFEATURE`), matching
+/// `razer-laptop-control-no-dkms` `struct RazerPacket` so byte 0 is never consumed from `status`.
+pub fn frame_razer_90b_for_hid_feature(pkt90: &[u8; 90]) -> [u8; 91] {
+    let mut out = [0u8; 91];
+    out[1..91].copy_from_slice(pkt90);
+    out
+}
+
 pub fn encode_razer_blade_custom_row(tx_id: u8, row: u8, cols: &[[u8; 3]]) -> Option<[u8; 90]> {
-    if cols.is_empty() {
+    if row >= 6 || cols.is_empty() {
         return None;
     }
     let take = cols.len().min(25);
@@ -1071,15 +1087,15 @@ pub const fn encode_asus_anime_enable(on: bool) -> [u8; 640] {
 }
 
 /// Encode ASUS ROG Slash Lighting (`rid = 0x5E` on 2024 `0x193B`; `rid = 0x5D` on 2025 `0x19B6`)
-/// init pair (`0xD7` + `0xD2`).
+/// 32-byte init pair (`0xD7` + `0xD2`, matching `asusctl/rog-slash/src/usb.rs` `PACKET_SIZE = 32`).
 #[must_use]
-pub const fn encode_asus_slash_init(report_id: u8) -> ([u8; 128], [u8; 128]) {
-    let mut p0 = [0u8; 128];
+pub const fn encode_asus_slash_init(report_id: u8) -> ([u8; 32], [u8; 32]) {
+    let mut p0 = [0u8; 32];
     p0[0] = report_id;
     p0[1] = 0xD7;
     p0[4] = 0x01;
     p0[5] = 0xAC;
-    let mut p1 = [0u8; 128];
+    let mut p1 = [0u8; 32];
     p1[0] = report_id;
     p1[1] = 0xD2;
     p1[2] = 0x02;
@@ -1089,10 +1105,10 @@ pub const fn encode_asus_slash_init(report_id: u8) -> ([u8; 128], [u8; 128]) {
     (p0, p1)
 }
 
-/// Encode ASUS ROG Slash Lighting enable/disable (`[rid, 0xD8, 0x02, 0x00, 0x01, 0x00|0x80]`).
+/// Encode ASUS ROG Slash Lighting 32-byte enable/disable (`[rid, 0xD8, 0x02, 0x00, 0x01, 0x00|0x80]`).
 #[must_use]
-pub const fn encode_asus_slash_enable(report_id: u8, on: bool) -> [u8; 128] {
-    let mut pkt = [0u8; 128];
+pub const fn encode_asus_slash_enable(report_id: u8, on: bool) -> [u8; 32] {
+    let mut pkt = [0u8; 32];
     pkt[0] = report_id;
     pkt[1] = 0xD8;
     pkt[2] = 0x02;
@@ -1101,29 +1117,29 @@ pub const fn encode_asus_slash_enable(report_id: u8, on: bool) -> [u8; 128] {
     pkt
 }
 
-/// Encode ASUS ROG Slash Lighting options (`[rid, 0xD3, 3, 1, 8, 0xAB, 0xFF, 1, en, 6, bri, 0xFF, interval]`).
+/// Encode ASUS ROG Slash Lighting 13-byte options (`[rid, 0xD3, 3, 1, 8, 0xAB, 0xFF, 1, en, 6, bri, 0xFF, interval]`).
 #[must_use]
 pub const fn encode_asus_slash_options(
     report_id: u8,
     enabled: bool,
     brightness: u8,
     interval: u8,
-) -> [u8; 128] {
-    let mut pkt = [0u8; 128];
-    pkt[0] = report_id;
-    pkt[1] = 0xD3;
-    pkt[2] = 0x03;
-    pkt[3] = 0x01;
-    pkt[4] = 0x08;
-    pkt[5] = 0xAB;
-    pkt[6] = 0xFF;
-    pkt[7] = 0x01;
-    pkt[8] = if enabled { 0x01 } else { 0x00 };
-    pkt[9] = 0x06;
-    pkt[10] = brightness;
-    pkt[11] = 0xFF;
-    pkt[12] = interval;
-    pkt
+) -> [u8; 13] {
+    [
+        report_id,
+        0xD3,
+        0x03,
+        0x01,
+        0x08,
+        0xAB,
+        0xFF,
+        0x01,
+        if enabled { 0x01 } else { 0x00 },
+        0x06,
+        brightness,
+        0xFF,
+        interval,
+    ]
 }
 
 /// Encode Framework Laptop 16 LED Matrix (`0x32AC:0x0020`, USB CDC 64B) brightness (`cmd = 0x00`).
@@ -1530,12 +1546,19 @@ pub fn encode_gigabyte_fusion2_direct_frame(
 #[must_use]
 pub const fn decode_pmbus_linear11(raw: u16, scale: i64) -> i64 {
     let exp = ((raw as i16) >> 11) as i32;
-    let mant = (((raw & 0x07FF) << 5) as i16 >> 5) as i64;
-    let scaled = mant.saturating_mul(scale);
-    if exp >= 0 {
-        scaled.saturating_mul(1i64 << (exp as u32))
+    let mant = (((raw & 0x07FF) << 5) as i16 >> 5) as i128;
+    let scaled = mant.saturating_mul(scale as i128);
+    let val = if exp >= 0 {
+        scaled.saturating_mul(1i128 << (exp as u32))
     } else {
-        scaled >> ((-exp) as u32)
+        scaled / (1i128 << ((-exp) as u32))
+    };
+    if val > i64::MAX as i128 {
+        i64::MAX
+    } else if val < i64::MIN as i128 {
+        i64::MIN
+    } else {
+        val as i64
     }
 }
 
@@ -1588,7 +1611,7 @@ pub struct PowerMeterSample {
     pub temp_mc: i32,
 }
 
-/// Decode a 48+ byte ChargerLAB POWER-Z KM003C USB Bulk ADC response (`powerz.c` layout).
+/// Decode a 44+ byte ChargerLAB POWER-Z KM003C USB Bulk ADC response (`powerz.c` layout).
 #[must_use]
 pub fn decode_km003c_adc_packet(pkt: &[u8]) -> Option<PowerMeterSample> {
     if pkt.len() < 44 {
@@ -1894,6 +1917,7 @@ mod tests {
 
         // Blade 16 2024 custom row (16 RGB keys => 4 + 48 = 52 = 0x34 bytes)
         assert!(encode_razer_blade_custom_row(0xFF, 2, &[]).is_none());
+        assert!(encode_razer_blade_custom_row(0xFF, 6, &[[1, 2, 3]]).is_none());
         let row = encode_razer_blade_custom_row(0xFF, 2, &[[255, 0, 128]; 16]).unwrap();
         assert_eq!(row[1], 0xFF);
         assert_eq!(row[5], 52);
@@ -1903,6 +1927,9 @@ mod tests {
         assert_eq!(&row[12..15], &[255, 0, 128]);
         let expected_crc = row[2..88].iter().fold(0u8, |a, &b| a ^ b);
         assert_eq!(row[88], expected_crc);
+        let row91 = frame_razer_90b_for_hid_feature(&row);
+        assert_eq!(row91[0], 0x00);
+        assert_eq!(row91[89], expected_crc);
 
         let act = encode_razer_blade_activate_custom_frame(0xFF);
         assert_eq!(&act[5..10], &[2, 0x03, 0x0A, 0x05, 0x00]);
@@ -2086,6 +2113,10 @@ mod tests {
         assert_eq!(decode_pmbus_linear11(raw_12v, 1000), 12_000);
         // Negative mantissa (-1 with exp = 0 -> 0x07FF) must sign-extend to -1000, NOT +2047000
         assert_eq!(decode_pmbus_linear11(0x07FF, 1000), -1000);
+        // Extreme exp = -16 (0x10 << 11), mant = -1024 (0x0400) -> (-1024 * 65536) / 65536 = -1024
+        assert_eq!(decode_pmbus_linear11((0x10u16 << 11) | 0x0400, 65_536), -1024);
+        // Extreme exp = +15 (0x0F << 11), mant = 1 -> 32768
+        assert_eq!(decode_pmbus_linear11((0x0Fu16 << 11) | 1, 1), 32_768);
         assert_eq!(&encode_corsair_psu_init()[0..2], &[0xFE, 0x03]);
         assert_eq!(&encode_corsair_psu_select_rail(0)[0..3], &[0x02, 0x00, 0x00]);
 
@@ -2110,7 +2141,7 @@ mod tests {
         let nl = encode_nanoleaf_v2_udp(&[(42, [255, 128, 0], 1)]);
         assert_eq!(nl, vec![0, 1, 0, 42, 255, 128, 0, 0, 0, 1]);
         let hue_hdr = encode_hue_stream_v2_header(b"6eaf3b98-418d-48f3-89e4-a374cf9ef290", 7, false);
-        assert_eq!(&hue_hdr[0..12], b"HueStream ");
+        assert_eq!(&hue_hdr[0..12], b"HueStream\x02\x00\x07");
         assert_eq!(encode_hue_stream_v2_channel(3, [0xFF, 0x00, 0x80]), [3, 0xFF, 0xFF, 0, 0, 0x80, 0x80]);
         let tw = encode_twinkly_v3_fragment(&[1, 2, 3, 4, 5, 6, 7, 8], 0, &[[10, 20, 30]]);
         assert_eq!(tw, vec![0x03, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 10, 20, 30]);
