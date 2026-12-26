@@ -89,6 +89,30 @@ pub enum HardwareRgbMatch {
     NuvotonDarkProject,
     /// Framework Laptop 16 modular `9x34` monochrome LED matrix (`0x32AC:0x0020`).
     Framework16LedMatrix,
+    /// ASUS ROG Swift / Strix OLED monitor Aura (`0x0B05`, `UsagePage 0xFF72`, `0xEC` 65B).
+    AsusRogMonitor,
+    /// Gigabyte AORUS FO-series OLED monitor (`0x048D:0x8295`, `UsagePage 0xFF89`, `0xCC` 64B).
+    GigabyteAorusMonitor,
+    /// Alienware / Dell monitor AlienFX (`0x187C:0x100B..=0x101D` or legacy `0x0424:0x274A/B`).
+    AlienwareMonitor,
+    /// MSI Mystic Light monitor (`0x1462:0x3FA4`).
+    MsiMysticLightMonitor,
+    /// Philips Evnia Ambiglow 44-LED ENE KB7730 monitor (`0x0CF2:0xB201`).
+    PhilipsEvniaAmbiglow,
+    /// Lian Li UNI FAN SL / SL-INF hub (`0x0CF2:0xA100..=0xA106`, `0x5254`, `0xFF72`, `0xE0`).
+    LianLiUniFanHub,
+    /// NZXT Hue 2 / RGB & Fan Controller / Kraken 2024 Elite (`0x1E71:0x2012`/`0x2021`/`0x3012`).
+    NzxtHue2Hub,
+    /// Corsair Commander Core / XT / ST / iCUE LINK Hub (`0x1B1C:0x0C1C`/`0x0C2A`/`0x0C32`/`0x0C3F`).
+    CorsairCommanderHub,
+    /// Aquacomputer Farbwerk 360 / Quadro / Octo (`0x0C70:0xF00D`/`0xF010`/`0xF011`).
+    AquacomputerHub,
+    /// DeepCool LQ240/LQ360 Digital Display (`0x3633:0x000D`, `64B` Output).
+    DeepCoolDigitalDisplay,
+    /// Canada ZSA Technology Labs (Voyager / Moonlander / ErgoDox EZ, `0x3297`, `0xFF60`/`0x61`).
+    ZsaOryxRawHid,
+    /// Wooting ARM Hall-Effect keyboard (`0x31E3`, `UsagePage 0xFF55`).
+    WootingArmKeyboard,
 }
 
 /// Parsed SMBIOS Type 0/1/2 (BIOS, System, Baseboard) vendor/product identity.
@@ -146,17 +170,29 @@ pub fn classify_hid_collection(
     if fp.vid == 0x1532 && (fp.feature_report_len == 90 || fp.feature_report_len == 91) {
         return Some(HardwareRgbMatch::RazerChroma);
     }
-    // Tier 0d: ASUS ROG AniMe Matrix / Slash lid (`0x193B`) & Aura N-Key (`UsagePage 0xFF31`).
+    // Tier 0d: ASUS ROG AniMe Matrix (`0x193B`), ROG Swift/Strix Monitors (`0xFF72`), & Aura N-Key (`0xFF31`).
     if fp.vid == 0x0B05 {
         if fp.pid == 0x193B {
             return Some(HardwareRgbMatch::AsusRogAnimeMatrix);
+        }
+        if fp.usage_page == 0xFF72
+            && fp.usage == 0x00A1
+            && matches!(
+                fp.pid,
+                0x1BA3 | 0x1BC9 | 0x1BB4 | 0x1B2B | 0x1C9B | 0x1BCA | 0x1AC8
+            )
+        {
+            return Some(HardwareRgbMatch::AsusRogMonitor);
         }
         if fp.usage_page == 0xFF31 {
             return Some(HardwareRgbMatch::AsusAuraNKey);
         }
     }
-    // Tier 0e: ITE Tech (`0x048D`) — Lenovo Legion/LOQ/IdeaPad vs Tongfang vs Clevo ITE 8910.
+    // Tier 0e: ITE Tech (`0x048D`) — AORUS Monitor vs Lenovo vs Tongfang vs Clevo ITE 8910.
     if fp.vid == 0x048D {
+        if fp.pid == 0x8295 && fp.usage_page == 0xFF89 {
+            return Some(HardwareRgbMatch::GigabyteAorusMonitor);
+        }
         if fp.pid == 0x8910 {
             return Some(HardwareRgbMatch::Ite8910Clevo);
         }
@@ -173,7 +209,12 @@ pub fn classify_hid_collection(
             };
         }
     }
-    // Tier 0f: Dell AlienFX (`0x187C`) — report length separates all 3 generations.
+    // Tier 0f: Dell AlienFX (`0x187C` / legacy `0x0424`) — monitors vs laptops/desktops.
+    if (fp.vid == 0x187C && matches!(fp.pid, 0x100B..=0x101D))
+        || (fp.vid == 0x0424 && matches!(fp.pid, 0x2741 | 0x2745 | 0x274A | 0x274B))
+    {
+        return Some(HardwareRgbMatch::AlienwareMonitor);
+    }
     if fp.vid == 0x187C && fp.usage_page >= 0xFF00 {
         let len = fp.output_report_len.max(fp.feature_report_len);
         if matches!(len, 9 | 12 | 33 | 34) {
@@ -199,6 +240,37 @@ pub fn classify_hid_collection(
     }
     if fp.vid == 0x32AC && fp.pid == 0x0020 {
         return Some(HardwareRgbMatch::Framework16LedMatrix);
+    }
+    // Wave 4 monitors, PC chassis ARGB hubs, and Canada/EU boutique hardware.
+    if fp.vid == 0x1462 && fp.pid == 0x3FA4 {
+        return Some(HardwareRgbMatch::MsiMysticLightMonitor);
+    }
+    if fp.vid == 0x0CF2 && fp.pid == 0xB201 {
+        return Some(HardwareRgbMatch::PhilipsEvniaAmbiglow);
+    }
+    if fp.vid == 0x0CF2
+        && matches!(fp.pid, 0xA100..=0xA103 | 0xA106 | 0x5254)
+        && fp.usage_page == 0xFF72
+    {
+        return Some(HardwareRgbMatch::LianLiUniFanHub);
+    }
+    if fp.vid == 0x1E71 && matches!(fp.pid, 0x2012 | 0x2021 | 0x3012) {
+        return Some(HardwareRgbMatch::NzxtHue2Hub);
+    }
+    if fp.vid == 0x1B1C && matches!(fp.pid, 0x0C1C | 0x0C2A | 0x0C32 | 0x0C3F) {
+        return Some(HardwareRgbMatch::CorsairCommanderHub);
+    }
+    if fp.vid == 0x0C70 && matches!(fp.pid, 0xF00D | 0xF010 | 0xF011) {
+        return Some(HardwareRgbMatch::AquacomputerHub);
+    }
+    if fp.vid == 0x3633 && fp.pid == 0x000D {
+        return Some(HardwareRgbMatch::DeepCoolDigitalDisplay);
+    }
+    if fp.vid == 0x3297 && fp.usage_page == 0xFF60 && fp.usage == 0x0061 {
+        return Some(HardwareRgbMatch::ZsaOryxRawHid);
+    }
+    if fp.vid == 0x31E3 && fp.usage_page == 0xFF55 {
+        return Some(HardwareRgbMatch::WootingArmKeyboard);
     }
     // Tier 0i: Gaming handhelds.
     if fp.vid == 0x0DB0 && matches!(fp.pid, 0x1901..=0x1904) {
@@ -1039,6 +1111,199 @@ pub const fn encode_topre_commit() -> [u8; 64] {
     pkt
 }
 
+// ============================================================================
+// 8. Wave 4 Codecs: Monitors, Chassis ARGB Hubs, Handhelds, Canada ZSA & EU Dygma
+// ============================================================================
+
+/// Samsung Odyssey Neo G9 (`SAM747B`) undocumented DDC/CI VCP codes for Core Lighting.
+pub const SAMSUNG_ODYSSEY_VCP_SOURCE: u8 = 0xF8;
+pub const SAMSUNG_ODYSSEY_VCP_EFFECT: u8 = 0xF9;
+pub const SAMSUNG_ODYSSEY_VCP_PALETTE: u8 = 0xFA;
+/// Sentinel returned by `0xF9`/`0xFA` when Core Lighting is off or in read-only CoreSync (`0xF8=0x03`).
+pub const SAMSUNG_ODYSSEY_VCP_INVALID_SENTINEL: u8 = 0xFD;
+
+/// Encode a Samsung Odyssey DDC/CI palette index (`row = 0..=3`, `col = 0..=12`, max `51`).
+#[must_use]
+pub const fn encode_samsung_odyssey_vcp_palette(row_0_to_3: u8, col_0_to_12: u8) -> Option<u8> {
+    if row_0_to_3 > 3 || col_0_to_12 > 12 {
+        return None;
+    }
+    Some(row_0_to_3 * 13 + col_0_to_12)
+}
+
+/// Encode an Alienware Microchip monitor (`AW3423DW` `0x100B`, `AW3225QF` `0x1013`, `AW2725DF` `0x1014`)
+/// 65-byte DDC-over-HID color frame (`0x92 0x37`, padded `0xFF`, XOR checksum seeded with `0x6E`).
+#[must_use]
+pub fn encode_alienware_monitor_microchip_color(zone_mask: u8, rgb: [u8; 3]) -> [u8; 65] {
+    let mut body = [0x51, 0x87, 0xD0, 0x04, zone_mask, rgb[0], rgb[1], rgb[2], 0x64, 0x00];
+    let mut chk = 0x6Eu8;
+    for &b in &body[0..9] {
+        chk ^= b;
+    }
+    body[9] = chk;
+    let mut pkt = [0xFFu8; 65];
+    pkt[0] = 0x00;
+    pkt[1] = 0x92;
+    pkt[2] = 0x37;
+    pkt[3] = body.len() as u8;
+    pkt[4] = 0x00;
+    pkt[5..15].copy_from_slice(&body);
+    pkt
+}
+
+/// Encode a legacy Alienware monitor (`AW3418DW/HW` `0x0424:0x274A/B`) 65-byte color packet.
+#[must_use]
+pub const fn encode_alienware_monitor_legacy_color(zone_mask: u8, rgb: [u8; 3]) -> [u8; 65] {
+    let mut pkt = [0xFFu8; 65];
+    pkt[0] = 0x00;
+    pkt[1] = 0x92;
+    pkt[2] = 0x48;
+    pkt[3] = 0x05;
+    pkt[4] = 0x00;
+    pkt[5] = 0x04;
+    pkt[6] = zone_mask;
+    pkt[7] = rgb[0];
+    pkt[8] = rgb[1];
+    pkt[9] = rgb[2];
+    pkt
+}
+
+/// Encode Gigabyte AORUS FO-series OLED monitor (`0x048D:0x8295`, `UsagePage 0xFF89`)
+/// 64-byte `0xCC 0x21` static color Feature report + `0xCC 0x28 0x03` apply report.
+#[must_use]
+pub fn encode_aorus_monitor_static(rgb: [u8; 3], brightness_pct: u8) -> ([u8; 64], [u8; 64]) {
+    let mut effect = [0u8; 64];
+    effect[0] = 0xCC;
+    effect[1] = 0x21;
+    // Zone select 0 = 0xFFFFFFFE LE, zone select 1 = 0x000001FF LE
+    effect[2..6].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+    effect[6..10].copy_from_slice(&0x0000_01FFu32.to_le_bytes());
+    effect[11] = 0x01; // Mode 1 = Static
+    let bri = brightness_pct.min(100);
+    effect[12] = bri;
+    effect[13] = 0x00;
+    let color_u32 = (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
+    effect[14..18].copy_from_slice(&color_u32.to_le_bytes());
+
+    let mut apply = [0u8; 64];
+    apply[0] = 0xCC;
+    apply[1] = 0x28;
+    apply[2] = 0x03;
+    (effect, apply)
+}
+
+/// Encode Philips Evnia 49 Ambiglow (`0x0CF2:0xB201`, ENE KB7730, reg `0xE100`) 132-byte
+/// 44-LED RGB framebuffer.
+#[must_use]
+pub fn encode_philips_evnia_framebuffer(leds: &[[u8; 3]]) -> [u8; 132] {
+    let mut fb = [0u8; 132];
+    for (i, &[r, g, b]) in leds.iter().take(44).enumerate() {
+        let off = i * 3;
+        fb[off] = r;
+        fb[off + 1] = g;
+        fb[off + 2] = b;
+    }
+    fb
+}
+
+/// Encode DeepCool LQ240/LQ360 Digital Display (`0x3633:0x000D`, 64B Output) live telemetry frame.
+#[must_use]
+pub fn encode_deepcool_lq_display(
+    watts: u16,
+    temp: f32,
+    fahrenheit: bool,
+    cpu_load_pct: u8,
+    mhz: u16,
+) -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    pkt[0] = 0x10;
+    pkt[1..7].copy_from_slice(&[0x68, 0x01, 0x08, 0x0C, 0x01, 0x02]);
+    pkt[7..9].copy_from_slice(&watts.to_be_bytes());
+    pkt[9] = u8::from(fahrenheit);
+    pkt[10..14].copy_from_slice(&temp.to_be_bytes());
+    pkt[14] = cpu_load_pct.min(100);
+    pkt[15..17].copy_from_slice(&mhz.to_be_bytes());
+    let mut sum = 0u8;
+    for &b in &pkt[1..17] {
+        sum = sum.wrapping_add(b);
+    }
+    pkt[17] = sum;
+    pkt[18] = 0x16;
+    pkt
+}
+
+/// Encode MSI Claw / Claw 8 AI+ (`0x0DB0:0x1901..=0x1904`) wake (`DisableDevice = 0`) or sleep
+/// (`DisableDevice = 1`) 64-byte HID report (`0x0F 00 00 3C 2D <0|1>`), recovering units stuck
+/// in offline PID `0x1902` after Windows/MSI Center M resume.
+#[must_use]
+pub const fn encode_msi_claw_wake_sleep(wake: bool) -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    pkt[0] = 0x0F;
+    pkt[3] = 0x3C;
+    pkt[4] = 0x2D;
+    pkt[5] = if wake { 0x00 } else { 0x01 };
+    pkt
+}
+
+/// Encode ASUS ROG Ally / Ally X (`0x0B05:0x1ABE`/`0x1B4C`, `UsagePage 0xFF31`, `Usage 0x0079`)
+/// 17-byte `0x5D 0xB3` static color stage + `0x5D 0xB4` commit Feature reports.
+#[must_use]
+pub const fn encode_rog_ally_static(rgb: [u8; 3]) -> ([u8; 17], [u8; 17]) {
+    let mut stage = [0u8; 17];
+    stage[0] = 0x5D;
+    stage[1] = 0xB3;
+    stage[2] = 0x00;
+    stage[3] = 0x00; // Static
+    stage[4] = rgb[0];
+    stage[5] = rgb[1];
+    stage[6] = rgb[2];
+    stage[7] = 0xE1; // Low speed
+    stage[8] = 0x00; // Right dir
+    stage[10] = rgb[0];
+    stage[11] = rgb[1];
+    stage[12] = rgb[2];
+    let mut commit = [0u8; 17];
+    commit[0] = 0x5D;
+    commit[1] = 0xB4;
+    (stage, commit)
+}
+
+/// Encode a Canada ZSA Technology Labs (Voyager / Moonlander / ErgoDox EZ, `VID 0x3297`)
+/// 32-byte Oryx WebHID Raw HID packet (`UsagePage 0xFF60`, `Usage 0x61`), padded with `0xFE`.
+#[must_use]
+pub fn encode_zsa_oryx_packet(cmd_id: u8, payload: &[u8]) -> [u8; 32] {
+    let mut pkt = [0xFEu8; 32];
+    pkt[0] = cmd_id;
+    let take = payload.len().min(31);
+    pkt[1..1 + take].copy_from_slice(&payload[..take]);
+    pkt
+}
+
+/// Encode ZSA Oryx `GET_PROTOCOL_VERSION` probe (32 bytes of `0xFE`; protocol v`0x04`).
+#[must_use]
+pub const fn encode_zsa_oryx_get_protocol_version() -> [u8; 32] {
+    [0xFEu8; 32]
+}
+
+/// Encode a Spain/EU Dygma Raise / Defy Focus USB-CDC ASCII serial command for single-LED RGB
+/// (`led.at <idx> <r> <g> <b>\n`). Volatile RAM update; do not loop EEPROM commands (`palette`).
+#[must_use]
+pub fn encode_dygma_focus_led_at(led_idx: u16, rgb: [u8; 3]) -> String {
+    format!("led.at {} {} {} {}\n", led_idx, rgb[0], rgb[1], rgb[2])
+}
+
+/// Encode a Dygma Focus USB-CDC command setting all LEDs (`led.setAll <r> <g> <b>\n`).
+#[must_use]
+pub fn encode_dygma_focus_led_all(rgb: [u8; 3]) -> String {
+    format!("led.setAll {} {} {}\n", rgb[0], rgb[1], rgb[2])
+}
+
+/// Encode a Dygma Focus RAM-only layer activation (`layer.activate <n>\n`, zero flash wear).
+#[must_use]
+pub fn encode_dygma_focus_layer_activate(layer: u8) -> String {
+    format!("layer.activate {layer}\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1287,5 +1552,73 @@ mod tests {
 
         let evga = encode_evga_turing_volatile([255, 0, 128], 80);
         assert!(!evga.iter().any(|w| w.reg == 0x23));
+    }
+
+    #[test]
+    fn wave4_monitors_hubs_handhelds_zsa_and_dygma_codecs_match_specs() {
+        // Samsung Odyssey DDC/CI palette index (4x13)
+        assert_eq!(encode_samsung_odyssey_vcp_palette(0, 8), Some(0x08));
+        assert_eq!(encode_samsung_odyssey_vcp_palette(1, 2), Some(0x0F));
+        assert_eq!(encode_samsung_odyssey_vcp_palette(3, 12), Some(0x33));
+        assert_eq!(encode_samsung_odyssey_vcp_palette(4, 0), None);
+
+        // Alienware Microchip monitor DDC-over-HID checksum
+        let aw = encode_alienware_monitor_microchip_color(0x01, [255, 0, 128]);
+        assert_eq!(&aw[0..5], &[0x00, 0x92, 0x37, 10, 0x00]);
+        assert_eq!(&aw[5..14], &[0x51, 0x87, 0xD0, 0x04, 0x01, 255, 0, 128, 0x64]);
+        let expected_chk = aw[5..14].iter().fold(0x6Eu8, |acc, &b| acc ^ b);
+        assert_eq!(aw[14], expected_chk);
+        assert_eq!(aw[64], 0xFF);
+
+        // Gigabyte AORUS FO-series OLED monitor
+        let (eff, apply) = encode_aorus_monitor_static([0x12, 0x34, 0x56], 80);
+        assert_eq!(&eff[0..2], &[0xCC, 0x21]);
+        assert_eq!(&eff[14..18], &[0x56, 0x34, 0x12, 0x00]);
+        assert_eq!(&apply[0..3], &[0xCC, 0x28, 0x03]);
+
+        // DeepCool LQ360 display checksum
+        let dc = encode_deepcool_lq_display(65, 42.5, false, 30, 4800);
+        assert_eq!(dc[0], 0x10);
+        assert_eq!(dc[18], 0x16);
+        let dc_sum = dc[1..17].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        assert_eq!(dc[17], dc_sum);
+
+        // MSI Claw wake/sleep + ROG Ally 17B static
+        assert_eq!(&encode_msi_claw_wake_sleep(true)[0..6], &[0x0F, 0, 0, 0x3C, 0x2D, 0x00]);
+        assert_eq!(&encode_msi_claw_wake_sleep(false)[0..6], &[0x0F, 0, 0, 0x3C, 0x2D, 0x01]);
+        let (ally_s, ally_c) = encode_rog_ally_static([10, 20, 30]);
+        assert_eq!(&ally_s[0..8], &[0x5D, 0xB3, 0x00, 0x00, 10, 20, 30, 0xE1]);
+        assert_eq!(&ally_c[0..2], &[0x5D, 0xB4]);
+
+        // Canada ZSA Oryx 0xFE-padded Raw HID & Spain Dygma Focus serial
+        assert_eq!(encode_zsa_oryx_get_protocol_version(), [0xFE; 32]);
+        let zsa = encode_zsa_oryx_packet(0x07, &[12, 255, 0, 128]);
+        assert_eq!(&zsa[0..5], &[0x07, 12, 255, 0, 128]);
+        assert_eq!(zsa[5], 0xFE);
+        assert_eq!(encode_dygma_focus_led_at(5, [80, 227, 194]), "led.at 5 80 227 194\n");
+        assert_eq!(encode_dygma_focus_layer_activate(2), "layer.activate 2\n");
+
+        // Wave 4 HID collection classifiers
+        let zsa_fp = HidCollectionFingerprint {
+            bus: HidBus::Usb,
+            vid: 0x3297,
+            pid: 0x1977,
+            usage_page: 0xFF60,
+            usage: 0x0061,
+            feature_report_len: 0,
+            output_report_len: 32,
+        };
+        assert_eq!(classify_hid_collection(&zsa_fp, None), Some(HardwareRgbMatch::ZsaOryxRawHid));
+
+        let nzxt_fp = HidCollectionFingerprint {
+            bus: HidBus::Usb,
+            vid: 0x1E71,
+            pid: 0x3012,
+            usage_page: 0xFF00,
+            usage: 0x0001,
+            feature_report_len: 0,
+            output_report_len: 64,
+        };
+        assert_eq!(classify_hid_collection(&nzxt_fp, None), Some(HardwareRgbMatch::NzxtHue2Hub));
     }
 }

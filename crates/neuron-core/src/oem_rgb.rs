@@ -193,6 +193,15 @@ pub const VID_MSI_STEELSERIES: u16 = 0x1038;
 pub const VID_LG_ULTRAGEAR: u16 = 0x043E;
 pub const PID_LG_ULTRAGEAR_SPHERE2: u16 = 0x9A8A;
 pub const PID_ITE8910_CLEVO: u16 = 0x8910;
+pub const VID_NZXT_HUE2: u16 = 0x1E71;
+
+/// Verified ASUS ROG Swift / Strix OLED monitors & ALB01 Light Bar (`0x0B05`, `UsagePage 0xFF72`).
+pub const ASUS_ROG_MONITOR_PIDS: &[u16] = &[
+    0x1BA3, 0x1BC9, 0x1BB4, 0x1B2B, 0x1C9B, 0x1BCA, 0x1AC8,
+];
+
+/// Verified Lian Li UNI FAN SL / AL / SL-Infinity USB HID hub PIDs (`0x0CF2`, `UsagePage 0xFF72`).
+pub const LIANLI_UNIFAN_PIDS: &[u16] = &[0xA100, 0xA101, 0xA102, 0xA103, 0xA106, 0x5254];
 
 /// Verified ASUS ROG / TUF / ROG Ally Aura N-Key USB PIDs (`VID 0x0B05`, `UsagePage 0xFF31`).
 pub const ASUS_AURA_NKEY_PIDS: &[u16] = &[
@@ -480,6 +489,151 @@ pub fn encode_legion7_zone_frame(zone: u8, entries: &[(u8, [u8; 3])]) -> [u8; 19
     pkt
 }
 
+/// Encode ASUS ROG Swift/Strix OLED monitor (`0x0B05`, `0xFF72`, `65B`) direct-mode init (`0xEC 0x35`).
+#[must_use]
+pub const fn encode_asus_monitor_init() -> [u8; 65] {
+    let mut pkt = [0u8; 65];
+    pkt[0] = 0xEC;
+    pkt[1] = 0x35;
+    pkt[5] = 0xFF;
+    pkt[8] = 0x01;
+    pkt
+}
+
+/// Encode ASUS ROG Swift/Strix OLED monitor (`65B`, Report ID `0xEC`) volatile direct RGB frame
+/// (`[0xEC, 0x40, 0x84, 0x00, count, R0, G0, B0, ...]`, up to 20 LEDs).
+#[must_use]
+pub fn encode_asus_monitor_direct_rgb(leds: &[[u8; 3]]) -> [u8; 65] {
+    let mut pkt = [0u8; 65];
+    let count = leds.len().min(20);
+    pkt[0] = 0xEC;
+    pkt[1] = 0x40;
+    pkt[2] = 0x84;
+    pkt[3] = 0x00;
+    pkt[4] = count as u8;
+    for (i, &[r, g, b]) in leds.iter().take(count).enumerate() {
+        let off = 5 + i * 3;
+        pkt[off] = r;
+        pkt[off + 1] = g;
+        pkt[off + 2] = b;
+    }
+    pkt
+}
+
+/// Lian Li UNI FAN SL-Infinity thermal/current safety clamp: scales any LED whose `R+G+B > 460`
+/// proportionally down to sum `<= 460` per manufacturer hardware limits (prevents pure-white thermal overload).
+#[must_use]
+pub const fn clamp_lianli_rgb_thermal(rgb: [u8; 3]) -> [u8; 3] {
+    let sum = (rgb[0] as u32) + (rgb[1] as u32) + (rgb[2] as u32);
+    if sum <= 460 {
+        return rgb;
+    }
+    [
+        ((rgb[0] as u32) * 460 / sum) as u8,
+        ((rgb[1] as u32) * 460 / sum) as u8,
+        ((rgb[2] as u32) * 460 / sum) as u8,
+    ]
+}
+
+/// Encode Lian Li SL-Infinity (`0x0CF2:0xA102`/`0x5254`) 7-byte Feature start (`E0 10 60 <port> <fans>`).
+#[must_use]
+pub const fn encode_lianli_slinf_start(port_1_to_4: u8, fan_count: u8) -> [u8; 7] {
+    let port = if port_1_to_4 < 1 {
+        1
+    } else if port_1_to_4 > 4 {
+        4
+    } else {
+        port_1_to_4
+    };
+    let fans = if fan_count == 0 {
+        1
+    } else if fan_count > 6 {
+        6
+    } else {
+        fan_count
+    };
+    [0xE0, 0x10, 0x60, port, fans, 0x00, 0x00]
+}
+
+/// Encode Lian Li SL-Infinity 353-byte HID Output color frame (`E0 <0x30+channel> <R, B, G>...`).
+/// Applies [`clamp_lianli_rgb_thermal`] and packs in hardware **`R, B, G`** byte order.
+#[must_use]
+pub fn encode_lianli_slinf_color_frame(channel_0_to_7: u8, leds: &[[u8; 3]]) -> [u8; 353] {
+    let mut pkt = [0u8; 353];
+    pkt[0] = 0xE0;
+    pkt[1] = 0x30u8.saturating_add(channel_0_to_7.min(7));
+    for (i, &rgb) in leds.iter().take(117).enumerate() {
+        let [r, g, b] = clamp_lianli_rgb_thermal(rgb);
+        let off = 2 + i * 3;
+        pkt[off] = r;
+        pkt[off + 1] = b; // Hardware order is R, B, G!
+        pkt[off + 2] = g;
+    }
+    pkt
+}
+
+/// Encode Lian Li SL-Infinity 7-byte Feature commit (`E0 <0x10+ch> <mode> <speed> <dir> <bri>`).
+#[must_use]
+pub const fn encode_lianli_slinf_commit(
+    channel_0_to_7: u8,
+    mode: u8,
+    speed: u8,
+    direction: u8,
+    brightness_code: u8,
+) -> [u8; 7] {
+    let ch = if channel_0_to_7 > 7 { 7 } else { channel_0_to_7 };
+    [0xE0, 0x10 + ch, mode, speed, direction, brightness_code, 0x00]
+}
+
+/// Encode NZXT Hue 2 / RGB & Fan Controller / Kraken 2024 Elite (`0x1E71:0x2012`/`0x2021`/`0x3012`)
+/// 64-byte volatile direct RGB frames in hardware **`G, R, B`** byte order:
+/// - Packet 1 (`0x22 0x10`): LEDs `0..20`
+/// - Optional Packet 2 (`0x22 0x11`): LEDs `20..40` (emitted whenever `leds.len() > 20`)
+/// - Packet 3 (`0x22 0xA0`): Apply/commit frame (byte `7 = 0x28`, verified on `1e71:3012` fw `1.2.0`).
+#[must_use]
+pub fn encode_nzxt_hue2_direct_frames(
+    channel_mask: u8,
+    leds: &[[u8; 3]],
+) -> ([u8; 64], Option<[u8; 64]>, [u8; 64]) {
+    let mut p1 = [0u8; 64];
+    p1[0] = 0x22;
+    p1[1] = 0x10;
+    p1[2] = channel_mask;
+    for (i, &[r, g, b]) in leds.iter().take(20).enumerate() {
+        let off = 4 + i * 3;
+        p1[off] = g; // Hardware order is G, R, B!
+        p1[off + 1] = r;
+        p1[off + 2] = b;
+    }
+
+    let p2 = if leds.len() > 20 {
+        let mut pkt = [0u8; 64];
+        pkt[0] = 0x22;
+        pkt[1] = 0x11;
+        pkt[2] = channel_mask;
+        for (i, &[r, g, b]) in leds.iter().skip(20).take(20).enumerate() {
+            let off = 4 + i * 3;
+            pkt[off] = g;
+            pkt[off + 1] = r;
+            pkt[off + 2] = b;
+        }
+        Some(pkt)
+    } else {
+        None
+    };
+
+    let mut apply = [0u8; 64];
+    apply[0] = 0x22;
+    apply[1] = 0xA0;
+    apply[2] = channel_mask;
+    apply[4] = 0x01;
+    apply[7] = 0x28;
+    apply[10] = 0x80;
+    apply[12] = 0x32;
+    apply[15] = 0x01;
+    (p1, p2, apply)
+}
+
 /// Build a 64-byte EVision / Redragon / Glorious GMMK checksummed HID packet (`0x04` report ID,
 /// 16-bit LE additive checksum over bytes `3..64` stored in `pkt[1..=2]`).
 #[must_use]
@@ -660,6 +814,9 @@ pub enum OemRgbFamily {
     Ite8291PerKey,
     Ite8910Clevo,
     LgUltraGear48,
+    AsusRogMonitor,
+    LianLiSlInf,
+    NzxtHue2,
     EneK5130I2cHid,
     MsiSteelSeriesPerKey,
     EvisionPerKey,
@@ -674,8 +831,17 @@ pub fn classify_oem_rgb(vid: u16, pid: u16) -> Option<OemRgbFamily> {
     if is_alienfx_elc(vid, pid) {
         return Some(OemRgbFamily::AlienFxElc);
     }
+    if vid == VID_ASUS_AURA && ASUS_ROG_MONITOR_PIDS.contains(&pid) {
+        return Some(OemRgbFamily::AsusRogMonitor);
+    }
     if vid == VID_ASUS_AURA && ASUS_AURA_NKEY_PIDS.contains(&pid) {
         return Some(OemRgbFamily::AsusAura);
+    }
+    if vid == VID_ENE_I2C && LIANLI_UNIFAN_PIDS.contains(&pid) {
+        return Some(OemRgbFamily::LianLiSlInf);
+    }
+    if vid == VID_NZXT_HUE2 && matches!(pid, 0x2012 | 0x2021 | 0x3012) {
+        return Some(OemRgbFamily::NzxtHue2);
     }
     if vid == VID_LG_ULTRAGEAR && pid == PID_LG_ULTRAGEAR_SPHERE2 {
         return Some(OemRgbFamily::LgUltraGear48);
@@ -904,6 +1070,37 @@ impl OemKeyboardRgbBackend {
                     self.transport.write_output(&chunk)?;
                 }
             }
+            OemRgbFamily::AsusRogMonitor => {
+                let init = encode_asus_monitor_init();
+                self.transport.write_output(&init)?;
+                let mut leds = [[0u8; 3]; 20];
+                if !is_explicit_blackout && !pixels.is_empty() {
+                    for (i, slot) in leds.iter_mut().enumerate() {
+                        *slot = pixels[(i * pixels.len() / 20).min(pixels.len() - 1)];
+                    }
+                }
+                let pkt = encode_asus_monitor_direct_rgb(&leds);
+                self.transport.write_output(&pkt)?;
+            }
+            OemRgbFamily::LianLiSlInf => {
+                let start = encode_lianli_slinf_start(1, 4);
+                self.transport.set_feature(&start)?;
+                let leds: &[[u8; 3]] = if is_explicit_blackout { &[[0, 0, 0]] } else { pixels };
+                let color_pkt = encode_lianli_slinf_color_frame(0, leds);
+                self.transport.write_output(&color_pkt)?;
+                let bri_code = if is_explicit_blackout { 0x08 } else { 0x00 };
+                let commit = encode_lianli_slinf_commit(0, 0x01, 0x00, 0x00, bri_code);
+                self.transport.set_feature(&commit)?;
+            }
+            OemRgbFamily::NzxtHue2 => {
+                let leds: &[[u8; 3]] = if is_explicit_blackout { &[[0, 0, 0]] } else { pixels };
+                let (p1, p2, apply) = encode_nzxt_hue2_direct_frames(0x01, leds);
+                self.transport.write_output(&p1)?;
+                if let Some(pkt2) = p2 {
+                    self.transport.write_output(&pkt2)?;
+                }
+                self.transport.write_output(&apply)?;
+            }
             OemRgbFamily::LenovoLegion7 => {
                 let mut ram_mode = [0u8; 192];
                 ram_mode[0] = LEGION7_RAM_HOST_PREFIX[0];
@@ -952,6 +1149,10 @@ impl OemKeyboardRgbBackend {
             }
             OemRgbFamily::LenovoLegion24Zone => crate::facet::ZoneGeometry::Linear { count: 24 },
             OemRgbFamily::LgUltraGear48 => crate::facet::ZoneGeometry::Linear { count: 48 },
+            OemRgbFamily::AsusRogMonitor | OemRgbFamily::LianLiSlInf => {
+                crate::facet::ZoneGeometry::Linear { count: 20 }
+            }
+            OemRgbFamily::NzxtHue2 => crate::facet::ZoneGeometry::Linear { count: 40 },
             OemRgbFamily::AlienFxElc | OemRgbFamily::AsusAura | OemRgbFamily::Ite8910Clevo => {
                 crate::facet::ZoneGeometry::Single
             }
@@ -1084,5 +1285,29 @@ mod tests {
 
         let l7 = encode_legion7_zone_frame(0, &[(0x01, [255, 0, 128])]);
         assert_eq!(&l7[0..8], &[0x07, 0xA0, 1, 0x00, 0x01, 255, 0, 128]);
+    }
+
+    #[test]
+    fn wave4_asus_monitor_lianli_thermal_rbg_and_nzxt_grb_codecs_match_specs() {
+        // ASUS ROG Swift OLED monitor (65B 0xEC)
+        assert_eq!(classify_oem_rgb(VID_ASUS_AURA, 0x1B2B), Some(OemRgbFamily::AsusRogMonitor));
+        let mon = encode_asus_monitor_direct_rgb(&[[10, 20, 30], [40, 50, 60]]);
+        assert_eq!(&mon[0..11], &[0xEC, 0x40, 0x84, 0x00, 2, 10, 20, 30, 40, 50, 60]);
+
+        // Lian Li SL-Infinity: thermal clamp (R+G+B <= 460) + R, B, G wire order
+        assert_eq!(classify_oem_rgb(VID_ENE_I2C, 0xA102), Some(OemRgbFamily::LianLiSlInf));
+        let clamped = clamp_lianli_rgb_thermal([255, 255, 255]);
+        assert!(u32::from(clamped[0]) + u32::from(clamped[1]) + u32::from(clamped[2]) <= 460);
+        let ll = encode_lianli_slinf_color_frame(2, &[[100, 150, 200]]);
+        assert_eq!(&ll[0..5], &[0xE0, 0x32, 100, 200, 150]); // R, B, G!
+
+        // NZXT Hue 2 / Kraken Elite: G, R, B wire order + 20-LED split across 0x22 0x10 & 0x22 0x11
+        assert_eq!(classify_oem_rgb(VID_NZXT_HUE2, 0x3012), Some(OemRgbFamily::NzxtHue2));
+        let leds24 = [[10, 20, 30]; 24];
+        let (p1, p2, apply) = encode_nzxt_hue2_direct_frames(0x01, &leds24);
+        assert_eq!(&p1[0..7], &[0x22, 0x10, 0x01, 0x00, 20, 10, 30]); // G, R, B!
+        let pkt2 = p2.unwrap();
+        assert_eq!(&pkt2[0..7], &[0x22, 0x11, 0x01, 0x00, 20, 10, 30]);
+        assert_eq!(&apply[0..8], &[0x22, 0xA0, 0x01, 0x00, 0x01, 0x00, 0x00, 0x28]);
     }
 }
