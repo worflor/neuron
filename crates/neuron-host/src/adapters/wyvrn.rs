@@ -2950,6 +2950,16 @@ impl WyvrnAdapter {
         self.event_count
     }
 
+    /// Most recent WYVRN event summary (if any) for UI telemetry.
+    pub fn last_event(&self) -> Option<&str> {
+        self.last_event.as_deref()
+    }
+
+    /// Number of games indexed in the active [`HapticCatalog`].
+    pub fn catalog_game_count(&self) -> usize {
+        self.catalog.available_game_count()
+    }
+
     /// Replace or hot-reload the backing [`HapticCatalog`].
     pub fn set_catalog(&mut self, catalog: HapticCatalog) {
         self.catalog = catalog;

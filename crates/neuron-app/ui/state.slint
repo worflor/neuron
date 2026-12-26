@@ -14,7 +14,7 @@
 import {
     LightingStackRow,
     LightingFix,
-    DeviceRow, CheckLine, ChromaDeviceRow, ChromaStreamRow, RuleRow, BadgeView, ProfileRow, AppRuleRow, EffectRow, RadialSector, GlyphChip, ImportLine,
+    DeviceRow, CheckLine, ChromaDeviceRow, ChromaStreamRow, SurfaceOwnerRow, RuleRow, BadgeView, ProfileRow, AppRuleRow, EffectRow, RadialSector, GlyphChip, ImportLine,
     DiagRow, ActionChoice, OrganRow, MaterialCard, KnobRow, PingKind,
     PocketCard, ClipboardVariable, ClipboardOperationRow, BeaconMacro, RhythmBindRow, MacroBlock, MacroCard, EffectTileMeta, EffectParam,
     SpectrumStop, SpectrumFrame, GradientPreset, PairChip, AssistOffer, StopDoubt, PaletteChip,
@@ -111,6 +111,14 @@ export global State {
     in-out property <string> unclaimed-note: "";
     in-out property <int> selected-device: 0;        // index into devices
     in-out property <string> selected-device-name: "—"; // the channel every per-device panel tunes
+    in-out property <image> selected-device-visual;
+    in-out property <bool> selected-device-visual-ready: false;
+    // Continuous Morphology DNA readout computed in neuron-core::device_visual.
+    in-out property <string> selected-morph-finish: "";
+    in-out property <string> selected-morph-dims: "";
+    in-out property <string> selected-morph-ratios: "";
+    in-out property <int> selected-spatial-zone-count: 0;
+    in-out property <bool> selected-morph-learned: false;
     // the selected device's KIND drives which control cards the panel shows (a mic shows volume/mute,
     // a mouse shows DPI/polling/sniper). "" = nothing selected. Set on refresh + on select.
     in-out property <string> selected-device-kind: ""; // mouse | keyboard | device | mic | output
@@ -980,6 +988,28 @@ export global State {
     in-out property <string> host-obs-password: "";        // obs-websocket Server Password (masked field)
     in-out property <string> host-openrgb-client-addr: "127.0.0.1:6742";
     in-out property <string> host-chroma-status: "";       // honest per-protocol readout
+    // Per-face Chroma & WYVRN telemetry (HTTP :54235, native SHM broker sections, WYVRN ring + haptics)
+    in-out property <bool> host-chroma-http-live: false;
+    in-out property <string> host-chroma-http-label: "HTTP :54235";
+    in-out property <bool> host-chroma-shm-live: false;
+    in-out property <string> host-chroma-shm-label: "SHM";
+    in-out property <bool> host-chroma-broker-needs-action: false;
+    in-out property <string> host-chroma-broker-action-label: "";
+    in-out property <string> host-chroma-setup-status: "";
+    in-out property <bool> host-chroma-setup-busy: false;
+    in-out property <string> host-chroma-roster: "";
+    in-out property <bool> host-wyvrn-live: false;
+    in-out property <string> host-wyvrn-label: "WYVRN";
+    in-out property <string> host-wyvrn-detail: "";
+    in-out property <string> host-haptics-line: "";
+    in-out property <bool> host-haptics-active: false;
+    in-out property <bool> host-haptics-available: false;
+    in-out property <bool> host-haptics-wideband: false;
+    in-out property <int> host-haptics-profile: 0;       // 0 = balanced, 1 = controlled, 2 = dynamic
+    in-out property <float> host-haptics-intensity: 1.0; // 0.0..=1.0 wideband gamut scale
+    callback set-host-haptics-profile(int);
+    callback set-host-haptics-intensity(float);
+    in-out property <[SurfaceOwnerRow]> host-surface-owners;
     in-out property <string> host-openrgb-status: "";
     in-out property <string> host-openrgb-client-status: "";
     in-out property <string> host-obs-status: "";
@@ -1005,6 +1035,8 @@ export global State {
     callback set-host-paint-device(string, bool);          // universal hands-off list (both lanes)
     callback set-host-base-always-wins(bool);
     callback set-host-obs-password(string);                 // save + reconnect with the new secret
+    callback retry-chroma-broker();
+    callback test-haptics-pulse();
     // LIGHTING page truth strip: a client holds a claim above your base on the selected board
     // (painting now; your effect resumes when it releases).
     in-out property <bool> light-foreign: false;

@@ -175,7 +175,7 @@ impl DescriptorProbeHint {
             Self::SteelSeries => 39,
             Self::CompxMouse => 39,
             Self::Ch57xMacroPad => 39,
-            Self::OemRgb => 38,
+            Self::OemRgb => 39,
             Self::DeskAudio => 38,
             Self::CoolingHub => 38,
             Self::StreamDeck => 38,
@@ -701,7 +701,13 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
     {
         hints.push(DescriptorProbeHint::Ch57xMacroPad);
     }
-    if crate::oem_rgb::classify_oem_rgb(vid, pid).is_some()
+    if crate::oem_rgb::classify_oem_rgb_descriptor(
+        vid,
+        pid,
+        candidate.usage_page,
+        usize::from(candidate.feature_len),
+    )
+    .is_some()
         && candidate.usage_page >= 0xFF00
         && !hints.contains(&DescriptorProbeHint::OemRgb)
     {
@@ -773,6 +779,7 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
     if vid == crate::argb_ecosystem::VID_ASUS
         && candidate.usage_page >= 0xFF00
         && (candidate.output_len >= 64 || candidate.input_len >= 64)
+        && !hints.contains(&DescriptorProbeHint::OemRgb)
         && !hints.contains(&DescriptorProbeHint::AsusRogWireless)
     {
         hints.push(DescriptorProbeHint::AsusRogWireless);
@@ -1931,9 +1938,11 @@ impl UniversalDeviceRouter {
                             )));
                         }
                         DescriptorProbeHint::OemRgb => {
-                            if let Some(family) = crate::oem_rgb::classify_oem_rgb(
+                            if let Some(family) = crate::oem_rgb::classify_oem_rgb_descriptor(
                                 candidate.link.vid,
                                 candidate.link.pid,
+                                candidate.usage_page,
+                                usize::from(candidate.feature_len),
                             ) {
                                 return Some(Box::new(crate::oem_rgb::OemKeyboardRgbBackend::new(
                                     candidate.name.clone(),

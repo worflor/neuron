@@ -416,6 +416,22 @@ export component ChromaLab inherits VerticalLayout {
         Rectangle { horizontal-stretch: 1; }
     }
 
+    if State.host-chroma-roster != "" || State.host-wyvrn-detail != "" : VerticalLayout {
+        spacing: 2px;
+        if State.host-chroma-roster != "" : Mono {
+            text: "clients: " + State.host-chroma-roster;
+            color: Theme.text-faint;
+            font-size: Theme.fs-small;
+            overflow: elide;
+        }
+        if State.host-wyvrn-detail != "" : Mono {
+            text: State.host-wyvrn-detail;
+            color: Theme.text-faint;
+            font-size: Theme.fs-small;
+            overflow: elide;
+        }
+    }
+
     // ── the board, and what it holds at rest ──
     if State.chroma-lab-cells.length > 0 : HorizontalLayout {
         spacing: 22px;

@@ -676,7 +676,7 @@ fn run_lane(shared: Arc<(Mutex<Shared>, Condvar)>, seed: Option<HeroSeed>, hero_
         let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let policy = if hero { hero_policy() } else if selected_catalog { ProviderPolicy::SharedSnapshotNoStart } else { ProviderPolicy::Representative };
             let _policy = policy.enter();
-            let _demo_t = (param_preview.is_some()).then(|| neuron::pattern::enter_representative_time(elapsed.as_secs_f32()));
+            let _demo_t = (policy == ProviderPolicy::Representative).then(|| neuron::pattern::enter_representative_time(elapsed.as_secs_f32()));
             let _no_keys = (!hero || cfg!(test)).then(neuron::capture::suppress_key_reads);
             let rgb = if let Some(rgb) = shared_rgb { rgb }
                 else if selected_catalog { entry.render(&hub, now, elapsed, policy) }
@@ -873,23 +873,15 @@ pub fn record_layer(layer: &LayerDef, dims: (u8, u8)) -> neuron::stacksense::Tak
 }
 
 fn representative(slug: &str, entry: &mut Cached, hub: &ProcessInputHub, now: Instant, elapsed: Duration) -> Arc<[Rgb]> {
-    let (rows, cols) = entry.dims;
-    let t = elapsed.as_secs_f32();
-    // The catalog should show Comet's parade on entry, including its first snapshot.
+    // Route every FX catalog tile through the real `neuron::pattern` engine under
+    // `ProviderPolicy::Representative` (entered by the caller, or entered here for direct callers).
+    let _demo_t = neuron::pattern::representative_time()
+        .is_none()
+        .then(|| neuron::pattern::enter_representative_time(elapsed.as_secs_f32()));
     if slug == "comet" && matches!(entry.producer, Producer::Pending) {
         entry.advance(hub, now.checked_sub(Duration::from_secs(1)).unwrap_or(now));
     }
-    match slug {
-        "ambient" => crate::glue::preview_ambient_frame(rows, cols, t).into(),
-        "typingheat" => crate::glue::preview_thermal_frame(rows, cols, t).into(),
-        "reactive" => crate::glue::preview_reactive_frame(rows, cols, t).into(),
-        "ripple" => crate::glue::preview_ripple_frame(rows, cols, t).into(),
-        "audiometer" => crate::glue::preview_meter_demo_frame(rows, cols, t).into(),
-        "signal" => crate::glue::preview_signal_frame(rows, cols, t).into(),
-        "onair" | "miclight" | "modeheld" => crate::glue::preview_indicator_frame(slug, rows, cols, t).into(),
-        "vitals" => neuron::pattern::render_vitals_bounds(crate::glue::preview_vitals(t), rows, cols, neuron::pattern::Bounds::board(rows, cols), (t * 0.18).rem_euclid(1.0)).into(),
-        _ => entry.render(hub, now, elapsed, ProviderPolicy::Representative),
-    }
+    entry.render(hub, now, elapsed, ProviderPolicy::Representative)
 }
 
 pub fn rasterize(frame: &[Rgb], (rows, cols): (u8, u8)) -> SharedPixelBuffer<Rgb8Pixel> {

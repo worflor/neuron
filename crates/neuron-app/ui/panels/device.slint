@@ -497,6 +497,8 @@ component DeviceLine inherits Rectangle {
                         SheenText {
                             value: root.d.pid != ""
                                 ? "pid " + root.d.pid + (root.d.mode != "" ? " · " + root.d.mode : "")
+                                  + (root.d.dialect != "" && root.d.dialect != "razer" ? " · " + root.d.dialect : "")
+                                  + (root.d.lit-by-lamparray ? " · lamparray" : "")
                                   + (root.lone-fw && root.d.firmware != "" && root.d.firmware != "—"
                                       ? " · fw " + root.d.firmware : "")
                                 : root.d.detail;
@@ -1315,7 +1317,72 @@ export component DevicePanel inherits VerticalLayout {
             // the controls act on a SELECTED channel — with none, don't present live-looking controls
             if State.devices.length == 0 : VerticalLayout {
                 padding-top: 24px;
-                Mono { text: "no channel · plug in a Razer device to tune it"; color: Theme.text-faint; }
+                Mono { text: "no channel · plug in a supported device to tune it"; color: Theme.text-faint; }
+            }
+            // PROCEDURAL HARDWARE BLUEPRINT — emergent 2.5D SDF visual + Morphology DNA readout
+            // synthesized purely from the selected device's real pipeline metadata.
+            if State.devices.length > 0 && State.selected-device-visual-ready : VerticalLayout {
+                padding-bottom: 14px;
+                Rectangle {
+                    border-radius: Theme.radius;
+                    background: Theme.bg;
+                    border-width: Theme.hair;
+                    border-color: State.selected-morph-learned ? Theme.warn-line : Theme.line-soft;
+                    clip: true;
+                    VerticalLayout {
+                        spacing: 0px;
+                        Rectangle {
+                            height: 136px;
+                            background: transparent;
+                            Image {
+                                width: 100%;
+                                height: 100%;
+                                source: State.selected-device-visual;
+                                image-fit: contain;
+                            }
+                        }
+                        if State.selected-morph-dims != "" || State.selected-spatial-zone-count > 0 : Rectangle {
+                            height: 24px;
+                            background: Theme.bg-2;
+                            Rectangle {
+                                y: 0px;
+                                width: 100%;
+                                height: Theme.hair;
+                                background: Theme.line-soft;
+                            }
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 10px;
+                                alignment: space-between;
+                                if State.selected-morph-finish != "" : Mono {
+                                    text: State.selected-morph-finish;
+                                    color: State.selected-morph-learned ? Theme.warn : Theme.accent;
+                                    font-size: Theme.fs-small;
+                                    vertical-alignment: center;
+                                }
+                                if State.selected-morph-dims != "" : Mono {
+                                    text: State.selected-morph-dims;
+                                    color: Theme.text-mid;
+                                    font-size: Theme.fs-small;
+                                    vertical-alignment: center;
+                                }
+                                if State.selected-morph-ratios != "" : Mono {
+                                    text: State.selected-morph-ratios;
+                                    color: Theme.text-dim;
+                                    font-size: Theme.fs-small;
+                                    vertical-alignment: center;
+                                }
+                                if State.selected-spatial-zone-count > 0 : Mono {
+                                    text: "3D · " + State.selected-spatial-zone-count + " ZONES";
+                                    color: Theme.accent;
+                                    font-size: Theme.fs-small;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             // AUDIO endpoint (mic / output) selected — its own volume + mute card (acts on THIS
             // endpoint, not the system default).
@@ -1968,7 +2035,7 @@ export component DevicePanel inherits VerticalLayout {
                                 gated: State.sel-can-hyperpoll;
                             }
                             if !State.sel-can-hyperpoll : GateNote {
-                                text: "2000–8000 Hz needs Razer's HyperPolling Wireless Dongle";
+                                text: "2000–8000 Hz requires a high-rate polling dongle or wired mode";
                             }
                             if State.sel-can-hyperpoll : GateNote {
                                 text: "separate from REPORT RATE above";

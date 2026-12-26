@@ -84,6 +84,10 @@ export struct DeviceRow {
     light-refused: bool,
     // a learned keyboard that should have lighting, whose lighting never answered while it was learned
     lights-silent: bool,
+    // Universal Capability Spine lighting provenance & emergent matrix geometry
+    lit-by-lamparray: bool,
+    led-rows: int,
+    led-cols: int,
 }
 
 // One transaction id's answer on one collection in a device check: 0 silent, 1 answered,
@@ -213,6 +217,7 @@ export struct RuleRow {
     kind: string,       // "input" | "gesture" | "radial" | "app" | "mic" | "hold" | "cast"
     removable: bool,    // authored on the bind page -> editable; toml-sourced -> read-only
     every: bool,        // lives on every profile, shown while a profile is active
+    fair-play: bool,    // true iff game-event trigger AND feedback-only action
 }
 
 // A saved profile card. The captured values ride as separate readout fields (data as the hero,
@@ -575,4 +580,14 @@ export struct PaletteChip {
     kind: string,        // "built-in" | "mine" | "imported"
     credit: string,      // who sent an imported one, as they wrote it; "" otherwise
     swatch: image,
+}
+
+// Per-surface arbiter ownership truth row in LIGHTING → VISITORS: who currently wins the
+// surface (your lighting, a WYVRN game, a native SHM game, REST Chroma, or an OpenRGB tool)
+// and who is layered directly underneath, if anyone.
+export struct SurfaceOwnerRow {
+    surface: string,
+    winner: string,
+    runner-up: string,
+    live: bool,
 }
