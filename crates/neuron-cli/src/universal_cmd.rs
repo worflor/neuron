@@ -64,6 +64,8 @@ pub enum UniversalCmd {
         /// Host Bluetooth adapter MAC address (e.g. AA:BB:CC:DD:EE:FF)
         host_mac: String,
     },
+    /// Read-only hardware forensics: SMBIOS Type 0/1/2 board identity & cross-bus USB/I2C HID RGB classification
+    Forensics,
 }
 
 #[derive(Serialize)]
@@ -187,6 +189,7 @@ pub fn run(action: UniversalCmd) -> Result<()> {
         UniversalCmd::Capture { vid, pid } => run_capture(vid.as_deref(), pid.as_deref()),
         UniversalCmd::PairWiimote { guest } => run_pair_wiimote(guest),
         UniversalCmd::PairDs3 { host_mac } => run_pair_ds3(&host_mac),
+        UniversalCmd::Forensics => run_forensics(),
     }
 }
 
@@ -932,5 +935,135 @@ fn run_pair_ds3(host_mac: &str) -> Result<()> {
             "Wrote Bluetooth host MAC {} to DualShock 3 ({}) via Feature Report 0xF5.",
             res.host_mac, res.path
         );
+    })
+}
+
+#[derive(Serialize)]
+struct ForensicsHidMatchRow {
+    name: String,
+    bus: &'static str,
+    vid: String,
+    pid: String,
+    usage_page: String,
+    usage: String,
+    feature_bytes: usize,
+    output_bytes: usize,
+    classification: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    razer_blade_matrix: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ForensicsReport {
+    sys_manufacturer: String,
+    sys_product: String,
+    board_manufacturer: String,
+    board_product: String,
+    bios_version: String,
+    scanned_collections: usize,
+    matched_rgb_controllers: Vec<ForensicsHidMatchRow>,
+}
+
+fn run_forensics() -> Result<()> {
+    use neuron::ble_hid::TransportLinkKind;
+    use neuron::hardware_forensics::{
+        classify_hid_collection, razer_blade_matrix_dims, read_live_smbios_identity, HidBus,
+        HidCollectionFingerprint,
+    };
+
+    let smbios = read_live_smbios_identity();
+    let candidates = transport::enumerate_candidates().unwrap_or_default();
+    let mut matched = Vec::new();
+    for c in &candidates {
+        let key_upper = c.link.os_unit_key.to_ascii_uppercase();
+        let bus = if key_upper.contains("PNP0C50")
+            || key_upper.contains("I2C")
+            || key_upper.contains("ACPI\\")
+        {
+            HidBus::I2c
+        } else {
+            match c.link.kind {
+                TransportLinkKind::WiredUsb | TransportLinkKind::ProprietaryDongle => HidBus::Usb,
+                TransportLinkKind::Bluetooth => HidBus::Bluetooth,
+                TransportLinkKind::Unknown => HidBus::Other(0),
+            }
+        };
+        let fp = HidCollectionFingerprint {
+            bus,
+            vid: c.link.vid,
+            pid: c.link.pid,
+            usage_page: c.usage_page,
+            usage: c.usage,
+            feature_report_len: usize::from(c.feature_len),
+            output_report_len: usize::from(c.output_len),
+        };
+        if let Some(m) = classify_hid_collection(&fp, smbios.as_ref()) {
+            let bus_label = match bus {
+                HidBus::Usb => "usb-hid",
+                HidBus::I2c => "i2c-hid",
+                HidBus::Bluetooth => "ble-hid",
+                HidBus::Other(_) => "other-hid",
+            };
+            let blade_matrix = if c.link.vid == 0x1532 {
+                razer_blade_matrix_dims(c.link.pid).map(|(r, col)| format!("{r}x{col}"))
+            } else {
+                None
+            };
+            matched.push(ForensicsHidMatchRow {
+                name: c.name.clone().unwrap_or_else(|| "Unknown HID".into()),
+                bus: bus_label,
+                vid: format!("0x{:04X}", c.link.vid),
+                pid: format!("0x{:04X}", c.link.pid),
+                usage_page: format!("0x{:04X}", c.usage_page),
+                usage: format!("0x{:04X}", c.usage),
+                feature_bytes: usize::from(c.feature_len),
+                output_bytes: usize::from(c.output_len),
+                classification: format!("{m:?}"),
+                razer_blade_matrix: blade_matrix,
+            });
+        }
+    }
+
+    let id = smbios.unwrap_or_default();
+    let report = ForensicsReport {
+        sys_manufacturer: id.sys_manufacturer,
+        sys_product: id.sys_product,
+        board_manufacturer: id.board_manufacturer,
+        board_product: id.board_product,
+        bios_version: id.bios_version,
+        scanned_collections: candidates.len(),
+        matched_rgb_controllers: matched,
+    };
+
+    out::emit(&report, || {
+        println!("SMBIOS System: {} {}", report.sys_manufacturer, report.sys_product);
+        println!(
+            "SMBIOS Board:  {} {} (BIOS {})",
+            report.board_manufacturer, report.board_product, report.bios_version
+        );
+        println!(
+            "HID Forensics: {} matched RGB controllers ({} collections scanned)",
+            report.matched_rgb_controllers.len(),
+            report.scanned_collections
+        );
+        for row in &report.matched_rgb_controllers {
+            let matrix_suffix = row
+                .razer_blade_matrix
+                .as_deref()
+                .map(|m| format!(" [Blade {m}]"))
+                .unwrap_or_default();
+            println!(
+                "  - [{}] {} ({}:{}, UP {}, feat={}B, out={}B) -> {}{}",
+                row.bus,
+                row.name,
+                row.vid,
+                row.pid,
+                row.usage_page,
+                row.feature_bytes,
+                row.output_bytes,
+                row.classification,
+                matrix_suffix
+            );
+        }
     })
 }

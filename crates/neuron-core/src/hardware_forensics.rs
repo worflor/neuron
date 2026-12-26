@@ -1,18 +1,23 @@
 // SPDX-FileCopyrightText: 2026 Michael Bickford
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Motherboard, ACPI/WMI, SMBIOS, GPU I2C, and Cross-Bus HID Forensics
-//! ("the neuron inside of neuron").
+//! Motherboard, ACPI/WMI, SMBIOS, GPU I2C, Razer Blade EC-over-USB, Lid Display,
+//! and Cross-Bus HID Forensics ("the neuron inside of neuron").
 //!
 //! Provides pure-Rust, zero-kernel-driver hardware introspection and verified
-//! wire encoders across the 4-tier laptop & chassis lighting architecture:
+//! wire encoders across the 4-tier laptop, monitor, & chassis lighting architecture:
 //! - **Tier 0**: Unified USB-HID + I2C-HID descriptor fingerprinting (including
-//!   hidden I2C-HID controllers like Acer's `ENE K5130` `0CF2:5130` and
-//!   DMI-gated generic handhelds like `AYANEO 1C4F:0002`).
+//!   hidden I2C-HID controllers like Acer's `ENE K5130` `0CF2:5130`, global
+//!   monitor/keyboard silicon like LG UltraGear `043E:9A8A`, ITE `8910`, Topre
+//!   Realforce `0853:013A`, Sonix Alumix 68 `0C45:80A2`, Nuvoton `0416:C345`,
+//!   Framework 16 `32AC:0020`, and DMI-gated `AYANEO 1C4F:0002`).
 //! - **Tier 1**: Pure user-mode GPU onboard I2C codecs (`NvAPI_I2CWriteEx` /
-//!   `ADL2_Display_WriteAndReadI2C`) and SMBIOS Type 1/2 board identity parsing.
+//!   `ADL2_Display_WriteAndReadI2C`), live OS SMBIOS Type 0/1/2 board identity
+//!   reading, Razer Blade EC-over-USB (`0x0D` fan/power + `0x07` BHO + `0x03/0x0B`
+//!   Blade 16 2024 static workaround), and lid matrices (ASUS AniMe / Slash,
+//!   Framework 16 `9x34`).
 //! - **Tier 2**: ACPI `PNP0C14` `_WDG` binary parser, `BMOF` (`FOMB`/`DS-01`)
-//!   detector, and HP `hpqBIntM` / Clevo `DCHU._DSM` / Acer `WMID_GUID4` codecs.
+//!   detector, and HP `hpqBIntM` / Clevo `DCHU._DSM` / Acer `WMID_GUID4` / LG Gram codecs.
 //! - **Tier 3**: Ironclad SMBus safety guardrails preventing SPD EEPROM
 //!   (`0x50..=0x57`), Gigabyte Z390 (`0x68`), and general-call (`0x00`) hazards.
 
@@ -50,6 +55,8 @@ pub enum HardwareRgbMatch {
     RazerChroma,
     /// ASUS ROG / TUF / ROG Ally Aura N-Key (`VID 0x0B05`, `UsagePage 0xFF31`).
     AsusAuraNKey,
+    /// ASUS ROG AniMe Matrix / 2024 Slash lid display (`0x0B05:0x193B`).
+    AsusRogAnimeMatrix,
     /// Lenovo Legion / LOQ / IdeaPad 4-zone (`33B` `0xCC 0x16`).
     LenovoIte4Zone,
     /// Lenovo Legion / LOQ 24-zone (`51B` `0x04 0x08`).
@@ -58,6 +65,8 @@ pub enum HardwareRgbMatch {
     LenovoSpectrum,
     /// Tongfang / Mechrevo / TUXEDO / XMG / Eluktronics / Avell `IT8291E` rev 0.03.
     TongfangIte8291,
+    /// 2023+ Clevo / Hansung BossMonster / Mouse G-Tune / iiyama LEVEL∞ / ARDOR `ITE 8910`.
+    Ite8910Clevo,
     /// Acer Nitro 16S AI / V16S / Predator `ENE KB5130` (`0CF2:5130` over I2C-HID).
     AcerEneK5130I2c,
     /// Dell AlienFX USB-HID generation inferred from report length (`9B` / `12B` / `33B`).
@@ -70,9 +79,19 @@ pub enum HardwareRgbMatch {
     LenovoLegionGoHandheld,
     /// AYANEO 3 / NEXT 2 handheld (`1C4F:0002`, strictly DMI-gated on SMBIOS).
     AyaneoHandheld,
+    /// LG UltraGear Sphere Lighting 2.0 48-LED ambient monitor ring (`0x043E:0x9A8A`).
+    LgUltraGearSphere2,
+    /// Japan Topre Realforce RGB per-key + actuation height (`0x0853:0x013A`).
+    TopreRealforceRgb,
+    /// Russia Red Square Alumix 68 Yotei Sonix (`0x0C45:0x80A2`, `UsagePage 0xFF68`).
+    SonixAlumix68,
+    /// Russia/CIS Dark Project KD87a Nuvoton (`0x0416:0xC345`).
+    NuvotonDarkProject,
+    /// Framework Laptop 16 modular `9x34` monochrome LED matrix (`0x32AC:0x0020`).
+    Framework16LedMatrix,
 }
 
-/// Parsed SMBIOS Type 1 (System) and Type 2 (Baseboard) vendor/product identity.
+/// Parsed SMBIOS Type 0/1/2 (BIOS, System, Baseboard) vendor/product identity.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SmbiosIdentity {
     pub sys_manufacturer: String,
@@ -96,6 +115,16 @@ impl SmbiosIdentity {
             || bm.contains("AYANEO")
             || bm == "AYA"
     }
+
+    /// True if all parsed identity fields are empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sys_manufacturer.is_empty()
+            && self.sys_product.is_empty()
+            && self.board_manufacturer.is_empty()
+            && self.board_product.is_empty()
+            && self.bios_version.is_empty()
+    }
 }
 
 /// Classify an arbitrary USB-HID or I2C-HID collection without requiring a hardcoded
@@ -117,17 +146,26 @@ pub fn classify_hid_collection(
     if fp.vid == 0x1532 && (fp.feature_report_len == 90 || fp.feature_report_len == 91) {
         return Some(HardwareRgbMatch::RazerChroma);
     }
-    // Tier 0d: ASUS ROG / TUF / ROG Ally Aura N-Key (`UsagePage 0xFF31`).
-    if fp.vid == 0x0B05 && fp.usage_page == 0xFF31 {
-        return Some(HardwareRgbMatch::AsusAuraNKey);
+    // Tier 0d: ASUS ROG AniMe Matrix / Slash lid (`0x193B`) & Aura N-Key (`UsagePage 0xFF31`).
+    if fp.vid == 0x0B05 {
+        if fp.pid == 0x193B {
+            return Some(HardwareRgbMatch::AsusRogAnimeMatrix);
+        }
+        if fp.usage_page == 0xFF31 {
+            return Some(HardwareRgbMatch::AsusAuraNKey);
+        }
     }
-    // Tier 0e: ITE Tech (`0x048D`) — Lenovo Legion/LOQ/IdeaPad vs Tongfang/Mechrevo/XMG.
+    // Tier 0e: ITE Tech (`0x048D`) — Lenovo Legion/LOQ/IdeaPad vs Tongfang vs Clevo ITE 8910.
     if fp.vid == 0x048D {
+        if fp.pid == 0x8910 {
+            return Some(HardwareRgbMatch::Ite8910Clevo);
+        }
         if matches!(fp.pid, 0x6004 | 0x6006 | 0x600B | 0xCE00) {
             return Some(HardwareRgbMatch::TongfangIte8291);
         }
         if fp.usage_page == 0xFF89 {
             return match fp.feature_report_len {
+                6 => Some(HardwareRgbMatch::Ite8910Clevo),
                 33 => Some(HardwareRgbMatch::LenovoIte4Zone),
                 51 => Some(HardwareRgbMatch::LenovoIte24Zone),
                 960 => Some(HardwareRgbMatch::LenovoSpectrum),
@@ -146,7 +184,23 @@ pub fn classify_hid_collection(
     if fp.vid == 0x1038 && matches!(fp.pid, 0x1122 | 0x113A | 0x113E) {
         return Some(HardwareRgbMatch::MsiSteelSeriesPerKey);
     }
-    // Tier 0h: Gaming handhelds.
+    // Tier 0h: Global monitor, keyboard, and modular lid hardware.
+    if fp.vid == 0x043E && fp.pid == 0x9A8A {
+        return Some(HardwareRgbMatch::LgUltraGearSphere2);
+    }
+    if fp.vid == 0x0853 && fp.pid == 0x013A {
+        return Some(HardwareRgbMatch::TopreRealforceRgb);
+    }
+    if fp.vid == 0x0C45 && fp.pid == 0x80A2 && fp.usage_page == 0xFF68 {
+        return Some(HardwareRgbMatch::SonixAlumix68);
+    }
+    if fp.vid == 0x0416 && fp.pid == 0xC345 {
+        return Some(HardwareRgbMatch::NuvotonDarkProject);
+    }
+    if fp.vid == 0x32AC && fp.pid == 0x0020 {
+        return Some(HardwareRgbMatch::Framework16LedMatrix);
+    }
+    // Tier 0i: Gaming handhelds.
     if fp.vid == 0x0DB0 && matches!(fp.pid, 0x1901..=0x1904) {
         return Some(HardwareRgbMatch::MsiClawHandheld);
     }
@@ -165,7 +219,7 @@ pub fn classify_hid_collection(
 }
 
 // ============================================================================
-// 1. SMBIOS Type 0/1/2 Pure-Rust Parser
+// 1. SMBIOS Type 0/1/2 Pure-Rust Parser & Live OS Reader
 // ============================================================================
 
 /// Parse raw SMBIOS table bytes (the `SMBIOSTableData[]` slice from Windows
@@ -252,6 +306,75 @@ fn smbios_string(string_area: &[u8], index_1based: u8) -> Option<String> {
         }
         cur = cur.saturating_add(1);
     }
+    None
+}
+
+/// Read the host machine's SMBIOS Type 0/1/2 identity without elevated privileges
+/// or kernel drivers.
+///
+/// - On Linux: parses `/sys/firmware/dmi/tables/DMI` when readable, falling back
+///   to world-readable `/sys/class/dmi/id/*` sysfs attributes.
+/// - On Windows: calls `kernel32.dll!GetSystemFirmwareTable('RSMB', 0, ...)` in
+///   pure user mode and parses the `SMBIOSTableData` payload after the 8-byte header.
+#[must_use]
+pub fn read_live_smbios_identity() -> Option<SmbiosIdentity> {
+    read_live_smbios_identity_platform()
+}
+
+#[cfg(target_os = "linux")]
+fn read_live_smbios_identity_platform() -> Option<SmbiosIdentity> {
+    if let Ok(raw) = std::fs::read("/sys/firmware/dmi/tables/DMI") {
+        let parsed = parse_smbios_identity(&raw);
+        if !parsed.is_empty() {
+            return Some(parsed);
+        }
+    }
+    let read_attr = |name: &str| -> String {
+        std::fs::read_to_string(format!("/sys/class/dmi/id/{name}"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+    let id = SmbiosIdentity {
+        sys_manufacturer: read_attr("sys_vendor"),
+        sys_product: read_attr("product_name"),
+        board_manufacturer: read_attr("board_vendor"),
+        board_product: read_attr("board_name"),
+        bios_version: read_attr("bios_version"),
+    };
+    (!id.is_empty()).then_some(id)
+}
+
+#[cfg(windows)]
+fn read_live_smbios_identity_platform() -> Option<SmbiosIdentity> {
+    const RSMB_SIGNATURE: u32 = 0x5253_4D42; // 'RSMB'
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemFirmwareTable(
+            firmware_table_provider_signature: u32,
+            firmware_table_id: u32,
+            p_firmware_table_buffer: *mut u8,
+            buffer_size: u32,
+        ) -> u32;
+    }
+    // SAFETY: Querying required buffer size with null pointer and 0 length is standard Win32 API.
+    let needed = unsafe { GetSystemFirmwareTable(RSMB_SIGNATURE, 0, std::ptr::null_mut(), 0) };
+    if needed <= 8 || needed > 4 * 1024 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    // SAFETY: `buf` has exact capacity `needed` bytes.
+    let written =
+        unsafe { GetSystemFirmwareTable(RSMB_SIGNATURE, 0, buf.as_mut_ptr(), needed) } as usize;
+    if written <= 8 || written > buf.len() {
+        return None;
+    }
+    // Skip 8-byte `RawSMBIOSData` header (`Used20CallingMethod`, `Major`, `Minor`, `DmiRev`, `Length`).
+    let id = parse_smbios_identity(&buf[8..written]);
+    (!id.is_empty()).then_some(id)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn read_live_smbios_identity_platform() -> Option<SmbiosIdentity> {
     None
 }
 
@@ -398,7 +521,7 @@ pub const fn is_smbus_address_safe_to_probe(addr_7bit: u8) -> Result<(), SmbusSa
 }
 
 // ============================================================================
-// 4. Tier-2 ACPI-WMI Wire Codecs (HP `hpqBIntM`, Clevo `_DSM`, Acer `WMID_GUID4`)
+// 4. Tier-2 ACPI-WMI Wire Codecs (HP, Clevo, Acer, LG Gram)
 // ============================================================================
 
 /// HP OMEN / Victus keyboard backlight classification returned by `hpqBIntM` `0x20008 / 0x2B`.
@@ -497,6 +620,18 @@ pub const fn encode_acer_gaming_rgb_zone(zone_mask: u8, rgb: [u8; 3]) -> u64 {
         | ((rgb[2] as u64) << 24)
 }
 
+/// Encode LG Gram (`LGEX0820`, `WM_KEY_LIGHT 0x400`) packed 32-bit keyboard backlight argument
+/// (`KBD_LED_MAGIC = 0x05`, `level = 0` off / `1` low / `2` high -> `0x00` / `0x22` / `0x24`).
+#[must_use]
+pub const fn encode_lg_gram_kbd_backlight(level_0_to_2: u8) -> u32 {
+    let val: u32 = match level_0_to_2 {
+        0 => 0x00,
+        1 => 0x22,
+        _ => 0x24,
+    };
+    (val << 8) | 0x05
+}
+
 // ============================================================================
 // 5. Tier-1 GPU Onboard User-Mode I2C Codecs (NVAPI / AMD ADL)
 // ============================================================================
@@ -584,6 +719,326 @@ pub const fn encode_gigabyte_gpu_v2_color(zone: u8, rgb: [u8; 3]) -> [u8; 8] {
     [0x40, rgb[0], rgb[1], rgb[2], zone.saturating_add(1), 0, 0, 0]
 }
 
+// ============================================================================
+// 6. Razer Blade Deep Protocol & EC-over-USB (`VID 0x1532`, 90-byte Feature)
+// ============================================================================
+
+/// Razer Blade EC power/thermal mode (`class = 0x0D`, `cmd = 0x02`/`0x82`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RazerBladePowerMode {
+    Balanced = 0x00,
+    Gaming = 0x01,
+    Creator = 0x02,
+    Silent = 0x03,
+    Custom = 0x04,
+}
+
+/// Return `(rows, cols)` LED matrix dimensions for known Razer Blade generations.
+/// - 2018–2024 Blades (incl. Blade 16 2024 `0x02B7`): `6 x 16`
+/// - 2025–2026 Blade 16 (`0x02C6`, `0x02E0`): `6 x 17`
+/// - 2025–2026 Blade 18 (`0x02C7`, `0x02E1`): `6 x 19`
+#[must_use]
+pub const fn razer_blade_matrix_dims(pid: u16) -> Option<(u8, u8)> {
+    match pid {
+        0x02C6 | 0x02E0 => Some((6, 17)),
+        0x02C7 | 0x02E1 => Some((6, 19)),
+        0x0233 | 0x023A | 0x0240 | 0x0246 | 0x0255 | 0x0259 | 0x026D | 0x026E | 0x0276
+        | 0x0279 | 0x028A | 0x028B | 0x029E | 0x029F | 0x02A0 | 0x02B7 | 0x02B8 => Some((6, 16)),
+        _ => None,
+    }
+}
+
+/// Build a checksummed 90-byte Razer HID Feature packet (`buf[88] = xor(buf[2..88])`).
+#[must_use]
+pub fn build_razer_90b_packet(tx_id: u8, cmd_class: u8, cmd_id: u8, args: &[u8]) -> [u8; 90] {
+    let mut pkt = [0u8; 90];
+    let take = args.len().min(80);
+    pkt[1] = tx_id;
+    pkt[5] = take as u8;
+    pkt[6] = cmd_class;
+    pkt[7] = cmd_id;
+    pkt[8..8 + take].copy_from_slice(&args[..take]);
+    let mut crc = 0u8;
+    for &b in &pkt[2..88] {
+        crc ^= b;
+    }
+    pkt[88] = crc;
+    pkt
+}
+
+/// Encode Razer Blade volatile custom-frame row write (`class = 0x03`, `cmd = 0x0B`).
+/// Required on Blade 16 2024 (`0x02B7`) where `0x03/0x0A` static (`0x06`) is ignored by firmware.
+/// Call for `row = 0..6` (retrying on `RAZER_CMD_BUSY = 0x01`), then follow with
+/// [`encode_razer_blade_activate_custom_frame`].
+#[must_use]
+pub fn encode_razer_blade_custom_row(tx_id: u8, row: u8, cols: &[[u8; 3]]) -> [u8; 90] {
+    let take = cols.len().min(25);
+    let end_col = take.saturating_sub(1) as u8;
+    let mut args = [0u8; 80];
+    args[0] = 0xFF;
+    args[1] = row;
+    args[2] = 0x00;
+    args[3] = end_col;
+    for (i, &[r, g, b]) in cols.iter().take(take).enumerate() {
+        let off = 4 + i * 3;
+        args[off] = r;
+        args[off + 1] = g;
+        args[off + 2] = b;
+    }
+    build_razer_90b_packet(tx_id, 0x03, 0x0B, &args[..4 + take * 3])
+}
+
+/// Activate the volatile (`NOSTORE`) Razer Blade custom frame (`class = 0x03`, `cmd = 0x0A`, `[0x05, 0x00]`).
+#[must_use]
+pub fn encode_razer_blade_activate_custom_frame(tx_id: u8) -> [u8; 90] {
+    build_razer_90b_packet(tx_id, 0x03, 0x0A, &[0x05, 0x00])
+}
+
+/// Set Razer Blade lid logo LED (`0x04`) effect (`static` = `0x00`, `breathing` = `0x02`).
+/// Send before [`encode_razer_blade_logo_state`].
+#[must_use]
+pub fn encode_razer_blade_logo_effect(breathing: bool) -> [u8; 90] {
+    build_razer_90b_packet(0x1F, 0x03, 0x02, &[0x01, 0x04, if breathing { 0x02 } else { 0x00 }])
+}
+
+/// Enable or disable Razer Blade lid logo LED (`0x04`).
+#[must_use]
+pub fn encode_razer_blade_logo_state(on: bool) -> [u8; 90] {
+    build_razer_90b_packet(0x1F, 0x03, 0x00, &[0x01, 0x04, u8::from(on)])
+}
+
+/// Set Razer Blade EC power mode (`class = 0x0D`, `cmd = 0x02`, `zone = 1` Fan1 / `2` Fan2).
+#[must_use]
+pub fn encode_razer_blade_power_mode_set(
+    zone: u8,
+    mode: RazerBladePowerMode,
+    manual_fan: bool,
+) -> [u8; 90] {
+    build_razer_90b_packet(0x1F, 0x0D, 0x02, &[0x00, zone, mode as u8, u8::from(manual_fan)])
+}
+
+/// Query Razer Blade EC power mode (`class = 0x0D`, `cmd = 0x82`).
+#[must_use]
+pub fn encode_razer_blade_power_mode_get(zone: u8) -> [u8; 90] {
+    build_razer_90b_packet(0x1F, 0x0D, 0x82, &[0x00, zone, 0x00, 0x00])
+}
+
+/// Set Razer Blade EC fan RPM setpoint (`class = 0x0D`, `cmd = 0x01`, encoded as `rpm / 100`).
+#[must_use]
+pub fn encode_razer_blade_fan_rpm_set(zone: u8, rpm: u16) -> [u8; 90] {
+    let encoded = (rpm / 100).min(u16::from(u8::MAX)) as u8;
+    build_razer_90b_packet(0x1F, 0x0D, 0x01, &[0x00, zone, encoded])
+}
+
+/// Query Razer Blade EC fan RPM (`class = 0x0D`, `cmd = 0x81`).
+#[must_use]
+pub fn encode_razer_blade_fan_rpm_get(zone: u8) -> [u8; 90] {
+    build_razer_90b_packet(0x1F, 0x0D, 0x81, &[0x00, zone, 0x00])
+}
+
+/// Set Razer Blade CPU (`target = 0x01`) or GPU (`target = 0x02`) boost level (`0..=3`) in Custom mode.
+#[must_use]
+pub fn encode_razer_blade_boost_set(target_cpu_1_gpu_2: u8, level_0_to_3: u8) -> [u8; 90] {
+    let lvl = level_0_to_3.min(3);
+    build_razer_90b_packet(0x1F, 0x0D, 0x07, &[0x00, target_cpu_1_gpu_2, lvl])
+}
+
+/// Set Razer Blade Battery Health Optimizer (`class = 0x07`, `cmd = 0x12`), clamping `limit_pct`
+/// to the safe firmware range `50..=80` (e.g., `enabled = true, limit_pct = 80` -> `0xD0`).
+#[must_use]
+pub fn encode_razer_blade_bho_set(enabled: bool, limit_pct: u8) -> [u8; 90] {
+    let pct = limit_pct.clamp(50, 80);
+    let val = (u8::from(enabled) << 7) | (pct & 0x7F);
+    build_razer_90b_packet(0x1F, 0x07, 0x12, &[val])
+}
+
+/// Query Razer Blade Battery Health Optimizer (`class = 0x07`, `cmd = 0x92`).
+#[must_use]
+pub fn encode_razer_blade_bho_get() -> [u8; 90] {
+    build_razer_90b_packet(0x1F, 0x07, 0x92, &[0x00])
+}
+
+// ============================================================================
+// 7. Global Lid Displays & Regional Hardware Codecs (ASUS, Framework 16, Topre)
+// ============================================================================
+
+/// Encode ASUS ROG AniMe Matrix (`0x0B05:0x193B`, Report ID `0x5E`, `640B`) init sequence.
+#[must_use]
+pub fn encode_asus_anime_init() -> ([u8; 640], [u8; 640]) {
+    let mut p0 = [0u8; 640];
+    p0[0] = 0x5E;
+    let magic = b"ASUS Tech.Inc.";
+    p0[1..1 + magic.len()].copy_from_slice(magic);
+    let mut p1 = [0u8; 640];
+    p1[0] = 0x5E;
+    p1[1] = 0xC2;
+    (p0, p1)
+}
+
+/// Encode ASUS ROG AniMe Matrix flush (`[0x5E, 0xC0, 0x03]`).
+#[must_use]
+pub const fn encode_asus_anime_flush() -> [u8; 640] {
+    let mut pkt = [0u8; 640];
+    pkt[0] = 0x5E;
+    pkt[1] = 0xC0;
+    pkt[2] = 0x03;
+    pkt
+}
+
+/// Encode ASUS ROG AniMe Matrix brightness (`[0x5E, 0xC0, 0x04, level 0..=3]`).
+#[must_use]
+pub const fn encode_asus_anime_brightness(level_0_to_3: u8) -> [u8; 640] {
+    let mut pkt = [0u8; 640];
+    pkt[0] = 0x5E;
+    pkt[1] = 0xC0;
+    pkt[2] = 0x04;
+    pkt[3] = if level_0_to_3 > 3 { 3 } else { level_0_to_3 };
+    pkt
+}
+
+/// Encode ASUS ROG AniMe Matrix enable/disable (`[0x5E, 0xC3, 0x01, 0x00 on | 0x80 off]`).
+#[must_use]
+pub const fn encode_asus_anime_enable(on: bool) -> [u8; 640] {
+    let mut pkt = [0u8; 640];
+    pkt[0] = 0x5E;
+    pkt[1] = 0xC3;
+    pkt[2] = 0x01;
+    pkt[3] = if on { 0x00 } else { 0x80 };
+    pkt
+}
+
+/// Encode ASUS ROG Slash Lighting (`rid = 0x5E` on 2024 `0x193B`; `rid = 0x5D` on 2025 `0x19B6`)
+/// init pair (`0xD7` + `0xD2`).
+#[must_use]
+pub const fn encode_asus_slash_init(report_id: u8) -> ([u8; 128], [u8; 128]) {
+    let mut p0 = [0u8; 128];
+    p0[0] = report_id;
+    p0[1] = 0xD7;
+    p0[4] = 0x01;
+    p0[5] = 0xAC;
+    let mut p1 = [0u8; 128];
+    p1[0] = report_id;
+    p1[1] = 0xD2;
+    p1[2] = 0x02;
+    p1[3] = 0x01;
+    p1[4] = 0x08;
+    p1[5] = 0xAB;
+    (p0, p1)
+}
+
+/// Encode ASUS ROG Slash Lighting enable/disable (`[rid, 0xD8, 0x02, 0x00, 0x01, 0x00|0x80]`).
+#[must_use]
+pub const fn encode_asus_slash_enable(report_id: u8, on: bool) -> [u8; 128] {
+    let mut pkt = [0u8; 128];
+    pkt[0] = report_id;
+    pkt[1] = 0xD8;
+    pkt[2] = 0x02;
+    pkt[4] = 0x01;
+    pkt[5] = if on { 0x00 } else { 0x80 };
+    pkt
+}
+
+/// Encode ASUS ROG Slash Lighting options (`[rid, 0xD3, 3, 1, 8, 0xAB, 0xFF, 1, en, 6, bri, 0xFF, interval]`).
+#[must_use]
+pub const fn encode_asus_slash_options(
+    report_id: u8,
+    enabled: bool,
+    brightness: u8,
+    interval: u8,
+) -> [u8; 128] {
+    let mut pkt = [0u8; 128];
+    pkt[0] = report_id;
+    pkt[1] = 0xD3;
+    pkt[2] = 0x03;
+    pkt[3] = 0x01;
+    pkt[4] = 0x08;
+    pkt[5] = 0xAB;
+    pkt[6] = 0xFF;
+    pkt[7] = 0x01;
+    pkt[8] = if enabled { 0x01 } else { 0x00 };
+    pkt[9] = 0x06;
+    pkt[10] = brightness;
+    pkt[11] = 0xFF;
+    pkt[12] = interval;
+    pkt
+}
+
+/// Encode Framework Laptop 16 LED Matrix (`0x32AC:0x0020`, USB CDC 64B) brightness (`cmd = 0x00`).
+#[must_use]
+pub const fn encode_framework16_brightness(brightness: u8) -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    pkt[0] = 0x32;
+    pkt[1] = 0xAC;
+    pkt[2] = 0x00;
+    pkt[3] = brightness;
+    pkt
+}
+
+/// Encode one column (`col_x = 0..=8`) of the Framework Laptop 16 `9x34` monochrome LED matrix
+/// (`cmd = 0x07` `SendCol`), converting RGB triplets to Rec.601 luma (`(77R + 150G + 29B) >> 8`).
+#[must_use]
+pub fn encode_framework16_col_from_rgb(col_x: u8, rgb_rows: &[[u8; 3]]) -> Option<[u8; 64]> {
+    if col_x > 8 {
+        return None;
+    }
+    let mut pkt = [0u8; 64];
+    pkt[0] = 0x32;
+    pkt[1] = 0xAC;
+    pkt[2] = 0x07;
+    pkt[3] = col_x;
+    for (y, &[r, g, b]) in rgb_rows.iter().take(34).enumerate() {
+        let luma = ((u16::from(r) * 77 + u16::from(g) * 150 + u16::from(b) * 29) >> 8) as u8;
+        pkt[4 + y] = luma;
+    }
+    Some(pkt)
+}
+
+/// Encode Framework Laptop 16 LED Matrix commit (`cmd = 0x08` `CommitCols`).
+#[must_use]
+pub const fn encode_framework16_commit() -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    pkt[0] = 0x32;
+    pkt[1] = 0xAC;
+    pkt[2] = 0x08;
+    pkt
+}
+
+/// Japan Topre Realforce RGB (`0x0853:0x013A`) capacitive APC actuation height.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TopreActuationHeight {
+    Mm1_5 = 0x00,
+    Mm2_2 = 0x01,
+    Mm3_0 = 0x02,
+}
+
+/// Encode Topre Realforce RGB (`0x0853:0x013A`) global APC actuation height command.
+#[must_use]
+pub const fn encode_topre_actuation_height(height: TopreActuationHeight) -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    pkt[0] = 0xAA;
+    pkt[1] = 0xAA;
+    pkt[2] = 0x21;
+    pkt[3] = 0x41;
+    pkt[4] = 0x3B;
+    pkt[5] = 0x00;
+    pkt[6] = height as u8;
+    pkt
+}
+
+/// Encode Topre Realforce RGB (`0x0853:0x013A`) per-key RGB commit (`0xAA 0xAA 0x44 0x00 0x0D`).
+#[must_use]
+pub const fn encode_topre_commit() -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    pkt[0] = 0xAA;
+    pkt[1] = 0xAA;
+    pkt[2] = 0x44;
+    pkt[3] = 0x00;
+    pkt[4] = 0x0D;
+    pkt
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,7 +1063,6 @@ mod tests {
             is_smbus_address_safe_to_probe(0x78),
             Err(SmbusSafetyHazard::ReservedAddress)
         );
-        // Known safe RAM/GPU RGB addresses pass.
         assert!(is_smbus_address_safe_to_probe(0x28).is_ok());
         assert!(is_smbus_address_safe_to_probe(0x29).is_ok());
         assert!(is_smbus_address_safe_to_probe(0x49).is_ok());
@@ -618,13 +1072,11 @@ mod tests {
 
     #[test]
     fn wdg_parser_decodes_known_bmof_acer_clevo_and_lenovo_guids() {
-        // 05901221-D566-11D1-B2F0-00A0C9062910 (BMOF)
         let mut buf = Vec::new();
         buf.extend_from_slice(&[
             0x21, 0x12, 0x90, 0x05, 0x66, 0xD5, 0xD1, 0x11, 0xB2, 0xF0, 0x00, 0xA0, 0xC9, 0x06,
             0x29, 0x10, b'A', b'A', 1, 0x00,
         ]);
-        // 7A4DDFE7-5B5D-40B4-8595-4408E0CC7F56 (AcerGamingFunction)
         buf.extend_from_slice(&[
             0xE7, 0xDF, 0x4D, 0x7A, 0x5D, 0x5B, 0xB4, 0x40, 0x85, 0x95, 0x44, 0x08, 0xE0, 0xCC,
             0x7F, 0x56, b'B', b'H', 1, WDG_FLAG_METHOD,
@@ -643,13 +1095,10 @@ mod tests {
     #[test]
     fn smbios_parser_extracts_vendor_board_and_gates_ayaneo_sigmamicro() {
         let mut raw = Vec::new();
-        // Type 1: System Information (len 8, man=1, prod=2)
         raw.extend_from_slice(&[1, 8, 0, 0, 1, 2, 0, 0]);
         raw.extend_from_slice(b"AYANEO\0AYANEO 3\0\0");
-        // Type 2: Baseboard (len 8, man=1, prod=2)
         raw.extend_from_slice(&[2, 8, 1, 0, 1, 2, 0, 0]);
         raw.extend_from_slice(b"AYA\0AB09\0\0");
-        // Type 127: End-of-table
         raw.extend_from_slice(&[127, 4, 2, 0, 0, 0]);
 
         let id = parse_smbios_identity(&raw);
@@ -675,7 +1124,7 @@ mod tests {
     }
 
     #[test]
-    fn hid_fingerprint_classifies_usb_and_i2c_apex_silicon_without_pid_tables() {
+    fn hid_fingerprint_classifies_usb_i2c_and_global_wave3_silicon() {
         let ene_i2c = HidCollectionFingerprint {
             bus: HidBus::I2c,
             vid: 0x0CF2,
@@ -690,45 +1139,138 @@ mod tests {
             Some(HardwareRgbMatch::AcerEneK5130I2c)
         );
 
-        let unknown_asus_2027 = HidCollectionFingerprint {
+        let lg_monitor = HidCollectionFingerprint {
             bus: HidBus::Usb,
-            vid: 0x0B05,
-            pid: 0x9999,
-            usage_page: 0xFF31,
-            usage: 0x0076,
+            vid: 0x043E,
+            pid: 0x9A8A,
+            usage_page: 0xFF00,
+            usage: 0x0001,
+            feature_report_len: 0,
+            output_report_len: 64,
+        };
+        assert_eq!(
+            classify_hid_collection(&lg_monitor, None),
+            Some(HardwareRgbMatch::LgUltraGearSphere2)
+        );
+
+        let ite8910 = HidCollectionFingerprint {
+            bus: HidBus::Usb,
+            vid: 0x048D,
+            pid: 0x8910,
+            usage_page: 0xFF89,
+            usage: 0x00CC,
+            feature_report_len: 6,
+            output_report_len: 0,
+        };
+        assert_eq!(
+            classify_hid_collection(&ite8910, None),
+            Some(HardwareRgbMatch::Ite8910Clevo)
+        );
+
+        let alumix68 = HidCollectionFingerprint {
+            bus: HidBus::Usb,
+            vid: 0x0C45,
+            pid: 0x80A2,
+            usage_page: 0xFF68,
+            usage: 0x0001,
             feature_report_len: 64,
             output_report_len: 64,
         };
         assert_eq!(
-            classify_hid_collection(&unknown_asus_2027, None),
-            Some(HardwareRgbMatch::AsusAuraNKey)
+            classify_hid_collection(&alumix68, None),
+            Some(HardwareRgbMatch::SonixAlumix68)
         );
 
-        let unknown_lenovo_24z = HidCollectionFingerprint {
+        let topre = HidCollectionFingerprint {
             bus: HidBus::Usb,
-            vid: 0x048D,
-            pid: 0xC999,
-            usage_page: 0xFF89,
-            usage: 0x00CC,
-            feature_report_len: 51,
-            output_report_len: 0,
+            vid: 0x0853,
+            pid: 0x013A,
+            usage_page: 0xFF00,
+            usage: 0x0001,
+            feature_report_len: 64,
+            output_report_len: 64,
         };
         assert_eq!(
-            classify_hid_collection(&unknown_lenovo_24z, None),
-            Some(HardwareRgbMatch::LenovoIte24Zone)
+            classify_hid_collection(&topre, None),
+            Some(HardwareRgbMatch::TopreRealforceRgb)
         );
     }
 
     #[test]
+    fn razer_blade_ec_over_usb_and_blade16_static_codecs_are_checksum_valid() {
+        assert_eq!(razer_blade_matrix_dims(0x02B7), Some((6, 16)));
+        assert_eq!(razer_blade_matrix_dims(0x02C6), Some((6, 17)));
+        assert_eq!(razer_blade_matrix_dims(0x02E1), Some((6, 19)));
+
+        // Blade 16 2024 custom row (16 RGB keys => 4 + 48 = 52 = 0x34 bytes)
+        let row = encode_razer_blade_custom_row(0xFF, 2, &[[255, 0, 128]; 16]);
+        assert_eq!(row[1], 0xFF);
+        assert_eq!(row[5], 52);
+        assert_eq!(row[6], 0x03);
+        assert_eq!(row[7], 0x0B);
+        assert_eq!(&row[8..12], &[0xFF, 2, 0, 15]);
+        assert_eq!(&row[12..15], &[255, 0, 128]);
+        let expected_crc = row[2..88].iter().fold(0u8, |a, &b| a ^ b);
+        assert_eq!(row[88], expected_crc);
+
+        let act = encode_razer_blade_activate_custom_frame(0xFF);
+        assert_eq!(&act[5..10], &[2, 0x03, 0x0A, 0x05, 0x00]);
+
+        // Battery Health Optimizer: 80% enabled -> 0xD0; >80% clamped to 80%
+        let bho = encode_razer_blade_bho_set(true, 95);
+        assert_eq!(&bho[5..9], &[1, 0x07, 0x12, 0xD0]);
+
+        // EC Fan RPM: 4200 RPM -> 42 (0x2A)
+        let fan = encode_razer_blade_fan_rpm_set(1, 4200);
+        assert_eq!(&fan[5..11], &[3, 0x0D, 0x01, 0x00, 0x01, 42]);
+
+        // EC Power Mode Custom + manual fan
+        let pm = encode_razer_blade_power_mode_set(1, RazerBladePowerMode::Custom, true);
+        assert_eq!(&pm[5..12], &[4, 0x0D, 0x02, 0x00, 0x01, 0x04, 0x01]);
+
+        // Lid Logo breathing + on
+        let logo_eff = encode_razer_blade_logo_effect(true);
+        assert_eq!(&logo_eff[6..11], &[0x03, 0x02, 0x01, 0x04, 0x02]);
+        let logo_on = encode_razer_blade_logo_state(true);
+        assert_eq!(&logo_on[6..11], &[0x03, 0x00, 0x01, 0x04, 0x01]);
+    }
+
+    #[test]
+    fn anime_matrix_slash_framework16_topre_and_lg_gram_codecs_match_specs() {
+        let (a0, a1) = encode_asus_anime_init();
+        assert_eq!(a0[0], 0x5E);
+        assert_eq!(&a0[1..15], b"ASUS Tech.Inc.");
+        assert_eq!(&a1[0..2], &[0x5E, 0xC2]);
+        assert_eq!(&encode_asus_anime_flush()[0..3], &[0x5E, 0xC0, 0x03]);
+        assert_eq!(&encode_asus_anime_enable(false)[0..4], &[0x5E, 0xC3, 0x01, 0x80]);
+
+        let (s0, s1) = encode_asus_slash_init(0x5D);
+        assert_eq!(&s0[0..6], &[0x5D, 0xD7, 0, 0, 1, 0xAC]);
+        assert_eq!(&s1[0..6], &[0x5D, 0xD2, 2, 1, 8, 0xAB]);
+
+        assert!(encode_framework16_col_from_rgb(9, &[[255, 255, 255]]).is_none());
+        let fw = encode_framework16_col_from_rgb(3, &[[255, 255, 255], [0, 0, 0]]).unwrap();
+        assert_eq!(&fw[0..4], &[0x32, 0xAC, 0x07, 3]);
+        assert_eq!(fw[4], 255);
+        assert_eq!(fw[5], 0);
+        assert_eq!(&encode_framework16_commit()[0..3], &[0x32, 0xAC, 0x08]);
+
+        let topre = encode_topre_actuation_height(TopreActuationHeight::Mm1_5);
+        assert_eq!(&topre[0..7], &[0xAA, 0xAA, 0x21, 0x41, 0x3B, 0x00, 0x00]);
+        assert_eq!(&encode_topre_commit()[0..5], &[0xAA, 0xAA, 0x44, 0x00, 0x0D]);
+
+        assert_eq!(encode_lg_gram_kbd_backlight(0), 0x0005);
+        assert_eq!(encode_lg_gram_kbd_backlight(2), 0x2405);
+    }
+
+    #[test]
     fn clevo_hp_acer_and_gpu_i2c_codecs_match_verified_wire_layouts() {
-        // Clevo packs 0x00BBRRGG with zone tag 0xF0..=0xF2.
         assert_eq!(encode_clevo_zone_dword(0, [0x11, 0x22, 0x33]), Some(0xF033_1122));
         assert_eq!(encode_clevo_zone_dword(2, [0xAA, 0xBB, 0xCC]), Some(0xF2CC_AABB));
         assert_eq!(encode_clevo_zone_dword(3, [1, 2, 3]), None);
         assert_eq!(encode_clevo_power_dword(true), 0xE007_F001);
         assert_eq!(encode_clevo_power_dword(false), 0xE000_3001);
 
-        // HP preserves 0..25 and writes 4 zones at 25 + 3*i.
         let mut base = [0x5Au8; 128];
         base[0] = 0x77;
         let tbl = encode_hp_wmi_color_table(&base, [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]]);
@@ -738,14 +1280,11 @@ mod tests {
         assert!(HpKeyboardType::FourZoneWithNumpad.supports_wmi_rgb());
         assert_eq!(encode_hp_wmi_backlight_toggle(true), [0xE4, 0, 0, 0]);
 
-        // Acer SetGamingRgbKb packs zone_mask | R<<8 | G<<16 | B<<24.
         assert_eq!(encode_acer_gaming_rgb_zone(0x04, [0x12, 0x34, 0x56]), 0x0056_3412_04);
 
-        // Gigabyte v1 auto-pads 0x62 to 8 bytes and leaves 0x47 at 4 bytes.
         assert_eq!(encode_gigabyte_gpu_v1_volatile(0x62, [10, 20, 30], 99).1, 8);
         assert_eq!(encode_gigabyte_gpu_v1_volatile(0x47, [10, 20, 30], 99).1, 4);
 
-        // EVGA Turing sequence never writes flash-commit reg 0x23.
         let evga = encode_evga_turing_volatile([255, 0, 128], 80);
         assert!(!evga.iter().any(|w| w.reg == 0x23));
     }
