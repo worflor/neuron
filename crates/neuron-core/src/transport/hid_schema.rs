@@ -295,7 +295,7 @@ impl CompiledReportMap {
         }
 
         let mut map = Self {
-            origin: ReportMapOrigin::WindowsHidParser,
+            origin: ReportMapOrigin::RawDescriptor,
             ..Self::default()
         };
         let mut g = Globals::default();
@@ -1919,5 +1919,25 @@ mod tests {
         assert_eq!(via_map.vendor_pipes.len(), 1);
         assert_eq!(via_map.vendor_pipes[0].input_bytes, 32);
         assert_eq!(via_map.vendor_pipes[0].output_bytes, 32);
+    }
+
+    #[test]
+    fn from_descriptor_marks_raw_descriptor_origin() {
+        let desc = [
+            0x05, 0x01, // Usage Page (Generic Desktop)
+            0x09, 0x06, // Usage (Keyboard)
+            0xA1, 0x01, // Collection (Application)
+            0x05, 0x07, //   Usage Page (Keyboard)
+            0x19, 0xE0, //   Usage Minimum (224)
+            0x29, 0xE7, //   Usage Maximum (231)
+            0x15, 0x00, //   Logical Minimum (0)
+            0x25, 0x01, //   Logical Maximum (1)
+            0x75, 0x01, //   Report Size (1)
+            0x95, 0x08, //   Report Count (8)
+            0x81, 0x02, //   Input (Data,Var,Abs)
+            0xC0,       // End Collection
+        ];
+        let map = CompiledReportMap::from_descriptor(&desc);
+        assert_eq!(map.origin, ReportMapOrigin::RawDescriptor);
     }
 }

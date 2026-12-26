@@ -77,6 +77,12 @@ fn scrub_arm(mut cmd: Command, no_console: bool) -> Command {
 ///
 /// `sh -c` needs no such treatment — the Unix path passes argv straight through with no re-quoting.
 pub fn spawn_shell_command(cmdline: &str) -> std::io::Result<Child> {
+    if let Err(denial) = crate::ambient_workplace::active_workplace_policy_arc().enforce_script_macro() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("workplace policy denied {}: {}", denial.boundary, denial.reason),
+        ));
+    }
     #[cfg(windows)]
     let cmd = {
         use std::os::windows::process::CommandExt;
@@ -95,6 +101,12 @@ pub fn spawn_shell_command(cmdline: &str) -> std::io::Result<Child> {
 
 /// Spawn a script/executable path with Neuron's process-authority scrub applied.
 pub fn spawn_external_path(path: &std::path::Path) -> std::io::Result<Child> {
+    if let Err(denial) = crate::ambient_workplace::active_workplace_policy_arc().enforce_script_macro() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("workplace policy denied {}: {}", denial.boundary, denial.reason),
+        ));
+    }
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -137,6 +149,9 @@ pub fn run_script(script: &ScriptRef) -> String {
 /// Shell/File shell out and ignore `ctx`.
 #[must_use]
 pub fn run_script_ctx(script: &ScriptRef, ctx: &Context) -> String {
+    if let Err(denial) = crate::ambient_workplace::active_workplace_policy_arc().enforce_script_macro() {
+        return format!("macro '{}' [policy denied: {}]", script.id, denial.reason);
+    }
     match script.kind {
         ScriptKind::Python => {
             if !crate::action::input_armed() {
@@ -163,6 +178,9 @@ pub fn test_python_macro(id: &str, ctx: &Context) -> String {
 /// gate (disarmed/test/verify => report, spawn nothing) and strips armed authority from the child.
 #[must_use]
 pub fn run_shell(cmd: &str) -> String {
+    if let Err(denial) = crate::ambient_workplace::active_workplace_policy_arc().enforce_script_macro() {
+        return format!("shell `{cmd}` [policy denied: {}]", denial.reason);
+    }
     if !crate::action::process_spawn_armed() {
         return format!("shell `{cmd}` [disarmed]");
     }
@@ -173,6 +191,9 @@ pub fn run_shell(cmd: &str) -> String {
 /// one-line result. Arm-gated like the inline shell-out.
 #[must_use]
 pub fn run_external(path: &str) -> String {
+    if let Err(denial) = crate::ambient_workplace::active_workplace_policy_arc().enforce_script_macro() {
+        return format!("launch `{path}` [policy denied: {}]", denial.reason);
+    }
     if !crate::action::process_spawn_armed() {
         return format!("launch `{path}` [disarmed]");
     }

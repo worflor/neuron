@@ -270,14 +270,15 @@ enum CurateKind {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 fn luma_model() -> &'static neuron::assist::learned::Learned {
-    static LUMA: std::sync::OnceLock<neuron::assist::learned::Learned> = std::sync::OnceLock::new();
     static SYNCED_TASTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let model = LUMA.get_or_init(|| {
+    static INIT_SYNC: std::sync::Once = std::sync::Once::new();
+    // Share the single process-wide model with the colour picker (~4.6 MB saved).
+    let model = crate::glue::colorsense::shared_model();
+    INIT_SYNC.call_once(|| {
         SYNCED_TASTE.store(
             crate::glue::colorsense::taste_generation(),
             std::sync::atomic::Ordering::Release,
         );
-        neuron::assist::learned::Learned::open(&neuron::runroot::run_root().join("models"))
     });
     let live_gen = crate::glue::colorsense::taste_generation();
     if SYNCED_TASTE.load(std::sync::atomic::Ordering::Acquire) != live_gen {
@@ -292,7 +293,7 @@ fn luma_model() -> &'static neuron::assist::learned::Learned {
             SYNCED_TASTE.store(cur_gen, std::sync::atomic::Ordering::Release);
         }
     }
-    model
+    model.as_ref()
 }
 
 /// Invisible Luma-T backend color fanning: given ONE picked ink color, Luma-T derives a
@@ -496,48 +497,98 @@ impl TriadCache {
     }
 }
 
-/// Pre-warm `InkTriad` recipes for a batch of colors off-thread so `canvas_thread` hits cache
-/// on the very first stroke/laser/ping without ever blocking for inference.
+/// Pre-warm `InkTriad` recipes on a single bounded background worker (prevents nested Luma-T
+/// thread fan-out) with a `Drop` guard so panics can never strand keys in `in_flight`.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn warm_ink_triads(colors: Vec<u32>) {
-    let cleanup = colors.clone();
-    let spawned = crate::worker::spawn_detached("neuron-wb-luma", move || {
-        let (pal_gen, library) = crate::glue::colorsense::saved_palettes_stamped();
-        let taste_gen = crate::glue::colorsense::taste_generation();
-        let ctx = (pal_gen << 32) | (taste_gen & 0xFFFF_FFFF);
-        for raw in colors {
-            let key = raw & 0x00FF_FFFF;
-            {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+    type Queue = Arc<(Mutex<VecDeque<u32>>, Condvar, std::sync::atomic::AtomicBool)>;
+    static QUEUE: OnceLock<Queue> = OnceLock::new();
+
+    let queue = QUEUE.get_or_init(|| {
+        let q: Queue = Arc::new((
+            Mutex::new(VecDeque::new()),
+            Condvar::new(),
+            std::sync::atomic::AtomicBool::new(true),
+        ));
+        let qw = Arc::clone(&q);
+        let spawned = crate::worker::spawn_detached("neuron-wb-luma", move || loop {
+            let key = {
+                let (lock, cv, _) = &*qw;
+                let mut g = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                loop {
+                    if let Some(k) = g.pop_front() {
+                        break k;
+                    }
+                    g = cv.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            };
+            struct InFlightGuard(u32);
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    let mut guard = triad_cache()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.in_flight.remove(&self.0);
+                }
+            }
+            let _flight = InFlightGuard(key);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let (pal_gen, library) = crate::glue::colorsense::saved_palettes_stamped();
+                let taste_gen = crate::glue::colorsense::taste_generation();
+                let ctx = (pal_gen << 32) | (taste_gen & 0xFFFF_FFFF);
+                {
+                    let mut guard = triad_cache()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !guard.sync_context(ctx) || guard.entries.contains_key(&key) {
+                        return;
+                    }
+                }
+                let triad = compute_ink_triad(key, &library);
                 let mut guard = triad_cache()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !guard.sync_context(ctx) {
-                    guard.in_flight.remove(&key);
-                    continue;
+                if guard.context_gen == ctx {
+                    guard.insert(key, triad);
                 }
-                if guard.entries.contains_key(&key) {
-                    guard.in_flight.remove(&key);
-                    continue;
-                }
-            }
-            let triad = compute_ink_triad(key, &library);
-            let mut guard = triad_cache()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.context_gen == ctx {
-                guard.insert(key, triad);
-            } else {
-                guard.in_flight.remove(&key);
-            }
+            }));
+        });
+        if !spawned {
+            q.2.store(false, std::sync::atomic::Ordering::Release);
+            eprintln!("neuron: failed to spawn whiteboard Luma-T warmer");
         }
+        q
     });
-    if !spawned {
+
+    let (lock, cv, alive) = &**queue;
+    if !alive.load(std::sync::atomic::Ordering::Acquire) {
         let mut guard = triad_cache()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for raw in cleanup {
+        for raw in colors {
             guard.in_flight.remove(&(raw & 0x00FF_FFFF));
         }
+        return;
+    }
+    let mut g = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut added = false;
+    for raw in colors {
+        let key = raw & 0x00FF_FFFF;
+        if g.len() < 64 && !g.contains(&key) {
+            g.push_back(key);
+            added = true;
+        } else {
+            let mut guard = triad_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.in_flight.remove(&key);
+        }
+    }
+    if added {
+        cv.notify_one();
     }
 }
 
@@ -3646,6 +3697,12 @@ mod imp {
                                             );
                                         }
                                     }
+                                    // Free old screen-sized buffers before allocating resized replacements
+                                    // to avoid a 40 B/px simultaneous peak during display changes.
+                                    drop(std::mem::take(&mut dmin));
+                                    drop(std::mem::take(&mut smin));
+                                    drop(std::mem::take(&mut base));
+                                    drop(std::mem::take(&mut clean));
                                     let new_dmin = vec![f32::MAX; new_count];
                                     let new_smin = vec![0.0f32; new_count];
                                     let new_base = vec![0u32; new_count];

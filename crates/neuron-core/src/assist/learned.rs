@@ -132,6 +132,9 @@ impl Linear {
         // the `self.weight` path below serves normalisation layers (`inputs == 0`).
         debug_assert!(self.inputs == 0 || x.len() == self.inputs, "dense layer input width mismatch");
         if self.inputs == 0 || x.len() != self.inputs {
+            if self.inputs != 0 {
+                return vec![0.0; out];
+            }
             if x.is_empty() {
                 return Vec::new();
             }
@@ -1034,11 +1037,13 @@ impl Learned {
                         *w = (*w - top).exp();
                     }
                     let total: f64 = weight.iter().sum();
-                    let out = &mut mixed_i[head * part..(head + 1) * part];
-                    for (other, &w) in qkv.chunks_exact(qkv_w).zip(&weight) {
-                        let w = w / total;
-                        for (m, &vv) in out.iter_mut().zip(&other[v..v + part]) {
-                            *m += w * vv;
+                    if total > 0.0 && total.is_finite() {
+                        let out = &mut mixed_i[head * part..(head + 1) * part];
+                        for (other, &w) in qkv.chunks_exact(qkv_w).zip(&weight) {
+                            let w = w / total;
+                            for (m, &vv) in out.iter_mut().zip(&other[v..v + part]) {
+                                *m += w * vv;
+                            }
                         }
                     }
                 }
@@ -1053,11 +1058,13 @@ impl Learned {
                         *w = (*w - top).exp();
                     }
                     let total: f64 = weight.iter().sum();
-                    let out = &mut mixed_i[head * part..(head + 1) * part];
-                    for (other, &w) in qkv.chunks_exact(qkv_w).zip(&weight) {
-                        let w = w / total;
-                        for (m, &vv) in out.iter_mut().zip(&other[v..v + part]) {
-                            *m += w * vv;
+                    if total > 0.0 && total.is_finite() {
+                        let out = &mut mixed_i[head * part..(head + 1) * part];
+                        for (other, &w) in qkv.chunks_exact(qkv_w).zip(&weight) {
+                            let w = w / total;
+                            for (m, &vv) in out.iter_mut().zip(&other[v..v + part]) {
+                                *m += w * vv;
+                            }
                         }
                     }
                 }

@@ -1527,7 +1527,7 @@ impl ClassItem {
     fn matches(&self, c: char) -> bool {
         match *self {
             Self::Single(ch) => ch == c,
-            Self::Range(lo, hi) => (c >= lo && c <= hi) || (c.to_ascii_uppercase() >= lo && c.to_ascii_uppercase() <= hi),
+            Self::Range(lo, hi) => c >= lo && c <= hi,
             Self::Digit => c.is_ascii_digit(),
             Self::NonDigit => !c.is_ascii_digit(),
             Self::Word => c.is_ascii_alphanumeric() || c == '_',
@@ -2555,7 +2555,25 @@ fn read_regular_file_bounded(path: &Path, limit: u64) -> std::io::Result<Option<
             Err(e) => return Err(e),
         }
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || !meta.is_file()
+        {
+            return Ok(None);
+        }
+        file
+    };
+    #[cfg(all(not(unix), not(windows)))]
     let file = std::fs::File::open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.len() > limit {
@@ -2963,6 +2981,16 @@ impl WyvrnAdapter {
         true
     }
 
+    fn session_owned_by_other_live(&self, req_pid: Option<u32>) -> bool {
+        let Some(cur_pid) = self.active_pid else {
+            return false;
+        };
+        if req_pid == Some(cur_pid) {
+            return false;
+        }
+        (self.pid_alive_probe)(cur_pid)
+    }
+
     /// Execute a parsed [`WyvrnWireCommand`] against `host`.
     pub fn handle_command(
         &mut self,
@@ -2975,6 +3003,10 @@ impl WyvrnAdapter {
 
         match cmd {
             WyvrnWireCommand::Load { game_name, pid } => {
+                let req_pid = (*pid).filter(|&p| p != 0);
+                if self.session_owned_by_other_live(req_pid) {
+                    return;
+                }
                 self.load_game(game_name, *pid, host, now, now_secs);
             }
             WyvrnWireCommand::Unload { game_name, pid } => {
@@ -2991,6 +3023,8 @@ impl WyvrnAdapter {
                     self.unload_game(host);
                 }
             }
+            // Note: the `v1;stop;` wire format carries no caller PID, so authorization cannot
+            // distinguish the owning game from another local writer on the shared ring.
             WyvrnWireCommand::Stop { event_name } => match event_name {
                 Some(ev) if !ev.is_empty() => {
                     self.haptics.interrupt_commands(std::slice::from_ref(ev));
@@ -3029,10 +3063,8 @@ impl WyvrnAdapter {
                         .as_deref()
                         .is_some_and(|cur| cur.eq_ignore_ascii_case(g));
                     if !same_game {
-                        if let (Some(cur_pid), Some(p)) = (self.active_pid, req_pid) {
-                            if cur_pid != p && (self.pid_alive_probe)(cur_pid) {
-                                return;
-                            }
+                        if self.session_owned_by_other_live(req_pid) {
+                            return;
                         }
                         self.load_game(g, *pid, host, now, now_secs);
                     } else if let (Some(cur_pid), Some(p)) = (self.active_pid, req_pid) {
@@ -4874,8 +4906,28 @@ mod tests {
         );
         assert_eq!(adapter.active_game(), Some("GameA"));
 
-        // While PID 100 is alive, foreign PID 200 cannot hijack GameA via Play.
+        // While PID 100 is alive, Load from another PID or Play switching games with pid=None must fail.
         adapter.set_pid_alive_probe(|pid| pid == 100);
+        adapter.handle_command(
+            &WyvrnWireCommand::Load { game_name: "GameB".into(), pid: Some(200) },
+            &mut k,
+            t0,
+        );
+        assert_eq!(adapter.active_game(), Some("GameA"), "live PID must block foreign Load");
+        adapter.handle_command(
+            &WyvrnWireCommand::Play {
+                event_name: "Idle".into(),
+                game_name: Some("GameB".into()),
+                pid: None,
+                fallback_event: None,
+                priority: None,
+            },
+            &mut k,
+            t0,
+        );
+        assert_eq!(adapter.active_game(), Some("GameA"), "live PID must block pid=None game switch");
+
+        // While PID 100 is alive, foreign PID 200 cannot hijack GameA via Play.
         adapter.handle_command(
             &WyvrnWireCommand::Play {
                 event_name: "Idle".into(),

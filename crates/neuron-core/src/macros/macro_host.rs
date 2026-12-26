@@ -1621,6 +1621,9 @@ impl MacroHost {
         ctx: &crate::macros::context::Context,
         mock: bool,
     ) -> String {
+        if let Err(denial) = crate::ambient_workplace::active_workplace_policy_arc().enforce_script_macro() {
+            return format!("macro '{id}' [policy denied: {}]", denial.reason);
+        }
         crate::prof::bump(&crate::prof::MACRO_FIRE);
         let (armed, arm_generation) = self.arm_snapshot(mock);
         if PENDING_MACRO_FIRES.load(Ordering::Acquire) > 0 {
@@ -1966,6 +1969,9 @@ impl MacroHost {
         ctx: &crate::macros::context::Context,
         budget: Duration,
     ) -> String {
+        if let Err(denial) = crate::ambient_workplace::active_workplace_policy_arc().enforce_script_macro() {
+            return format!("macro '{id}' [policy denied: {}]", denial.reason);
+        }
         let (rx, shared, rid, sent) = {
             let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.sync_manifest(&mut g);

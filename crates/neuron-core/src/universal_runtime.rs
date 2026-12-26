@@ -45,6 +45,7 @@ struct ElgatoMailbox {
 pub struct AsyncElgatoSink {
     pub name: String,
     mailbox: std::sync::Arc<(std::sync::Mutex<ElgatoMailbox>, std::sync::Condvar)>,
+    done: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -60,8 +61,19 @@ impl AsyncElgatoSink {
             }),
             Condvar::new(),
         ));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
         let mb = Arc::clone(&mailbox);
+        let done_worker = Arc::clone(&done);
         let worker = match crate::worker::spawn_named("elgato-light", move || {
+            struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    let (lock, cv) = &*self.0;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    cv.notify_all();
+                }
+            }
+            let _done = DoneGuard(done_worker);
             let mut failures: u32 = 0;
             // Bounded <= 4 s circuit-breaker backoff (uses monotonic Instant; pauses across macOS sleep).
             let mut backoff_until: Option<std::time::Instant> = None;
@@ -127,6 +139,7 @@ impl AsyncElgatoSink {
         Self {
             name,
             mailbox,
+            done,
             worker,
         }
     }
@@ -159,7 +172,19 @@ impl Drop for AsyncElgatoSink {
             cv.notify_one();
         }
         if let Some(h) = self.worker.take() {
-            let _ = h.join();
+            let (lock, cv) = &*self.done;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*guard {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break;
+                };
+                let (g, _) = cv.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
+                guard = g;
+            }
+            if *guard {
+                let _ = h.join();
+            }
         }
     }
 }

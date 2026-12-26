@@ -382,6 +382,48 @@ pub fn stalls(max_age_ms: u64) -> Vec<(&'static str, u64)> {
 // ── the dump (the story, written on any death or on demand) ─────────────────
 
 /// Append the recorder's full state: uptime, heartbeat ages, then the ring oldest→newest.
+/// Allocation-free, lock-free flight summary for native SEH crash handlers.
+#[cfg(windows)]
+pub fn dump_stack_summary(buf: &mut [u8]) -> usize {
+    let mut pos = 0usize;
+    let push_bytes = |dst: &mut [u8], p: &mut usize, src: &[u8]| {
+        let n = src.len().min(dst.len().saturating_sub(*p));
+        dst[*p..*p + n].copy_from_slice(&src[..n]);
+        *p += n;
+    };
+    let push_u64 = |dst: &mut [u8], p: &mut usize, mut v: u64| {
+        let mut tmp = [0u8; 20];
+        let mut i = tmp.len();
+        if v == 0 {
+            i -= 1;
+            tmp[i] = b'0';
+        } else {
+            while v > 0 {
+                i -= 1;
+                tmp[i] = b'0' + (v % 10) as u8;
+                v /= 10;
+            }
+        }
+        push_bytes(dst, p, &tmp[i..]);
+    };
+    let awake = awake_ms();
+    push_bytes(buf, &mut pos, b"uptime_ms=");
+    push_u64(buf, &mut pos, now_ms());
+    push_bytes(buf, &mut pos, b"\r\n");
+    for (i, p) in PULSES.iter().enumerate() {
+        let last = p.load(Ordering::Relaxed);
+        if last == 0 {
+            continue;
+        }
+        push_bytes(buf, &mut pos, b"  organ ");
+        push_bytes(buf, &mut pos, ORGAN_NAMES[i].as_bytes());
+        push_bytes(buf, &mut pos, b" beat_ms_ago=");
+        push_u64(buf, &mut pos, awake.saturating_sub(last - 1));
+        push_bytes(buf, &mut pos, b"\r\n");
+    }
+    pos
+}
+
 /// Best-effort by design — called from panic hooks and the SEH filter, where half a story
 /// beats no story.
 pub fn dump(w: &mut dyn std::io::Write) {

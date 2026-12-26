@@ -488,7 +488,10 @@ pub fn resample_grid(
         let sr = nearest_axis(dr, dst_rows, src_rows);
         for dc in 0..dst_cols {
             let sc = nearest_axis(dc, dst_cols, src_cols);
-            let sidx = sr * src_cols + sc;
+            let Some(sidx) = sr.checked_mul(src_cols).and_then(|o| o.checked_add(sc)) else {
+                out.push(Rgb(0, 0, 0));
+                continue;
+            };
             out.push(src.get(sidx).copied().unwrap_or(Rgb(0, 0, 0)));
         }
     }

@@ -352,6 +352,12 @@ fn main() {
     let respawned = flag("--respawned");
     let startup_mode = initial_runtime_mode(safe);
     neuron::safety::set_mode(startup_mode);
+    // Load and lock any system-deployed organization policy fail-closed before opening devices
+    // or starting network adapters / GUI loops.
+    if let Err(err) = neuron::ambient_workplace::init_org_workplace_policy_from_system() {
+        eprintln!("neuron-app: workplace policy failed validation (fail-closed): {err}");
+        std::process::exit(1);
+    }
     // Config never depends on the process CWD: every Neuron runtime path resolves through
     // `neuron::runroot::run_root()` (NEURON_RUN_DIR, a marked portable package, or per-user data),
     // so an autostart from C:\Windows\System32
@@ -504,23 +510,72 @@ fn main() {
         };
         use windows_sys::Win32::System::Recovery::RegisterApplicationRestart;
 
+        // Pre-encode crash log path once before registering the filter so `seh_breadcrumb`
+        // performs zero heap allocations, CRT calls, or mutex locks on a faulting process.
+        static CRASH_LOG_W: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+        let _ = CRASH_LOG_W.get_or_init(|| {
+            use std::os::windows::ffi::OsStrExt as _;
+            crate::flight::crash_log_path()
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        });
+
         unsafe extern "system" fn seh_breadcrumb(info: *const EXCEPTION_POINTERS) -> i32 {
-            use std::io::Write as _;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(crate::flight::crash_log_path())
-            {
-                let (code, addr) = unsafe {
-                    if !info.is_null() && !(*info).ExceptionRecord.is_null() {
-                        let r = &*(*info).ExceptionRecord;
-                        (r.ExceptionCode, r.ExceptionAddress as usize)
-                    } else {
-                        (0, 0)
-                    }
-                };
-                let _ = writeln!(f, "[native fault] code={code:#010x} addr={addr:#x}");
-                flight::dump(&mut f);
+            use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+            use windows_sys::Win32::Storage::FileSystem::{
+                CreateFileW, WriteFile, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL,
+                FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS,
+            };
+            let Some(path_w) = CRASH_LOG_W.get() else {
+                return 0;
+            };
+            let (code, addr) = unsafe {
+                if !info.is_null() && !(*info).ExceptionRecord.is_null() {
+                    let r = &*(*info).ExceptionRecord;
+                    (r.ExceptionCode as u32, r.ExceptionAddress as usize)
+                } else {
+                    (0, 0)
+                }
+            };
+            let mut buf = [0u8; 1024];
+            let mut pos = 0usize;
+            let prefix = b"[native fault] code=0x";
+            buf[pos..pos + prefix.len()].copy_from_slice(prefix);
+            pos += prefix.len();
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            for shift in (0..8).rev() {
+                buf[pos] = HEX[((code >> (shift * 4)) & 0xF) as usize];
+                pos += 1;
+            }
+            let mid = b" addr=0x";
+            buf[pos..pos + mid.len()].copy_from_slice(mid);
+            pos += mid.len();
+            let ptr_nibbles = std::mem::size_of::<usize>() * 2;
+            for shift in (0..ptr_nibbles).rev() {
+                buf[pos] = HEX[(addr >> (shift * 4)) & 0xF];
+                pos += 1;
+            }
+            buf[pos] = b'\r';
+            buf[pos + 1] = b'\n';
+            pos += 2;
+            pos += flight::dump_stack_summary(&mut buf[pos..]);
+            unsafe {
+                let h = CreateFileW(
+                    path_w.as_ptr(),
+                    FILE_APPEND_DATA,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    std::ptr::null_mut(),
+                );
+                if h != INVALID_HANDLE_VALUE && !h.is_null() {
+                    let mut written = 0u32;
+                    let _ = WriteFile(h, buf.as_ptr(), pos as u32, &raw mut written, std::ptr::null_mut());
+                    let _ = CloseHandle(h);
+                }
             }
             0 // EXCEPTION_CONTINUE_SEARCH — WER (and the restart registration) still run
         }

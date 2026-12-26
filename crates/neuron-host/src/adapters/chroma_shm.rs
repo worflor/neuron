@@ -932,8 +932,8 @@ pub mod server {
     use super::{u32_at, u64_at, SECURITY_SDDL, OBJECTS, Origin, Kind, APP_REGISTRY, device_section, decode_device_record, fit_cells, DeviceClass, DeviceFrame, Effect, AppEntry, parse_app_registry, SessionTable, SESSION_TABLE, parse_session_table, rz_mutex_name, APP_REGISTRY_RECORD0, APP_REGISTRY_STRIDE, RECORD0, RING_DEPTH, client_objects};
     use std::io;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, HANDLE,
-        INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+        ERROR_BAD_LENGTH, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
@@ -954,6 +954,54 @@ pub mod server {
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Shared-memory load/store helpers: avoid constructing Rust `&Atomic*` references over
+    /// externally writable Win32 mappings (cross-process writers may race non-atomically).
+    /// Hardware single-copy atomicity holds for naturally aligned 16/32-bit accesses on x86-64/ARM64.
+    #[inline]
+    #[allow(clippy::cast_ptr_alignment)] // callers guarantee 4-byte alignment (page-aligned view / is_multiple_of(4))
+    unsafe fn shm_load_u32_acquire(ptr: *const u8) -> u32 {
+        debug_assert!((ptr as usize).is_multiple_of(std::mem::align_of::<u32>()));
+        let v = std::ptr::read_volatile(ptr.cast::<u32>());
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        u32::from_le(v)
+    }
+
+    #[inline]
+    #[allow(clippy::cast_ptr_alignment)] // callers guarantee 4-byte alignment
+    unsafe fn shm_load_u32_relaxed(ptr: *const u8) -> u32 {
+        debug_assert!((ptr as usize).is_multiple_of(std::mem::align_of::<u32>()));
+        u32::from_le(std::ptr::read_volatile(ptr.cast::<u32>()))
+    }
+
+    #[inline]
+    #[allow(clippy::cast_ptr_alignment)] // callers guarantee 2-byte alignment
+    unsafe fn shm_load_u16_relaxed(ptr: *const u8) -> u16 {
+        debug_assert!((ptr as usize).is_multiple_of(std::mem::align_of::<u16>()));
+        u16::from_le(std::ptr::read_volatile(ptr.cast::<u16>()))
+    }
+
+    #[inline]
+    #[allow(clippy::cast_ptr_alignment)] // callers guarantee 4-byte alignment
+    unsafe fn shm_store_u32_relaxed(ptr: *mut u8, val: u32) {
+        debug_assert!((ptr as usize).is_multiple_of(std::mem::align_of::<u32>()));
+        std::ptr::write_volatile(ptr.cast::<u32>(), val.to_le());
+    }
+
+    #[inline]
+    #[allow(clippy::cast_ptr_alignment)] // callers guarantee 4-byte alignment
+    unsafe fn shm_store_u32_release(ptr: *mut u8, val: u32) {
+        debug_assert!((ptr as usize).is_multiple_of(std::mem::align_of::<u32>()));
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        std::ptr::write_volatile(ptr.cast::<u32>(), val.to_le());
+    }
+
+    #[inline]
+    #[allow(clippy::cast_ptr_alignment)] // callers guarantee 2-byte alignment
+    unsafe fn shm_store_u16_relaxed(ptr: *mut u8, val: u16) {
+        debug_assert!((ptr as usize).is_multiple_of(std::mem::align_of::<u16>()));
+        std::ptr::write_volatile(ptr.cast::<u16>(), val.to_le());
     }
 
     /// Create one of the server's named mutexes, without taking initial ownership.
@@ -1157,6 +1205,18 @@ pub mod server {
                 return Err(CreateError::AlreadyServing);
             }
             let sa = EveryoneSa::new()?;
+            // Atomically claim the leader arbitration mutex BEFORE creating/adopting sections or
+            // spawning `chroma-arbiter` so two concurrent processes cannot both pass `mask_worn()`.
+            let leader_name = wide(&format!("Global\\{}", MASK_MUTEXES[0]));
+            let leader_h = create_named_mutex(sa.ptr(), &leader_name);
+            if leader_h.is_null() {
+                return Err(io::Error::last_os_error().into());
+            }
+            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                unsafe { CloseHandle(leader_h) };
+                return Err(CreateError::AlreadyServing);
+            }
+            let leader_mutex = SendHandle(leader_h);
             let mut sections = Vec::new();
             let mut handles = Vec::new();
             for o in OBJECTS.iter().filter(|o| o.origin == Origin::ServerCreated) {
@@ -1227,7 +1287,7 @@ pub mod server {
             // early check, just caught after the TOCTOU window instead of before it. Treat it
             // identically: stand down rather than let two `chroma-arbiter` threads write the
             // same shared pages.
-            let mask = wear_mask(&sa, appreg, sessinfo, keyboard)?;
+            let mask = wear_mask(&sa, leader_mutex, appreg, sessinfo, keyboard)?;
             Ok(ShmServer { sections, handles, _sa: Some(sa), mask: Some(mask), holds: std::sync::Mutex::default() })
         }
 
@@ -1402,13 +1462,10 @@ pub mod server {
                 return None;
             }
             // SAFETY: `MapViewOfFile` returns a page-aligned pointer (`>= 4096` alignment) and
-            // `4 <= s.size`, so an aligned `AtomicU32` Acquire load at offset 0 is sound.
+            // `4 <= s.size`; volatile read + Acquire fence avoids `&AtomicU32` over untrusted SHM.
             #[allow(clippy::cast_ptr_alignment)]
-            let raw = unsafe {
-                std::sync::atomic::AtomicU32::from_ptr(s.view.cast::<u32>())
-                    .load(std::sync::atomic::Ordering::Acquire)
-            };
-            Some(u32::from_le(raw))
+            let raw = unsafe { shm_load_u32_acquire(s.view) };
+            Some(raw)
         }
 
         /// Poll new UTF-16LE records from the WYVRN `SetEventName` ring buffer without copying the
@@ -1432,11 +1489,7 @@ pub mod server {
             let read_head = || -> u32 {
                 // SAFETY: `s.view` is page-aligned and `s.size >= RING_TOTAL_SIZE >= 4`.
                 #[allow(clippy::cast_ptr_alignment)]
-                let raw = unsafe {
-                    std::sync::atomic::AtomicU32::from_ptr(s.view.cast::<u32>())
-                        .load(std::sync::atomic::Ordering::Acquire)
-                };
-                u32::from_le(raw)
+                unsafe { shm_load_u32_acquire(s.view) }
             };
             let counter = read_head();
             let max_units = RING_MAX_CHARS.min(RING_RECORD_STRIDE / 2);
@@ -1465,11 +1518,7 @@ pub mod server {
                         // SAFETY: `s.view` is page-aligned, `base` and `off` are even (`2`-byte
                         // aligned), and `off + 2 <= RING_TOTAL_SIZE <= s.size`.
                         #[allow(clippy::cast_ptr_alignment)]
-                        let raw_u16 = unsafe {
-                            std::sync::atomic::AtomicU16::from_ptr(s.view.add(off).cast::<u16>())
-                                .load(std::sync::atomic::Ordering::Relaxed)
-                        };
-                        let unit = u16::from_le(raw_u16);
+                        let unit = unsafe { shm_load_u16_relaxed(s.view.add(off)) };
                         if unit == 0 {
                             saw_nul = true;
                             break;
@@ -1522,14 +1571,10 @@ pub mod server {
             if s.size < 4 {
                 return None;
             }
-            // SAFETY: `MapViewOfFile` returns a page-aligned view (`>= 4096`) and `4 <= s.size`,
-            // so an aligned `AtomicU32` Acquire load avoids byte-boundary tearing.
+            // SAFETY: `MapViewOfFile` returns a page-aligned view (`>= 4096`) and `4 <= s.size`.
             #[allow(clippy::cast_ptr_alignment)]
-            let raw = unsafe {
-                std::sync::atomic::AtomicU32::from_ptr(s.view.cast::<u32>())
-                    .load(std::sync::atomic::Ordering::Acquire)
-            };
-            Some(u32::from_le(raw))
+            let raw = unsafe { shm_load_u32_acquire(s.view) };
+            Some(raw)
         }
 
         /// Paint `frame` (the class grid, row-major) for `device_type` in place of the game's own
@@ -1784,6 +1829,7 @@ pub mod server {
     /// start. Partial masks must never be reported as native Chroma service.
     fn wear_mask(
         sa: &EveryoneSa,
+        leader_mutex: SendHandle,
         appreg: Option<Arc<MappedSection>>,
         sessinfo: Option<Arc<MappedSection>>,
         keyboard: Option<Arc<MappedSection>>,
@@ -1791,10 +1837,10 @@ pub mod server {
         if !claim_mask_slot() {
             return Err(CreateError::AlreadyServing);
         }
-        let mut held = Vec::new();
-        // Arbitration mutexes: the three fixed + one per interactive user.
+        let mut held = vec![leader_mutex];
+        // Remaining arbitration mutexes (`MASK_MUTEXES[0]` already claimed atomically above) + per-user mutex.
         let user = std::env::var("USERNAME").unwrap_or_default();
-        let mut mutex_names: Vec<String> = MASK_MUTEXES.iter().map(|s| (*s).to_string()).collect();
+        let mut mutex_names: Vec<String> = MASK_MUTEXES.iter().skip(1).map(|s| (*s).to_string()).collect();
         mutex_names.push(format!("{MASK_PERUSER_MUTEX}{user}"));
         for g in &mutex_names {
             let w = wide(&format!("Global\\{g}"));
@@ -1849,6 +1895,10 @@ pub mod server {
         next_fallback_scan: std::time::Instant,
     }
 
+    /// Back off fallback discovery when at least one client is already active (cuts ToolHelp
+    /// snapshot frequency over long uptimes while still catching a second game launching).
+    const ACTIVE_CLIENT_RESCAN_INTERVAL: std::time::Duration = std::time::Duration::from_mins(1);
+
     impl ClientDiscovery {
         fn armed(now: std::time::Instant) -> Self {
             Self { next_fallback_scan: now }
@@ -1858,8 +1908,13 @@ pub mod server {
             transport_hint || now >= self.next_fallback_scan
         }
 
-        fn note_scan(&mut self, now: std::time::Instant) {
-            self.next_fallback_scan = now + IDLE_CLIENT_RESCAN_INTERVAL;
+        fn note_scan(&mut self, now: std::time::Instant, has_active: bool) {
+            self.next_fallback_scan = now
+                + if has_active {
+                    ACTIVE_CLIENT_RESCAN_INTERVAL
+                } else {
+                    IDLE_CLIENT_RESCAN_INTERVAL
+                };
         }
 
         fn rearm(&mut self, now: std::time::Instant) {
@@ -1916,7 +1971,7 @@ pub mod server {
             let now = std::time::Instant::now();
             let transport_hint = activated.is_empty() && client_transport_present();
             if discovery.scan_due(now, transport_hint) {
-                discovery.note_scan(now);
+                discovery.note_scan(now, !activated.is_empty());
                 let found = find_chroma_clients(&stop);
                 if stop.load(Ordering::Acquire) {
                     break;
@@ -1962,8 +2017,7 @@ pub mod server {
         if ap != 0 && ap_size >= 4 {
             let p = ap as *mut u8;
             if ap.is_multiple_of(std::mem::align_of::<u32>()) {
-                std::sync::atomic::AtomicU32::from_ptr(p.cast::<u32>())
-                    .store(0u32, std::sync::atomic::Ordering::Release);
+                shm_store_u32_release(p, 0u32);
             } else {
                 std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                 std::ptr::write_unaligned(p.cast::<u32>(), 0u32);
@@ -1999,28 +2053,27 @@ pub mod server {
                     break;
                 }
                 let prev_pid = if aligned {
-                    u32::from_le(
-                        std::sync::atomic::AtomicU32::from_ptr(p.add(rec + 0x0c).cast::<u32>())
-                            .load(std::sync::atomic::Ordering::Relaxed),
-                    )
+                    shm_load_u32_relaxed(p.add(rec + 0x0c))
                 } else {
                     u32::from_le(std::ptr::read_unaligned(p.add(rec + 0x0c).cast::<u32>()))
                 };
                 if prev_pid != pid && rec + 0x16 <= ap_size {
                     // Clear stale UTF-16 exe-name NUL terminator when a different PID occupies this slot.
-                    std::ptr::write_unaligned(p.add(rec + 0x14).cast::<u16>(), 0u16);
+                    if ap.is_multiple_of(std::mem::align_of::<u16>()) {
+                        shm_store_u16_relaxed(p.add(rec + 0x14), 0u16);
+                    } else {
+                        std::ptr::write_unaligned(p.add(rec + 0x14).cast::<u16>(), 0u16);
+                    }
                 }
                 if aligned {
-                    std::sync::atomic::AtomicU32::from_ptr(p.add(rec + 0x0c).cast::<u32>())
-                        .store(pid.to_le(), std::sync::atomic::Ordering::Relaxed);
+                    shm_store_u32_relaxed(p.add(rec + 0x0c), pid);
                 } else {
                     std::ptr::write_unaligned(p.add(rec + 0x0c).cast::<u32>(), pid.to_le());
                 }
                 written += 1;
             }
             if aligned {
-                std::sync::atomic::AtomicU32::from_ptr(p.cast::<u32>())
-                    .store(written.to_le(), std::sync::atomic::Ordering::Release);
+                shm_store_u32_release(p, written);
             } else {
                 std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                 std::ptr::write_unaligned(p.cast::<u32>(), written.to_le());
@@ -2031,12 +2084,9 @@ pub mod server {
             if sp != 0 && sp_size >= 12 {
                 let s = sp as *mut u8;
                 if sp.is_multiple_of(std::mem::align_of::<u32>()) {
-                    std::sync::atomic::AtomicU32::from_ptr(s.add(4).cast::<u32>())
-                        .store(8u32.to_le(), std::sync::atomic::Ordering::Relaxed);
-                    std::sync::atomic::AtomicU32::from_ptr(s.add(8).cast::<u32>())
-                        .store(sess.to_le(), std::sync::atomic::Ordering::Relaxed);
-                    std::sync::atomic::AtomicU32::from_ptr(s.cast::<u32>())
-                        .store(0u32.to_le(), std::sync::atomic::Ordering::Release);
+                    shm_store_u32_relaxed(s.add(4), 8u32);
+                    shm_store_u32_relaxed(s.add(8), sess);
+                    shm_store_u32_release(s, 0u32);
                 } else {
                     std::ptr::write_unaligned(s.add(4).cast::<u32>(), 8u32.to_le());
                     std::ptr::write_unaligned(s.add(8).cast::<u32>(), sess.to_le());
@@ -2049,7 +2099,7 @@ pub mod server {
 
     #[cfg(test)]
     mod discovery_tests {
-        use super::{ClientDiscovery, IDLE_CLIENT_RESCAN_INTERVAL};
+        use super::{ClientDiscovery, ACTIVE_CLIENT_RESCAN_INTERVAL, IDLE_CLIENT_RESCAN_INTERVAL};
         use std::time::{Duration, Instant};
 
         #[test]
@@ -2067,7 +2117,7 @@ pub mod server {
         fn a_client_object_accelerates_discovery_but_is_not_required() {
             let now = Instant::now();
             let mut discovery = ClientDiscovery::armed(now);
-            discovery.note_scan(now);
+            discovery.note_scan(now, false);
             let before_fallback = now + Duration::from_secs(1);
 
             assert!(!discovery.scan_due(before_fallback, false), "true idle stays cheap");
@@ -2079,13 +2129,22 @@ pub mod server {
                 discovery.scan_due(now + IDLE_CLIENT_RESCAN_INTERVAL, false),
                 "a missed/transient event cannot gate discovery forever"
             );
+            discovery.note_scan(now, true);
+            assert!(
+                !discovery.scan_due(now + IDLE_CLIENT_RESCAN_INTERVAL, false),
+                "active-client backoff skips redundant ToolHelp snapshots"
+            );
+            assert!(
+                discovery.scan_due(now + ACTIVE_CLIENT_RESCAN_INTERVAL, false),
+                "active-client backoff still discovers a second client"
+            );
         }
 
         #[test]
         fn a_dead_activated_client_rearms_discovery() {
             let now = Instant::now();
             let mut discovery = ClientDiscovery::armed(now);
-            discovery.note_scan(now);
+            discovery.note_scan(now, false);
             let relaunched = now + Duration::from_secs(1);
 
             discovery.rearm(relaunched);

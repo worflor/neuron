@@ -124,6 +124,18 @@ thread_local! {
     static LEARN: Cell<bool> = const { Cell::new(false) };
 }
 
+static SHARED_MODEL: std::sync::OnceLock<Arc<Learned>> = std::sync::OnceLock::new();
+
+pub(crate) fn shared_model() -> &'static Arc<Learned> {
+    SHARED_MODEL.get_or_init(|| {
+        let model = Learned::open(&neuron::runroot::run_root().join("models"));
+        for note in model.notes() {
+            eprintln!("neuron: colour model: {note}");
+        }
+        Arc::new(model)
+    })
+}
+
 fn model() -> Option<Arc<Learned>> {
     MODEL.with(|model| {
         model.borrow_mut().get_or_insert_with(|| {
@@ -131,12 +143,8 @@ fn model() -> Option<Arc<Learned>> {
             if cfg!(test) {
                 return None;
             }
-            // a bundle in the run root's models folder, else Luma-T as Neuron ships it
-            let model = Learned::open(&neuron::runroot::run_root().join("models"));
-            for note in model.notes() {
-                eprintln!("neuron: colour model: {note}");
-            }
-            Some(Arc::new(model))
+            // Share one process-wide model instance with the whiteboard (~4.6 MB saved).
+            Some(Arc::clone(shared_model()))
         }).clone()
     })
 }

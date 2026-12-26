@@ -18,7 +18,7 @@
 //! between polls on the one owning thread (no second thread, no write races).
 
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 const MAX_FRAME: usize = 16 << 20; // 16 MiB — obs frames are tiny; this is a hostile-length guard.
@@ -51,6 +51,16 @@ impl WsStream {
     /// (obs-websocket lives at `/`), verifying `HTTP/1.1 101`, `Upgrade: websocket`,
     /// and the RFC 6455 `Sec-WebSocket-Accept` hash derived from our OS-CSPRNG nonce.
     pub fn connect(addr: &str, host: &str, path: &str) -> io::Result<WsStream> {
+        let never_stop = std::sync::atomic::AtomicBool::new(false);
+        Self::connect_interruptible(addr, host, path, &never_stop)
+    }
+
+    pub fn connect_interruptible(
+        addr: &str,
+        host: &str,
+        path: &str,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<WsStream> {
         if !path.starts_with('/')
             || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
             || host.is_empty()
@@ -61,17 +71,11 @@ impl WsStream {
                 "invalid websocket host or path",
             ));
         }
-        // Bound the CONNECT itself, not just the post-connect I/O. `TcpStream::connect` blocks with
-        // no timeout: pointed at an unreachable OBS host (a remote box that's off, a firewall
-        // dropping SYN), it hangs for the OS default (~21s on Windows) — and `obs_run` only rechecks
-        // its stop flag BETWEEN top-level calls, so a hung connect makes ObsConnection's Drop miss
-        // its deadline and leak the thread (caught by the resident-census churn test). A 750ms
-        // connect budget matches the read/write bounds below; a failure just falls into obs_run's
-        // interruptible backoff, which rechecks stop. (Address resolution is done here too — for
-        // OBS's usual IP:port it's instant; a hostname's DNS lookup is a separate rare blocking
-        // point not bounded here.)
-        let sockaddr = addr
-            .to_socket_addrs()?
+        // Bound the CONNECT itself, not just the post-connect I/O. Address resolution uses the
+        // interruptible DNS helper so slow hostnames never wedge ObsConnection::drop.
+        let sockaddr = crate::net::resolve_addrs_interruptible(addr, stop)
+            .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?
+            .into_iter()
             .next()
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "obs address resolved to nothing"))?;
         let mut sock = TcpStream::connect_timeout(&sockaddr, Duration::from_millis(750))?;
@@ -160,7 +164,9 @@ impl WsStream {
                     && v.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
             })
         });
-        let ok = lower.starts_with("http/1.1 101") && upgrade_ok && connection_ok && accept_ok;
+        let status_line = lower.lines().next().unwrap_or("");
+        let status_ok = status_line == "http/1.1 101" || status_line.starts_with("http/1.1 101 ");
+        let ok = status_ok && upgrade_ok && connection_ok && accept_ok;
         if !ok {
             return Err(io::Error::new(
                 ErrorKind::ConnectionRefused,
@@ -229,7 +235,7 @@ impl WsStream {
                 }
                 None => idle,
             };
-            if self.last_read_timeout != Some(wait) {
+            if self.should_update_read_timeout(wait) {
                 self.sock.set_read_timeout(Some(wait))?;
                 self.last_read_timeout = Some(wait);
             }
@@ -269,6 +275,13 @@ impl WsStream {
             // TimedOut instead of hanging poll() indefinitely.
             let frame_deadline = Instant::now() + frame_budget;
             let fin_op = b0[0];
+            if fin_op & 0x70 != 0 {
+                self.reset_partial();
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "RFC 6455 §5.2 forbids non-zero RSV bits without negotiated extensions",
+                ));
+            }
             let fin = fin_op & 0x80 != 0;
             let opcode = fin_op & 0x0f;
             let is_control = (opcode & 0x08) != 0;
@@ -412,6 +425,17 @@ impl WsStream {
         }
     }
 
+    fn should_update_read_timeout(&self, want: Duration) -> bool {
+        const GRANULARITY: Duration = Duration::from_millis(15);
+        match self.last_read_timeout {
+            None => true,
+            Some(prev) => {
+                let diff = prev.abs_diff(want);
+                diff >= GRANULARITY || (want <= GRANULARITY && prev > GRANULARITY)
+            }
+        }
+    }
+
     fn reset_partial(&mut self) {
         self.partial.clear();
         self.fragments_seen = 0;
@@ -427,7 +451,7 @@ impl WsStream {
                     self.msg_deadline = None;
                 return Err(io::Error::new(ErrorKind::TimedOut, "incomplete websocket frame"));
             }
-            if self.last_read_timeout != Some(rem) {
+            if self.should_update_read_timeout(rem) {
                 self.sock.set_read_timeout(Some(rem))?;
                 self.last_read_timeout = Some(rem);
             }
@@ -861,5 +885,12 @@ mod tests {
                 "interleaved opcode {bad_op:#x} after empty first fragment must error"
             );
         }
+    }
+
+    #[test]
+    fn non_zero_rsv_bits_are_rejected() {
+        let (mut ws, mut srv) = ws_pair();
+        srv.write_all(&[0xC1, 0x02, b'o', b'k']).unwrap();
+        assert_eq!(ws.poll(IDLE).unwrap_err().kind(), ErrorKind::InvalidData);
     }
 }

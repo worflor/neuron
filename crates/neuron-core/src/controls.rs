@@ -1681,11 +1681,23 @@ pub fn control_release_seq(
     pid: Option<crate::registry::CanonicalPid>,
 ) -> u64 {
     let r = RELEASE_SEQ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(target_pid) = pid {
+        let exact = r.get(&(Some(target_pid), page, usage)).copied().unwrap_or(0);
+        return match (page, usage) {
+            (0x07, CONTROL_ANY_SHIFT) => exact
+                .max(r.get(&(Some(target_pid), 0x07, 0xE1)).copied().unwrap_or(0))
+                .max(r.get(&(Some(target_pid), 0x07, 0xE5)).copied().unwrap_or(0)),
+            (0x07, CONTROL_ANY_CTRL) => exact
+                .max(r.get(&(Some(target_pid), 0x07, 0xE0)).copied().unwrap_or(0))
+                .max(r.get(&(Some(target_pid), 0x07, 0xE4)).copied().unwrap_or(0)),
+            (0x07, CONTROL_ANY_ALT) => exact
+                .max(r.get(&(Some(target_pid), 0x07, 0xE2)).copied().unwrap_or(0))
+                .max(r.get(&(Some(target_pid), 0x07, 0xE6)).copied().unwrap_or(0)),
+            _ => exact,
+        };
+    }
     r.iter()
-        .filter(|(&(src_pid, rel_page, rel_usage), _)| {
-            (pid.is_none() || pid == src_pid)
-                && usage_matches(page, usage, rel_page, rel_usage)
-        })
+        .filter(|(&(_, rel_page, rel_usage), _)| usage_matches(page, usage, rel_page, rel_usage))
         .map(|(_, &seq)| seq)
         .max()
         .unwrap_or(0)

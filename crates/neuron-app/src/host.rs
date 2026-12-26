@@ -534,6 +534,9 @@ pub fn start_attempted() -> bool {
 /// base layer lands (glue does this); after disabling, likewise — the app's
 /// own stream takes back over.
 pub fn set_enabled(on: bool) -> String {
+    let _shm_lifecycle = SHM_LIFECYCLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut g = guard();
     match (on, g.is_some()) {
         (true, true) => "connections already open".into(),
@@ -565,16 +568,17 @@ pub fn set_enabled(on: bool) -> String {
             }
         }
         (false, true) => {
-            // Drop = join kernel + writers + accept loops + the OBS thread.
-            // Boards keep their last latched frame until the app re-applies
-            // its own stream; the OBS act-verbs go honestly-unavailable.
+            // Drop = join kernel + writers + accept loops + the OBS thread OUTSIDE `HOST` so UI
+            // status queries never block on `MaskGuard::drop` / `WyvrnPump::drop`.
             neuron::obs_hook::clear_sink();
             if let Some(s) = g.as_ref() {
                 if let Some(c) = s.orgb_client.as_ref() {
                     c.begin_stop();
                 }
             }
-            *g = None;
+            let retired = g.take();
+            drop(g);
+            drop(retired);
             "connections closed".into()
         }
     }
@@ -1052,8 +1056,12 @@ struct ChromaShm {
 /// `ShmServer::poll_wyvrn_events`, feeds [`neuron_host::adapters::wyvrn::WyvrnAdapter`], paints
 /// into `HostHandle`, and forwards evaluated Sensa HD haptics to wideband & gamepad sinks.
 #[cfg(windows)]
+static WYVRN_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
 struct WyvrnPump {
     stop: Arc<AtomicBool>,
+    epoch: u64,
     join: Option<thread::JoinHandle<()>>,
 }
 
@@ -1072,6 +1080,7 @@ impl WyvrnPump {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let my_epoch = WYVRN_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let join = crate::worker::spawn_named("neuron-wyvrn", move || {
             // Load vendor HapticFolders first, then merge optional user-local overrides,
             // checking `stop_flag` between directories so teardown never stalls.
@@ -1262,19 +1271,23 @@ impl WyvrnPump {
                 thread::sleep(Duration::from_millis(33));
             }
 
-            // Clean teardown: release arbiter layers and zero any active motors.
+            // Clean teardown: release arbiter layers and zero any active motors only if a newer
+            // pump session has not already taken ownership (prevents a timed-out teardown from
+            // silencing the replacement pump).
             wyvrn_active.store(false, Ordering::Release);
             wyvrn_owner.store(0, Ordering::Release);
             adapter.unload_game(&mut host);
-            for dev in active_wb.drain() {
-                let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
-            }
-            for pad in active_pads.drain() {
-                let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
+            if WYVRN_EPOCH.load(Ordering::Acquire) == my_epoch {
+                for dev in active_wb.drain() {
+                    let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+                }
+                for pad in active_pads.drain() {
+                    let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
+                }
             }
         })
         .ok()?;
-        Some(Self { stop, join: Some(join) })
+        Some(Self { stop, epoch: my_epoch, join: Some(join) })
     }
 }
 
@@ -1283,7 +1296,9 @@ impl Drop for WyvrnPump {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(j) = self.join.take() {
-            if neuron_host::worker::join_bounded(j, Duration::from_millis(500), "neuron-wyvrn").is_none() {
+            if neuron_host::worker::join_bounded(j, Duration::from_millis(500), "neuron-wyvrn").is_none()
+                && WYVRN_EPOCH.load(Ordering::Acquire) == self.epoch
+            {
                 // Fail-safe: if the pump thread timed out (e.g. stalled HID write), stop all motors.
                 neuron::haptics::stop_all();
             }

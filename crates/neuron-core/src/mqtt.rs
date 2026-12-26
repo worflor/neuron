@@ -574,17 +574,25 @@ impl MqttClient {
     }
 
     pub fn publish_qos0(&mut self, topic: &str, payload: &[u8], retain: bool) -> Result<()> {
+        self.ensure_healthy()?;
         let pkt = encode_publish(topic, payload, MqttQos::AtMostOnce, retain, None)?;
-        self.stream.write_all(&pkt)?;
+        if let Err(err) = self.stream.write_all(&pkt) {
+            self.poison();
+            return Err(err.into());
+        }
         Ok(())
     }
 
     /// Acknowledge an inbound QoS 1 `PUBLISH` packet (`§3.4`).
     pub fn puback(&mut self, packet_id: u16) -> Result<()> {
+        self.ensure_healthy()?;
         if packet_id == 0 {
             bail!("mqtt PUBACK packet_id must be non-zero (§2.3.1)");
         }
-        self.stream.write_all(&encode_puback(packet_id))?;
+        if let Err(err) = self.stream.write_all(&encode_puback(packet_id)) {
+            self.poison();
+            return Err(err.into());
+        }
         Ok(())
     }
 

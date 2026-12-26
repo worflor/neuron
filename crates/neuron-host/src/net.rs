@@ -670,7 +670,7 @@ fn parse_http_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, u16> {
     if !host_is_loopback(host.as_deref()) {
         return Err(403);
     }
-    if method == "POST" && content_type.is_some_and(|value| {
+    if matches!(method.as_str(), "POST" | "PUT") && content_type.is_some_and(|value| {
         !value.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/json")
     }) {
         return Err(415);
@@ -902,7 +902,7 @@ fn obs_run(
     while !stop.load(Ordering::Acquire) {
         // "127.0.0.1:4455" -> host header "127.0.0.1".
         let host_hdr = addr.split(':').next().unwrap_or("localhost");
-        if let Ok(ws) = WsStream::connect(addr, host_hdr, "/") {
+        if let Ok(ws) = WsStream::connect_interruptible(addr, host_hdr, "/", stop) {
             backoff = Duration::from_millis(500); // reset on a good connect
             obs_session(ws, password, rx, host, stop, connected);
             connected.store(false, Ordering::Relaxed);
@@ -1326,7 +1326,7 @@ impl Drop for DnsInFlightGuard {
     }
 }
 
-fn resolve_addrs_interruptible(
+pub(crate) fn resolve_addrs_interruptible(
     addr: &str,
     stop: &AtomicBool,
 ) -> std::result::Result<Vec<SocketAddr>, String> {
@@ -1556,6 +1556,7 @@ fn teardown_active(
         // `ar` drops here, stopping its Writer BEFORE undeclaring.
     }
     if let Some(s) = stream {
+        let _ = s.set_write_timeout(Some(Duration::from_millis(150)));
         for (dev_idx, prior_mode, prior_colors, leds) in to_restore {
             let can_restore_colors = prior_colors.len() == leds
                 && !prior_colors.is_empty()

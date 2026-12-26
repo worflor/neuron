@@ -217,8 +217,18 @@ pub fn plan(inputs: &Inputs<'_>) -> std::io::Result<Handoff> {
     let _ = std::fs::remove_file(outcome_path(inputs.work));
     match inputs.platform {
         Platform::WindowsSetup => {
+            let log = log_path(inputs.work);
+            let outcome = outcome_path(inputs.work);
+            for p in [inputs.install_dir, log.as_path(), outcome.as_path()] {
+                if p.to_string_lossy().chars().any(|c| matches!(c, '"' | '\r' | '\n' | '\0')) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Windows installer path contains forbidden quote or control character",
+                    ));
+                }
+            }
             let args = PathBuf::from(format!("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=\"{}\" /LOG=\"{}\" /NEURONOUTCOME=\"{}\"",
-                inputs.install_dir.display(), log_path(inputs.work).display(), outcome_path(inputs.work).display()));
+                inputs.install_dir.display(), log.display(), outcome.display()));
             let restart = if inputs.relaunch {
                 windows_restart(&inputs.install_dir.join("neuron-app.exe"), inputs.install_dir)
             } else { String::new() };

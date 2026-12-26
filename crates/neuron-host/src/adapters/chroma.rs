@@ -107,6 +107,24 @@ pub struct HttpResponse {
     pub body: String,
 }
 
+fn host_with_port(host: Option<&str>, default_port: u16) -> String {
+    let Some(h) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return format!("localhost:{default_port}");
+    };
+    let has_port = if let Some(rest) = h.strip_prefix('[') {
+        rest.split_once(']')
+            .is_some_and(|(_, tail)| tail.starts_with(':') && tail.len() > 1)
+    } else {
+        h.rsplit_once(':')
+            .is_some_and(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if has_port {
+        h.to_string()
+    } else {
+        format!("{h}:{default_port}")
+    }
+}
+
 impl HttpResponse {
     fn json(status: u16, body: serde_json::Value) -> HttpResponse {
         HttpResponse { status, body: body.to_string() }
@@ -287,7 +305,7 @@ impl ChromaServer {
                 "session": id,
                 "uri": format!(
                     "http://{}/razer/chromasdk/sess/{id}",
-                    req.host.as_deref().unwrap_or("localhost:54235")
+                    host_with_port(req.host.as_deref(), 54235)
                 ),
             }),
         )
@@ -1806,6 +1824,15 @@ mod tests {
                 None,
             ]
         );
+    }
+
+    #[test]
+    fn host_with_port_appends_default_port_only_when_missing() {
+        assert_eq!(host_with_port(None, 54235), "localhost:54235");
+        assert_eq!(host_with_port(Some("127.0.0.1"), 54235), "127.0.0.1:54235");
+        assert_eq!(host_with_port(Some("127.0.0.1:54236"), 54235), "127.0.0.1:54236");
+        assert_eq!(host_with_port(Some("[::1]"), 54235), "[::1]:54235");
+        assert_eq!(host_with_port(Some("[::1]:54236"), 54235), "[::1]:54236");
     }
 
     #[test]
