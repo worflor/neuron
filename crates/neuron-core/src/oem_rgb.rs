@@ -931,6 +931,7 @@ pub struct OemKeyboardRgbBackend {
     pub vid: u16,
     pub family: OemRgbFamily,
     transport: Box<dyn crate::transport::Transport>,
+    initialized: std::sync::atomic::AtomicBool,
 }
 
 impl OemKeyboardRgbBackend {
@@ -946,7 +947,17 @@ impl OemKeyboardRgbBackend {
             vid,
             family,
             transport,
+            initialized: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    fn ensure_init_once(&self, init_fn: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        if !self.initialized.load(std::sync::atomic::Ordering::Relaxed) {
+            init_fn()?;
+            self.initialized.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// Push a volatile RAM-only RGB frame using a pre-loaded policy (zero heap allocations
@@ -1021,8 +1032,10 @@ impl OemKeyboardRgbBackend {
                 }
             }
             OemRgbFamily::LenovoSpectrumGen10 => {
-                let dm = encode_legion_gen10_direct_mode(true, 1);
-                self.transport.set_feature(&dm)?;
+                self.ensure_init_once(|| {
+                    let dm = encode_legion_gen10_direct_mode(true, 1);
+                    self.transport.set_feature(&dm)
+                })?;
                 let mut entries = [(0u16, [0u8; 3]); 191];
                 let count = if is_explicit_blackout {
                     191
@@ -1037,8 +1050,16 @@ impl OemKeyboardRgbBackend {
                 self.transport.set_feature(&pkt)?;
             }
             OemRgbFamily::Ite8291PerKey => {
-                let eff = encode_ite8291_set_effect(!is_explicit_blackout, 0x33, 5, 50);
-                self.transport.set_feature(&eff)?;
+                if is_explicit_blackout {
+                    let eff = encode_ite8291_set_effect(false, 0x33, 5, 50);
+                    self.transport.set_feature(&eff)?;
+                    self.initialized.store(false, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.ensure_init_once(|| {
+                        let eff = encode_ite8291_set_effect(true, 0x33, 5, 50);
+                        self.transport.set_feature(&eff)
+                    })?;
+                }
                 for row in 0..6u8 {
                     let sel = encode_ite8291_set_row_index(row);
                     self.transport.set_feature(&sel)?;
@@ -1091,15 +1112,19 @@ impl OemKeyboardRgbBackend {
                 }
             }
             OemRgbFamily::AsusRogMonitor => {
-                let init = encode_asus_monitor_init();
-                self.transport.write_output(&init)?;
+                self.ensure_init_once(|| {
+                    let init = encode_asus_monitor_init();
+                    self.transport.write_output(&init)
+                })?;
                 let leds = resample_zones::<20>(pixels, is_explicit_blackout);
                 let pkt = encode_asus_monitor_direct_rgb(&leds);
                 self.transport.write_output(&pkt)?;
             }
             OemRgbFamily::LianLiSlInf => {
-                let start = encode_lianli_slinf_start(1, 4);
-                self.transport.set_feature(&start)?;
+                self.ensure_init_once(|| {
+                    let start = encode_lianli_slinf_start(1, 4);
+                    self.transport.set_feature(&start)
+                })?;
                 let leds: &[[u8; 3]] = if is_explicit_blackout { &[[0, 0, 0]; 20] } else { pixels };
                 let color_pkt = encode_lianli_slinf_color_frame(0, leds);
                 self.transport.write_output(&color_pkt)?;
@@ -1117,10 +1142,12 @@ impl OemKeyboardRgbBackend {
                 self.transport.write_output(&apply)?;
             }
             OemRgbFamily::LenovoLegion7 => {
-                let mut ram_mode = [0u8; 192];
-                ram_mode[0] = LEGION7_RAM_HOST_PREFIX[0];
-                ram_mode[1] = LEGION7_RAM_HOST_PREFIX[1];
-                self.transport.set_feature(&ram_mode)?;
+                self.ensure_init_once(|| {
+                    let mut ram_mode = [0u8; 192];
+                    ram_mode[0] = LEGION7_RAM_HOST_PREFIX[0];
+                    ram_mode[1] = LEGION7_RAM_HOST_PREFIX[1];
+                    self.transport.set_feature(&ram_mode)
+                })?;
                 let mut entries = [(0u8, [0u8; 3]); 46];
                 let take = if is_explicit_blackout { 46 } else { pixels.len().min(46) };
                 for (i, slot) in entries.iter_mut().take(take).enumerate() {
@@ -1142,8 +1169,10 @@ impl OemKeyboardRgbBackend {
                 }
             }
             OemRgbFamily::AsusAura => {
-                let init = encode_asus_aura_direct_init(true);
-                self.transport.set_feature(&init)?;
+                self.ensure_init_once(|| {
+                    let init = encode_asus_aura_direct_init(true);
+                    self.transport.set_feature(&init)
+                })?;
                 let mean = if is_explicit_blackout {
                     [0, 0, 0]
                 } else {
@@ -1159,6 +1188,9 @@ impl OemKeyboardRgbBackend {
                     if is_explicit_blackout { &[[0, 0, 0]; 108] } else { pixels };
                 for_each_rk_per_key_rgb_packet(src_px, |pkt| self.transport.set_feature(pkt))?;
             }
+        }
+        if is_explicit_blackout {
+            self.initialized.store(false, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
     }
@@ -1337,5 +1369,88 @@ mod tests {
         let pkt2 = p2.unwrap();
         assert_eq!(&pkt2[0..7], &[0x22, 0x11, 0x01, 0x00, 20, 10, 30]);
         assert_eq!(&apply[0..8], &[0x22, 0xA0, 0x01, 0x00, 0x01, 0x00, 0x00, 0x28]);
+    }
+
+    #[test]
+    fn stateful_init_once_and_mock_transport_wire_verification() {
+        use std::sync::{Arc, Mutex};
+        struct WireRecorder {
+            features: Arc<Mutex<Vec<Vec<u8>>>>,
+            outputs: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+        impl crate::transport::Transport for WireRecorder {
+            fn set_feature(&self, data: &[u8]) -> anyhow::Result<()> {
+                self.features.lock().unwrap().push(data.to_vec());
+                Ok(())
+            }
+            fn get_feature(&self, _buf: &mut [u8]) -> anyhow::Result<usize> {
+                Ok(0)
+            }
+            fn write_output(&self, data: &[u8]) -> anyhow::Result<()> {
+                self.outputs.lock().unwrap().push(data.to_vec());
+                Ok(())
+            }
+            fn read_input(&self, _buf: &mut [u8], _timeout_ms: u32) -> anyhow::Result<usize> {
+                Ok(0)
+            }
+        }
+
+        let policy = crate::ambient_workplace::WorkplacePolicy::default();
+
+        // 1. ASUS ROG Monitor: init (0xEC 0x35) emitted ONCE across 3 frames
+        let feats = Arc::new(Mutex::new(Vec::new()));
+        let outs = Arc::new(Mutex::new(Vec::new()));
+        let mon = OemKeyboardRgbBackend::new(
+            Some("PG32UCDM".into()),
+            VID_ASUS_AURA,
+            OemRgbFamily::AsusRogMonitor,
+            Box::new(WireRecorder { features: Arc::clone(&feats), outputs: Arc::clone(&outs) }),
+        );
+        mon.push_rgb_frame_with_policy(&[[255, 0, 0]], &policy).unwrap();
+        mon.push_rgb_frame_with_policy(&[[0, 255, 0]], &policy).unwrap();
+        mon.push_rgb_frame_with_policy(&[[0, 0, 255]], &policy).unwrap();
+        let o = outs.lock().unwrap();
+        // Frame 1: init + direct (2 pkts); Frame 2: direct (1 pkt); Frame 3: direct (1 pkt) = 4 total
+        assert_eq!(o.len(), 4);
+        assert_eq!(o[0][1], 0x35);
+        assert_eq!(o[1][1], 0x40);
+        assert_eq!(o[2][1], 0x40);
+        assert_eq!(o[3][1], 0x40);
+
+        // 2. NZXT Hue 2 blackout zeroes ALL 40 LEDs across BOTH 0x22 0x10 and 0x22 0x11 + 0x22 0xA0
+        let nz_outs = Arc::new(Mutex::new(Vec::new()));
+        let nz = OemKeyboardRgbBackend::new(
+            Some("Kraken Elite".into()),
+            VID_NZXT_HUE2,
+            OemRgbFamily::NzxtHue2,
+            Box::new(WireRecorder {
+                features: Arc::new(Mutex::new(Vec::new())),
+                outputs: Arc::clone(&nz_outs),
+            }),
+        );
+        nz.blackout_with_policy(&policy).unwrap();
+        let no = nz_outs.lock().unwrap();
+        assert_eq!(no.len(), 3);
+        assert_eq!(&no[0][0..2], &[0x22, 0x10]);
+        assert_eq!(&no[1][0..2], &[0x22, 0x11]);
+        assert_eq!(&no[2][0..2], &[0x22, 0xA0]);
+        assert!(no[0][4..64].iter().all(|&b| b == 0));
+        assert!(no[1][4..64].iter().all(|&b| b == 0));
+
+        // 3. LG UltraGear emits 3 x 65B packets all prefixed with explicit 0x00 Report ID
+        let lg_outs = Arc::new(Mutex::new(Vec::new()));
+        let lg = OemKeyboardRgbBackend::new(
+            Some("UltraGear".into()),
+            VID_LG_ULTRAGEAR,
+            OemRgbFamily::LgUltraGear48,
+            Box::new(WireRecorder {
+                features: Arc::new(Mutex::new(Vec::new())),
+                outputs: Arc::clone(&lg_outs),
+            }),
+        );
+        lg.push_rgb_frame_with_policy(&[[10, 20, 30]], &policy).unwrap();
+        let lo = lg_outs.lock().unwrap();
+        assert_eq!(lo.len(), 3);
+        assert!(lo.iter().all(|p| p.len() == 65 && p[0] == 0x00));
     }
 }

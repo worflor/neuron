@@ -121,6 +121,16 @@ pub enum HardwareRgbMatch {
     MsiMysticLightMotherboard,
     /// ASRock Polychrome USB Motherboard (`0x26CE:0x01A2`/`0x01A6`; caution: saves to flash per update).
     AsrockPolychromeMotherboard,
+    /// Corsair HXi / RMi Digital PSU PMBus-over-HID (`0x1B1C:0x1C03..=0x1C27`).
+    CorsairDigitalPsu,
+    /// USB-IF HID Power Device / UPS (`UsagePage 0x84`/`0x85`; read-only telemetry only!).
+    HidUpsPowerDevice,
+    /// FNIRSI FNB58 USB-C PD power meter (`0x2E3C:0x5558`, HID Interface 3).
+    FnirsiFnb58Meter,
+    /// Razer Audio Mixer (`0x1532:0x053E`, 64B Report ID `0x07` + fader unlock `0x0F/0x15`).
+    RazerAudioMixer,
+    /// Creative Sound BlasterX G6 / Katana (`0x041E:0x3256`/`0x3247`, `CTSPP 0x5A`).
+    CreativeSoundBlasterX,
 }
 
 /// Parsed SMBIOS Type 0/1/2 (BIOS, System, Baseboard) vendor/product identity.
@@ -177,7 +187,10 @@ pub fn classify_hid_collection(
     if fp.vid == 0x0CF2 && fp.pid == 0x5130 {
         return Some(HardwareRgbMatch::AcerEneK5130I2c);
     }
-    // Tier 0c: Razer Blade & Chroma 90-byte control collection.
+    // Tier 0c: Razer Audio Mixer (`0x053E`, 64B) vs Razer Blade/Chroma 90-byte control collection.
+    if fp.vid == 0x1532 && fp.pid == 0x053E && fp.feature_report_len == 64 {
+        return Some(HardwareRgbMatch::RazerAudioMixer);
+    }
     if fp.vid == 0x1532 && (fp.feature_report_len == 90 || fp.feature_report_len == 91) {
         return Some(HardwareRgbMatch::RazerChroma);
     }
@@ -296,6 +309,24 @@ pub fn classify_hid_collection(
     }
     if fp.vid == 0x26CE && matches!(fp.pid, 0x01A2 | 0x01A6) {
         return Some(HardwareRgbMatch::AsrockPolychromeMotherboard);
+    }
+    // Wave 6 power, telemetry, and studio/audio hardware.
+    if fp.vid == 0x1B1C
+        && matches!(
+            fp.pid,
+            0x1C03..=0x1C0D | 0x1C1E | 0x1C1F | 0x1C23 | 0x1C27
+        )
+    {
+        return Some(HardwareRgbMatch::CorsairDigitalPsu);
+    }
+    if fp.usage_page == 0x0084 || fp.usage_page == 0x0085 {
+        return Some(HardwareRgbMatch::HidUpsPowerDevice);
+    }
+    if fp.vid == 0x2E3C && fp.pid == 0x5558 {
+        return Some(HardwareRgbMatch::FnirsiFnb58Meter);
+    }
+    if fp.vid == 0x041E && matches!(fp.pid, 0x3247 | 0x3256) && fp.usage_page == 0xFF00 {
+        return Some(HardwareRgbMatch::CreativeSoundBlasterX);
     }
     // Tier 0i: Gaming handhelds.
     if fp.vid == 0x0DB0 && matches!(fp.pid, 0x1901..=0x1904) {
@@ -1489,6 +1520,215 @@ pub fn encode_gigabyte_fusion2_direct_frame(
     pkt
 }
 
+// ============================================================================
+// 10. Wave 6: PMBus-over-HID PSUs, UPS Safety, Ambient LAN, Standing Desks & Studio
+// ============================================================================
+
+/// Decode PMBus / SMBus 16-bit LINEAR11 floating-point (`exp` = 5-bit signed `[15:11]`,
+/// `mant` = 11-bit signed `[10:0]`), computing `mant * scale * 2^exp` with exact sign extension
+/// (matching the Dec 2026 Linux `corsair-psu.c` UB-free fix).
+#[must_use]
+pub const fn decode_pmbus_linear11(raw: u16, scale: i64) -> i64 {
+    let exp = ((raw as i16) >> 11) as i32;
+    let mant = (((raw & 0x07FF) << 5) as i16 >> 5) as i64;
+    let scaled = mant.saturating_mul(scale);
+    if exp >= 0 {
+        scaled.saturating_mul(1i64 << (exp as u32))
+    } else {
+        scaled >> ((-exp) as u32)
+    }
+}
+
+/// Encode Corsair HXi / RMi Digital PSU (`0x1B1C:0x1C03..=0x1C27`) 64-byte `PSU_CMD_INIT` (`0xFE`).
+/// Note swapped byte order `[0xFE, 0x03, 0x00, ...]` required on probe and post-resume.
+#[must_use]
+pub const fn encode_corsair_psu_init() -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    pkt[0] = 0xFE;
+    pkt[1] = 0x03;
+    pkt
+}
+
+/// Encode Corsair PSU `PSU_CMD_SELECT_RAIL` (`0x00`: `0` = +12V, `1` = +5V, `2` = +3.3V).
+#[must_use]
+pub const fn encode_corsair_psu_select_rail(rail_0_to_2: u8) -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    pkt[0] = 0x02;
+    pkt[1] = 0x00;
+    pkt[2] = if rail_0_to_2 > 2 { 2 } else { rail_0_to_2 };
+    pkt
+}
+
+/// Encode a read-only Corsair PSU PMBus query (`0x8B` rail V, `0x8C` rail A, `0x96` rail W,
+/// `0xEE` total W, `0x8D`/`0x8E` VRM/case temp, `0x90` fan RPM).
+#[must_use]
+pub const fn encode_corsair_psu_read(cmd: u8) -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    pkt[0] = 0x03;
+    pkt[1] = cmd;
+    pkt
+}
+
+/// Verify whether a 32-bit USB-IF HID Power Device / UPS usage is safe for read-only telemetry
+/// (blocks power-cut / shutdown / reboot trigger usages: `0x00840056` DelayBeforeStartup,
+/// `0x00840057` DelayBeforeShutdown, `0xFF86007C` APCDelayBeforeReboot, `0xFF86007D` APCDelayBeforeShutdown).
+#[must_use]
+pub const fn is_ups_hid_usage_read_only_safe(full_usage: u32) -> bool {
+    !matches!(
+        full_usage,
+        0x0084_0056 | 0x0084_0057 | 0xFF86_007C | 0xFF86_007D
+    )
+}
+
+/// Decoded live USB-C PD power meter sample (ChargerLAB POWER-Z KM003C `0x5FC9:0x0063`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerMeterSample {
+    pub vbus_mv: u32,
+    pub ibus_ma: i32,
+    pub temp_mc: i32,
+}
+
+/// Decode a 48+ byte ChargerLAB POWER-Z KM003C USB Bulk ADC response (`powerz.c` layout).
+#[must_use]
+pub fn decode_km003c_adc_packet(pkt: &[u8]) -> Option<PowerMeterSample> {
+    if pkt.len() < 44 {
+        return None;
+    }
+    let v_raw = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+    let i_raw = i32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
+    let temp_mc = i32::from(pkt[33]) * 2000 + (i32::from(pkt[32]) * 1000) / 128;
+    Some(PowerMeterSample {
+        vbus_mv: v_raw / 1000,
+        ibus_ma: i_raw / 1000,
+        temp_mc,
+    })
+}
+
+/// Encode a zero-cloud Nanoleaf External Control v2 UDP packet (port `60222`, Big-Endian):
+/// `u16be nPanels` + repeated `(panelId u16be, R, G, B, W=0, transition_100ms u16be)`.
+#[must_use]
+pub fn encode_nanoleaf_v2_udp(panels: &[(u16, [u8; 3], u16)]) -> Vec<u8> {
+    let count = panels.len().min(u16::MAX as usize);
+    let mut out = Vec::with_capacity(2 + count * 8);
+    out.extend_from_slice(&(count as u16).to_be_bytes());
+    for &(panel_id, [r, g, b], transition_100ms) in panels.iter().take(count) {
+        out.extend_from_slice(&panel_id.to_be_bytes());
+        out.push(r);
+        out.push(g);
+        out.push(b);
+        out.push(0); // W ignored by firmware
+        out.extend_from_slice(&transition_100ms.to_be_bytes());
+    }
+    out
+}
+
+/// Encode a 52-byte Philips Hue Entertainment API v2 (`HueStream` v2.0, DTLS port `2100`) header.
+#[must_use]
+pub fn encode_hue_stream_v2_header(area_uuid_36: &[u8; 36], seq: u8, xy_mode: bool) -> [u8; 52] {
+    let mut hdr = [0u8; 52];
+    hdr[0..9].copy_from_slice(b"HueStream");
+    hdr[9] = 0x02;
+    hdr[10] = 0x00;
+    hdr[11] = seq;
+    hdr[14] = u8::from(xy_mode);
+    hdr[16..52].copy_from_slice(area_uuid_36);
+    hdr
+}
+
+/// Encode one 7-byte Philips Hue Entertainment v2 channel entry (`id u8` + `R, G, B` expanded to `u16be`).
+#[must_use]
+pub const fn encode_hue_stream_v2_channel(channel_id: u8, rgb: [u8; 3]) -> [u8; 7] {
+    let r = ((rgb[0] as u16) << 8) | (rgb[0] as u16);
+    let g = ((rgb[1] as u16) << 8) | (rgb[1] as u16);
+    let b = ((rgb[2] as u16) << 8) | (rgb[2] as u16);
+    [
+        channel_id,
+        (r >> 8) as u8,
+        (r & 0xFF) as u8,
+        (g >> 8) as u8,
+        (g & 0xFF) as u8,
+        (b >> 8) as u8,
+        (b & 0xFF) as u8,
+    ]
+}
+
+/// Encode one Twinkly Local UDP Real-Time v3 fragment (port `7777`, max 300 RGB LEDs = 900B payload).
+#[must_use]
+pub fn encode_twinkly_v3_fragment(token_8: &[u8; 8], frag_idx: u8, leds: &[[u8; 3]]) -> Vec<u8> {
+    let take = leds.len().min(300);
+    let mut out = Vec::with_capacity(12 + take * 3);
+    out.push(0x03);
+    out.extend_from_slice(token_8);
+    out.push(0x00);
+    out.push(0x00);
+    out.push(frag_idx);
+    for &[r, g, b] in leds.iter().take(take) {
+        out.push(r);
+        out.push(g);
+        out.push(b);
+    }
+    out
+}
+
+/// Decode a Jiecang / UPLIFT / Jarvis standing-desk height report frame
+/// (`0xF2 0xF2 0x01 0x03 <height u16be> <flags> <sum mod 256> 0x7E`), verifying checksum & framing.
+#[must_use]
+pub fn decode_jiecang_desk_height(frame: &[u8]) -> Option<u16> {
+    if frame.len() < 9 || frame[0] != 0xF2 || frame[1] != 0xF2 || frame[2] != 0x01 || frame[3] != 0x03 || frame[8] != 0x7E {
+        return None;
+    }
+    let expected = wire_checksum::sum_u8(&frame[2..7]);
+    if frame[7] != expected {
+        return None;
+    }
+    Some(u16::from_be_bytes([frame[4], frame[5]]))
+}
+
+/// Encode Razer Audio Mixer (`0x1532:0x053E`) mandatory 64-byte fader-reporting unlock packet
+/// (`07 00 1F 00 00 00 02 0F 15 00 01`, byte `62 = 0x00` per hardware protocol).
+#[must_use]
+pub const fn encode_razer_mixer_fader_unlock() -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    pkt[0] = 0x07;
+    pkt[2] = 0x1F;
+    pkt[6] = 0x02;
+    pkt[7] = 0x0F;
+    pkt[8] = 0x15;
+    pkt[10] = 0x01;
+    pkt
+}
+
+/// Encode Loupedeck Live / CT / Razer Stream Controller pseudo-WS `SET_COLOR` (`0x02`) frame.
+/// Rejects `tx_id == 0` (device firmware silently ignores transaction ID 0).
+#[must_use]
+pub const fn encode_loupedeck_set_color(tx_id: u8, btn_id: u8, rgb: [u8; 3]) -> Option<[u8; 13]> {
+    if tx_id == 0 {
+        return None;
+    }
+    // Outer 6B WS frame (`0x82, 0x80+7, 0,0,0,0`) + inner 3B (`7, 0x02, tx_id`) + 4B (`btn, R, G, B`)
+    Some([0x82, 0x87, 0, 0, 0, 0, 0x07, 0x02, tx_id, btn_id, rgb[0], rgb[1], rgb[2]])
+}
+
+/// Encode Creative Sound BlasterX G6 (`0x041E:0x3256`) `CTSPP 0x5A 0x3A` static RGB report
+/// with explicit leading `0x00` Report ID (`65B`, wire order **`A, B, G, R`**).
+#[must_use]
+pub const fn encode_creative_g6_static_rgb(rgb: [u8; 3], alpha: u8) -> [u8; 65] {
+    let mut pkt = [0u8; 65];
+    pkt[0] = 0x00; // Unnumbered Report ID for hidapi/hidraw
+    pkt[1] = 0x5A;
+    pkt[2] = 0x3A;
+    pkt[3] = 0x09;
+    pkt[4] = 0x0A;
+    pkt[6] = 0x03;
+    pkt[7] = 0x01;
+    pkt[8] = 0x01;
+    pkt[9] = alpha;
+    pkt[10] = rgb[2]; // B
+    pkt[11] = rgb[1]; // G
+    pkt[12] = rgb[0]; // R
+    pkt
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1837,5 +2077,56 @@ mod tests {
         assert_eq!(&gb_en[0..3], &[0xCC, 0x32, 0x03]);
         let gb_mb = encode_gigabyte_fusion2_direct_frame(0x58, 19, &[[10, 20, 30]], ColorOrder::Grb);
         assert_eq!(&gb_mb[0..8], &[0xCC, 0x58, 57, 0, 3, 20, 10, 30]);
+    }
+
+    #[test]
+    fn wave6_pmbus_linear11_ups_guard_ambient_desk_and_studio_codecs() {
+        // PMBus LINEAR11: exp = -2 (0b11110 = 0x1E -> 0xF000), mant = 48 (12.0V * 1000 = 12000 mV)
+        let raw_12v = (0x1Eu16 << 11) | 48u16;
+        assert_eq!(decode_pmbus_linear11(raw_12v, 1000), 12_000);
+        // Negative mantissa (-1 with exp = 0 -> 0x07FF) must sign-extend to -1000, NOT +2047000
+        assert_eq!(decode_pmbus_linear11(0x07FF, 1000), -1000);
+        assert_eq!(&encode_corsair_psu_init()[0..2], &[0xFE, 0x03]);
+        assert_eq!(&encode_corsair_psu_select_rail(0)[0..3], &[0x02, 0x00, 0x00]);
+
+        // UPS power-cut register safety guard
+        assert!(is_ups_hid_usage_read_only_safe(0x0085_0066)); // RemainingCapacity
+        assert!(!is_ups_hid_usage_read_only_safe(0x0084_0056)); // DelayBeforeStartup
+        assert!(!is_ups_hid_usage_read_only_safe(0x0084_0057)); // DelayBeforeShutdown
+        assert!(!is_ups_hid_usage_read_only_safe(0xFF86_007C)); // APCDelayBeforeReboot
+
+        // KM003C ADC decode (20.0V = 20_000_000 uV, 3.25A = 3_250_000 uA)
+        let mut km = [0u8; 48];
+        km[8..12].copy_from_slice(&20_000_000u32.to_le_bytes());
+        km[12..16].copy_from_slice(&3_250_000i32.to_le_bytes());
+        km[32] = 64; // 0.5 C
+        km[33] = 15; // 30.0 C -> 30500 mC
+        let sample = decode_km003c_adc_packet(&km).unwrap();
+        assert_eq!(sample.vbus_mv, 20_000);
+        assert_eq!(sample.ibus_ma, 3_250);
+        assert_eq!(sample.temp_mc, 30_500);
+
+        // Nanoleaf v2 UDP + HueStream v2 + Twinkly v3 + Jiecang desk height
+        let nl = encode_nanoleaf_v2_udp(&[(42, [255, 128, 0], 1)]);
+        assert_eq!(nl, vec![0, 1, 0, 42, 255, 128, 0, 0, 0, 1]);
+        let hue_hdr = encode_hue_stream_v2_header(b"6eaf3b98-418d-48f3-89e4-a374cf9ef290", 7, false);
+        assert_eq!(&hue_hdr[0..12], b"HueStream ");
+        assert_eq!(encode_hue_stream_v2_channel(3, [0xFF, 0x00, 0x80]), [3, 0xFF, 0xFF, 0, 0, 0x80, 0x80]);
+        let tw = encode_twinkly_v3_fragment(&[1, 2, 3, 4, 5, 6, 7, 8], 0, &[[10, 20, 30]]);
+        assert_eq!(tw, vec![0x03, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 10, 20, 30]);
+
+        // Jiecang standing desk height 1120 mm (0x0460), flags 0x07
+        let chk = wire_checksum::sum_u8(&[0x01, 0x03, 0x04, 0x60, 0x07]);
+        assert_eq!(decode_jiecang_desk_height(&[0xF2, 0xF2, 0x01, 0x03, 0x04, 0x60, 0x07, chk, 0x7E]), Some(1120));
+        assert_eq!(decode_jiecang_desk_height(&[0xF2, 0xF2, 0x01, 0x03, 0x04, 0x60, 0x07, chk ^ 1, 0x7E]), None);
+
+        // Razer Audio Mixer fader unlock + Loupedeck tx_id!=0 + Creative G6 ABGR
+        let rm = encode_razer_mixer_fader_unlock();
+        assert_eq!(&rm[0..11], &[0x07, 0, 0x1F, 0, 0, 0, 0x02, 0x0F, 0x15, 0, 0x01]);
+        assert_eq!(rm[62], 0x00);
+        assert!(encode_loupedeck_set_color(0, 0x07, [1, 2, 3]).is_none());
+        assert_eq!(encode_loupedeck_set_color(1, 0x07, [1, 2, 3]).unwrap()[9..13], [0x07, 1, 2, 3]);
+        let g6 = encode_creative_g6_static_rgb([10, 20, 30], 0xFF);
+        assert_eq!(&g6[0..13], &[0x00, 0x5A, 0x3A, 0x09, 0x0A, 0, 0x03, 0x01, 0x01, 0xFF, 30, 20, 10]);
     }
 }
