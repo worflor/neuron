@@ -113,6 +113,14 @@ pub enum HardwareRgbMatch {
     ZsaOryxRawHid,
     /// Wooting ARM Hall-Effect keyboard (`0x31E3`, `UsagePage 0xFF55`).
     WootingArmKeyboard,
+    /// ASUS Aura USB Motherboard (`0x0B05:0x18F3`/`0x1939`/`0x19AF`/`0x1AA6`/`0x1BED`, `0xEC` 65B).
+    AsusAuraMotherboard,
+    /// Gigabyte RGB Fusion 2.0 USB Motherboard (`0x048D:0x8297`/`0x8950`/`0x5702`/`0x5711`, `0xCC` 64B).
+    GigabyteRgbFusion2Motherboard,
+    /// MSI Mystic Light USB Motherboard (`0x1462:0x7B00..=0x7EFF` or `0x0DB0:0x0076`, `0x52`/`0x51`).
+    MsiMysticLightMotherboard,
+    /// ASRock Polychrome USB Motherboard (`0x26CE:0x01A2`/`0x01A6`; caution: saves to flash per update).
+    AsrockPolychromeMotherboard,
 }
 
 /// Parsed SMBIOS Type 0/1/2 (BIOS, System, Baseboard) vendor/product identity.
@@ -130,14 +138,17 @@ impl SmbiosIdentity {
     /// required before touching generic SigmaMicro `1C4F:0002` HID endpoints.
     #[must_use]
     pub fn is_ayaneo(&self) -> bool {
-        let sm = self.sys_manufacturer.to_ascii_uppercase();
-        let sp = self.sys_product.to_ascii_uppercase();
-        let bm = self.board_manufacturer.to_ascii_uppercase();
-        sm.contains("AYANEO")
-            || sm == "AYA"
-            || sp.contains("AYANEO")
-            || bm.contains("AYANEO")
-            || bm == "AYA"
+        fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+            haystack
+                .as_bytes()
+                .windows(needle.len())
+                .any(|w| w.eq_ignore_ascii_case(needle))
+        }
+        contains_ascii_ci(&self.sys_manufacturer, b"AYANEO")
+            || self.sys_manufacturer.eq_ignore_ascii_case("AYA")
+            || contains_ascii_ci(&self.sys_product, b"AYANEO")
+            || contains_ascii_ci(&self.board_manufacturer, b"AYANEO")
+            || self.board_manufacturer.eq_ignore_ascii_case("AYA")
     }
 
     /// True if all parsed identity fields are empty.
@@ -184,6 +195,9 @@ pub fn classify_hid_collection(
         {
             return Some(HardwareRgbMatch::AsusRogMonitor);
         }
+        if matches!(fp.pid, 0x18F3 | 0x1939 | 0x19AF | 0x1AA6 | 0x1BED) {
+            return Some(HardwareRgbMatch::AsusAuraMotherboard);
+        }
         if fp.usage_page == 0xFF31 {
             return Some(HardwareRgbMatch::AsusAuraNKey);
         }
@@ -192,6 +206,9 @@ pub fn classify_hid_collection(
     if fp.vid == 0x048D {
         if fp.pid == 0x8295 && fp.usage_page == 0xFF89 {
             return Some(HardwareRgbMatch::GigabyteAorusMonitor);
+        }
+        if matches!(fp.pid, 0x8297 | 0x8950 | 0x5702 | 0x5711) && fp.usage_page == 0xFF89 {
+            return Some(HardwareRgbMatch::GigabyteRgbFusion2Motherboard);
         }
         if fp.pid == 0x8910 {
             return Some(HardwareRgbMatch::Ite8910Clevo);
@@ -271,6 +288,14 @@ pub fn classify_hid_collection(
     }
     if fp.vid == 0x31E3 && fp.usage_page == 0xFF55 {
         return Some(HardwareRgbMatch::WootingArmKeyboard);
+    }
+    if (fp.vid == 0x1462 && matches!(fp.pid, 0x7B00..=0x7EFF))
+        || (fp.vid == 0x0DB0 && fp.pid == 0x0076)
+    {
+        return Some(HardwareRgbMatch::MsiMysticLightMotherboard);
+    }
+    if fp.vid == 0x26CE && matches!(fp.pid, 0x01A2 | 0x01A6) {
+        return Some(HardwareRgbMatch::AsrockPolychromeMotherboard);
     }
     // Tier 0i: Gaming handhelds.
     if fp.vid == 0x0DB0 && matches!(fp.pid, 0x1901..=0x1904) {
@@ -506,15 +531,35 @@ impl WdgRecord {
         )
     }
 
-    /// Match against known motherboard lighting & BMOF WMI GUIDs.
+    /// Match against known motherboard lighting & BMOF WMI GUIDs (zero heap allocation).
     #[must_use]
-    pub fn known_guid(&self) -> Option<KnownWmiGuid> {
-        match self.guid_string().as_str() {
-            "05901221-D566-11D1-B2F0-00A0C9062910" => Some(KnownWmiGuid::BmofMetadata),
-            "7A4DDFE7-5B5D-40B4-8595-4408E0CC7F56" => Some(KnownWmiGuid::AcerGamingRgb),
-            "61EF69EA-865C-4BC3-A502-A0DEBA0CB531" => Some(KnownWmiGuid::AcerWmidGuid3),
-            "ABBC0F6D-8EA1-11D1-00A0-C90629100000" => Some(KnownWmiGuid::ClevoWmbb),
-            "887B54E3-DDDC-4B2C-8B88-68A26A8835D0" => Some(KnownWmiGuid::LenovoGamezone),
+    pub const fn known_guid(&self) -> Option<KnownWmiGuid> {
+        const GUID_BMOF: [u8; 16] = [
+            0x21, 0x12, 0x90, 0x05, 0x66, 0xD5, 0xD1, 0x11, 0xB2, 0xF0, 0x00, 0xA0, 0xC9, 0x06,
+            0x29, 0x10,
+        ];
+        const GUID_ACER_RGB: [u8; 16] = [
+            0xE7, 0xDF, 0x4D, 0x7A, 0x5D, 0x5B, 0xB4, 0x40, 0x85, 0x95, 0x44, 0x08, 0xE0, 0xCC,
+            0x7F, 0x56,
+        ];
+        const GUID_ACER_WMID3: [u8; 16] = [
+            0xEA, 0x69, 0xEF, 0x61, 0x5C, 0x86, 0xC3, 0x4B, 0xA5, 0x02, 0xA0, 0xDE, 0xBA, 0x0C,
+            0xB5, 0x31,
+        ];
+        const GUID_CLEVO_WMBB: [u8; 16] = [
+            0x6D, 0x0F, 0xBC, 0xAB, 0xA1, 0x8E, 0xD1, 0x11, 0x00, 0xA0, 0xC9, 0x06, 0x29, 0x10,
+            0x00, 0x00,
+        ];
+        const GUID_LENOVO_GZ: [u8; 16] = [
+            0xE3, 0x54, 0x7B, 0x88, 0xDC, 0xDD, 0x2C, 0x4B, 0x8B, 0x88, 0x68, 0xA2, 0x6A, 0x88,
+            0x35, 0xD0,
+        ];
+        match self.guid {
+            GUID_BMOF => Some(KnownWmiGuid::BmofMetadata),
+            GUID_ACER_RGB => Some(KnownWmiGuid::AcerGamingRgb),
+            GUID_ACER_WMID3 => Some(KnownWmiGuid::AcerWmidGuid3),
+            GUID_CLEVO_WMBB => Some(KnownWmiGuid::ClevoWmbb),
+            GUID_LENOVO_GZ => Some(KnownWmiGuid::LenovoGamezone),
             _ => None,
         }
     }
@@ -566,6 +611,8 @@ pub fn has_bmof_magic(buf: &[u8]) -> bool {
 pub enum SmbusSafetyHazard {
     /// `0x00` is the SMBus General Call broadcast address.
     GeneralCallAddress,
+    /// `0x48..=0x4F` on host PCH SMBus are DDR5 DIMM PMICs (voltage regulators) — never probe on host SMBus!
+    Ddr5PmicRange,
     /// `0x50..=0x57` are DDR4/DDR5 DIMM SPD EEPROMs — malformed writes corrupt XMP/EXPO CRCs.
     SpdEepromRange,
     /// `0x68` is known to brick Gigabyte Aorus Z390 motherboards when dumped/probed.
@@ -590,6 +637,15 @@ pub const fn is_smbus_address_safe_to_probe(addr_7bit: u8) -> Result<(), SmbusSa
         return Err(SmbusSafetyHazard::ReservedAddress);
     }
     Ok(())
+}
+
+/// Stricter Host PCH SMBus guard: additionally blocks `0x48..=0x4F` (DDR5 DIMM PMIC voltage
+/// regulators on host SMBus, which must never be probed; GPU onboard I2C may still use `0x49`).
+pub const fn is_host_smbus_address_safe_to_probe(addr_7bit: u8) -> Result<(), SmbusSafetyHazard> {
+    if addr_7bit >= 0x48 && addr_7bit <= 0x4F {
+        return Err(SmbusSafetyHazard::Ddr5PmicRange);
+    }
+    is_smbus_address_safe_to_probe(addr_7bit)
 }
 
 // ============================================================================
@@ -844,9 +900,12 @@ pub fn build_razer_90b_packet(tx_id: u8, cmd_class: u8, cmd_id: u8, args: &[u8])
 /// Call for `row = 0..6` (retrying on `RAZER_CMD_BUSY = 0x01`), then follow with
 /// [`encode_razer_blade_activate_custom_frame`].
 #[must_use]
-pub fn encode_razer_blade_custom_row(tx_id: u8, row: u8, cols: &[[u8; 3]]) -> [u8; 90] {
+pub fn encode_razer_blade_custom_row(tx_id: u8, row: u8, cols: &[[u8; 3]]) -> Option<[u8; 90]> {
+    if cols.is_empty() {
+        return None;
+    }
     let take = cols.len().min(25);
-    let end_col = take.saturating_sub(1) as u8;
+    let end_col = (take - 1) as u8;
     let mut args = [0u8; 80];
     args[0] = 0xFF;
     args[1] = row;
@@ -858,7 +917,7 @@ pub fn encode_razer_blade_custom_row(tx_id: u8, row: u8, cols: &[[u8; 3]]) -> [u
         args[off + 1] = g;
         args[off + 2] = b;
     }
-    build_razer_90b_packet(tx_id, 0x03, 0x0B, &args[..4 + take * 3])
+    Some(build_razer_90b_packet(tx_id, 0x03, 0x0B, &args[..4 + take * 3]))
 }
 
 /// Activate the volatile (`NOSTORE`) Razer Blade custom frame (`class = 0x03`, `cmd = 0x0A`, `[0x05, 0x00]`).
@@ -1220,7 +1279,8 @@ pub fn encode_deepcool_lq_display(
     pkt[1..7].copy_from_slice(&[0x68, 0x01, 0x08, 0x0C, 0x01, 0x02]);
     pkt[7..9].copy_from_slice(&watts.to_be_bytes());
     pkt[9] = u8::from(fahrenheit);
-    pkt[10..14].copy_from_slice(&temp.to_be_bytes());
+    let safe_temp = if temp.is_finite() { temp } else { 0.0 };
+    pkt[10..14].copy_from_slice(&safe_temp.to_be_bytes());
     pkt[14] = cpu_load_pct.min(100);
     pkt[15..17].copy_from_slice(&mhz.to_be_bytes());
     let mut sum = 0u8;
@@ -1302,6 +1362,131 @@ pub fn encode_dygma_focus_led_all(rgb: [u8; 3]) -> String {
 #[must_use]
 pub fn encode_dygma_focus_layer_activate(layer: u8) -> String {
     format!("layer.activate {layer}\n")
+}
+
+// ============================================================================
+// 9. Emergent Universal Wire Algebra & Desktop Motherboard USB-HID Codecs
+// ============================================================================
+
+/// Hardware wire color-channel permutation shared across 35+ silicon families.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorOrder {
+    /// Standard `R, G, B` (ASUS `0x5D`/`0xEC`, Lenovo, Alienware, Razer, LG UltraGear).
+    Rgb,
+    /// `G, R, B` (WS2812B native, NZXT Hue 2 / Kraken, ASRock Polychrome default).
+    Grb,
+    /// `R, B, G` (Lian Li SL-Infinity `0xE0`, legacy ASUS `0xFFA0` monitors).
+    Rbg,
+    /// `B, G, R` (Gigabyte `0x00RRGGBB` LE, planar `IT8291E` rows).
+    Bgr,
+}
+
+impl ColorOrder {
+    /// Permute canonical `[R, G, B]` into hardware wire byte order without heap allocation.
+    #[must_use]
+    pub const fn pack(self, rgb: [u8; 3]) -> [u8; 3] {
+        match self {
+            Self::Rgb => [rgb[0], rgb[1], rgb[2]],
+            Self::Grb => [rgb[1], rgb[0], rgb[2]],
+            Self::Rbg => [rgb[0], rgb[2], rgb[1]],
+            Self::Bgr => [rgb[2], rgb[1], rgb[0]],
+        }
+    }
+}
+
+/// Zero-allocation wire checksum primitives unifying Razer, Alienware, DeepCool, and EVision.
+pub mod wire_checksum {
+    /// XOR over `bytes` starting from `seed` (`0x00` for Razer 90B; `0x6E` for Alienware DDC-over-HID).
+    #[must_use]
+    pub fn xor_seeded(seed: u8, bytes: &[u8]) -> u8 {
+        bytes.iter().fold(seed, |acc, &b| acc ^ b)
+    }
+
+    /// Wrapping `u8` additive sum (`mod 256`, used by DeepCool LQ display frames).
+    #[must_use]
+    pub fn sum_u8(bytes: &[u8]) -> u8 {
+        bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b))
+    }
+
+    /// Wrapping `u16` additive sum (stored LE, used by EVision/Redragon/ATK `0x04` frames).
+    #[must_use]
+    pub fn sum_u16_le(bytes: &[u8]) -> [u8; 2] {
+        let sum = bytes
+            .iter()
+            .fold(0u16, |acc, &b| acc.wrapping_add(u16::from(b)));
+        sum.to_le_bytes()
+    }
+}
+
+/// Encode ASUS Aura USB Motherboard (`0x0B05:0x18F3`/`0x1939`/`0x19AF`/`0x1AA6`/`0x1BED`)
+/// 65-byte `0xEC 0x40` direct RGB frame (exact same `0xEC` silicon lineage as ASUS ROG Swift OLED!).
+/// Supports >255 LEDs via the `0x10` 8-bit overflow flag and latches on `apply = true` (`0x80`).
+#[must_use]
+pub fn encode_asus_aura_mobo_direct_frame(
+    direct_channel: u8,
+    led_offset: u16,
+    leds: &[[u8; 3]],
+    apply: bool,
+) -> [u8; 65] {
+    let mut pkt = [0u8; 65];
+    let count = leds.len().min(20);
+    let mut cmd = direct_channel & 0x0F;
+    if apply {
+        cmd |= 0x80;
+    }
+    if led_offset > 255 {
+        cmd |= 0x10;
+    }
+    pkt[0] = 0xEC;
+    pkt[1] = 0x40;
+    pkt[2] = cmd;
+    pkt[3] = (led_offset & 0xFF) as u8;
+    pkt[4] = count as u8;
+    for (i, &[r, g, b]) in leds.iter().take(count).enumerate() {
+        let off = 5 + i * 3;
+        pkt[off] = r;
+        pkt[off + 1] = g;
+        pkt[off + 2] = b;
+    }
+    pkt
+}
+
+/// Encode Gigabyte RGB Fusion 2.0 USB Motherboard (`0x048D:0x8297`/`0x8950`/`0x5702`/`0x5711`)
+/// 64-byte `0xCC 0x32` ARGB header built-in-effect disable / streaming enable Feature report.
+#[must_use]
+pub const fn encode_gigabyte_fusion2_stream_enable(header_bitmask: u8) -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    pkt[0] = 0xCC;
+    pkt[1] = 0x32;
+    pkt[2] = header_bitmask;
+    pkt
+}
+
+/// Encode Gigabyte RGB Fusion 2.0 USB Motherboard 64-byte `0xCC <header>` volatile per-LED
+/// streaming Feature report (`header`: `0x58` D_LED1, `0x59` D_LED2, `0x62..=0x65` D_LED3/4/ONBOARD;
+/// up to 19 LEDs per packet, byte-offset `led_start * 3`, configurable [`ColorOrder`]).
+#[must_use]
+pub fn encode_gigabyte_fusion2_direct_frame(
+    header: u8,
+    led_start: u16,
+    leds: &[[u8; 3]],
+    order: ColorOrder,
+) -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    let count = leds.len().min(19);
+    let byte_off = led_start.saturating_mul(3);
+    pkt[0] = 0xCC;
+    pkt[1] = header;
+    pkt[2..4].copy_from_slice(&byte_off.to_le_bytes());
+    pkt[4] = (count * 3) as u8;
+    for (i, &rgb) in leds.iter().take(count).enumerate() {
+        let packed = order.pack(rgb);
+        let off = 5 + i * 3;
+        pkt[off] = packed[0];
+        pkt[off + 1] = packed[1];
+        pkt[off + 2] = packed[2];
+    }
+    pkt
 }
 
 #[cfg(test)]
@@ -1468,7 +1653,8 @@ mod tests {
         assert_eq!(razer_blade_matrix_dims(0x02E1), Some((6, 19)));
 
         // Blade 16 2024 custom row (16 RGB keys => 4 + 48 = 52 = 0x34 bytes)
-        let row = encode_razer_blade_custom_row(0xFF, 2, &[[255, 0, 128]; 16]);
+        assert!(encode_razer_blade_custom_row(0xFF, 2, &[]).is_none());
+        let row = encode_razer_blade_custom_row(0xFF, 2, &[[255, 0, 128]; 16]).unwrap();
         assert_eq!(row[1], 0xFF);
         assert_eq!(row[5], 52);
         assert_eq!(row[6], 0x03);
@@ -1620,5 +1806,36 @@ mod tests {
             output_report_len: 64,
         };
         assert_eq!(classify_hid_collection(&nzxt_fp, None), Some(HardwareRgbMatch::NzxtHue2Hub));
+    }
+
+    #[test]
+    fn wave5_wire_algebra_ddr5_pmic_guard_and_desktop_mobo_codecs() {
+        // Host PCH SMBus blocks DDR5 PMIC 0x48..=0x4F while GPU I2C still allows EVGA 0x49
+        assert_eq!(
+            is_host_smbus_address_safe_to_probe(0x49),
+            Err(SmbusSafetyHazard::Ddr5PmicRange)
+        );
+        assert!(is_smbus_address_safe_to_probe(0x49).is_ok());
+
+        // ColorOrder + wire_checksum algebra
+        assert_eq!(ColorOrder::Grb.pack([1, 2, 3]), [2, 1, 3]);
+        assert_eq!(ColorOrder::Rbg.pack([1, 2, 3]), [1, 3, 2]);
+        assert_eq!(wire_checksum::xor_seeded(0x6E, &[0x51, 0x87]), 0x6E ^ 0x51 ^ 0x87);
+        assert_eq!(wire_checksum::sum_u8(&[200, 100]), 44);
+        assert_eq!(wire_checksum::sum_u16_le(&[0xFF, 0x02]), [0x01, 0x01]);
+
+        // DeepCool NaN sanitization
+        let dc_nan = encode_deepcool_lq_display(50, f32::NAN, false, 10, 3000);
+        assert_eq!(&dc_nan[10..14], &0.0f32.to_be_bytes());
+
+        // ASUS Aura USB motherboard 65B 0xEC 0x40 (>255 overflow bit 0x10 + apply bit 0x80)
+        let asus_mb = encode_asus_aura_mobo_direct_frame(0x04, 260, &[[10, 20, 30]], true);
+        assert_eq!(&asus_mb[0..8], &[0xEC, 0x40, 0x94, 4, 1, 10, 20, 30]);
+
+        // Gigabyte RGB Fusion 2.0 64B 0xCC 0x58 direct streaming (19 LEDs/pkt)
+        let gb_en = encode_gigabyte_fusion2_stream_enable(0x03);
+        assert_eq!(&gb_en[0..3], &[0xCC, 0x32, 0x03]);
+        let gb_mb = encode_gigabyte_fusion2_direct_frame(0x58, 19, &[[10, 20, 30]], ColorOrder::Grb);
+        assert_eq!(&gb_mb[0..8], &[0xCC, 0x58, 57, 0, 3, 20, 10, 30]);
     }
 }

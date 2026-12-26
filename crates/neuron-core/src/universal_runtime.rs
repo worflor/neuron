@@ -393,7 +393,7 @@ impl DeskLightingSink {
             }
             Self::OemKeyboardRgb(oem) => {
                 if is_explicit_blackout {
-                    oem.blackout()
+                    oem.blackout_with_policy(policy)
                 } else {
                     oem.push_rgb_frame_with_policy(pixels, policy)
                 }

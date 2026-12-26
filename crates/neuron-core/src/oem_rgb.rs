@@ -230,10 +230,10 @@ pub const fn encode_asus_aura_direct_init(enable_byte: bool) -> [u8; 65] {
     pkt
 }
 
-/// Encode ASUS Aura N-Key 4-zone + lightbar direct frame (`64B` `0x5D 0xBC 0x00 0x01 0x04`).
+/// Encode ASUS Aura N-Key 4-zone + lightbar direct frame (`65B` `0x5D 0xBC 0x00 0x01 0x04`).
 #[must_use]
-pub const fn encode_asus_aura_4zone_direct(zones: [[u8; 3]; 4]) -> [u8; 64] {
-    let mut pkt = [0u8; 64];
+pub const fn encode_asus_aura_4zone_direct(zones: [[u8; 3]; 4]) -> [u8; 65] {
+    let mut pkt = [0u8; 65];
     pkt[0] = 0x5D;
     pkt[1] = 0xBC;
     pkt[2] = 0x00;
@@ -430,9 +430,11 @@ pub const fn encode_lg_ultragear_video_mode_chunks() -> [u8; 10] {
 }
 
 /// Encode LG UltraGear Sphere Lighting 2.0 `SetVideoLEDs` (`0xC1`) 48-LED ambient ring frame
-/// (`SC` + `[0xC1, 0x02, 0x91, 0x00]` + `48 * (R, G, B)` + `0x42` + `ED` = 153 bytes across 3x64B chunks).
+/// (`SC` + `[0xC1, 0x02, 0x91, 0x00]` + `48 * (R, G, B)` + `0x42` + `ED` = 153 bytes across
+/// three 65-byte HID Output reports, each prefixed with explicit unnumbered Report ID `0x00`
+/// so Windows `WriteFile` and Linux `hidraw` never consume byte 0 as a Report ID).
 #[must_use]
-pub fn encode_lg_ultragear_video_leds(leds_48: &[[u8; 3]; 48]) -> [[u8; 64]; 3] {
+pub fn encode_lg_ultragear_video_leds(leds_48: &[[u8; 3]; 48]) -> [[u8; 65]; 3] {
     let mut stream = [0u8; 192];
     stream[0] = 0x53; // 'S'
     stream[1] = 0x43; // 'C'
@@ -449,10 +451,10 @@ pub fn encode_lg_ultragear_video_leds(leds_48: &[[u8; 3]; 48]) -> [[u8; 64]; 3] 
     stream[150] = 0x42; // Video LEDs trailer
     stream[151] = 0x45; // 'E'
     stream[152] = 0x44; // 'D'
-    let mut chunks = [[0u8; 64]; 3];
-    chunks[0].copy_from_slice(&stream[0..64]);
-    chunks[1].copy_from_slice(&stream[64..128]);
-    chunks[2].copy_from_slice(&stream[128..192]);
+    let mut chunks = [[0u8; 65]; 3];
+    chunks[0][1..65].copy_from_slice(&stream[0..64]);
+    chunks[1][1..65].copy_from_slice(&stream[64..128]);
+    chunks[2][1..65].copy_from_slice(&stream[128..192]);
     chunks
 }
 
@@ -911,6 +913,18 @@ pub fn classify_oem_rgb_descriptor(
     classify_oem_rgb(vid, pid)
 }
 
+/// Zero-allocation nearest-neighbor zone resampler shared across fixed-zone OEM lighting families.
+#[inline]
+fn resample_zones<const N: usize>(pixels: &[[u8; 3]], blackout: bool) -> [[u8; 3]; N] {
+    let mut out = [[0u8; 3]; N];
+    if !blackout && !pixels.is_empty() {
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = pixels[(i * pixels.len() / N).min(pixels.len() - 1)];
+        }
+    }
+    out
+}
+
 /// Unified policy-gated [`crate::facet::CapabilityBackend`] for OEM & budget Amazon keyboard RGB.
 pub struct OemKeyboardRgbBackend {
     pub name: Option<String>,
@@ -951,11 +965,19 @@ impl OemKeyboardRgbBackend {
         self.push_rgb_inner(pixels, &policy, false)
     }
 
+    /// Explicit `[0, 0, 0]` blackout using a pre-loaded policy (avoids re-fetching global Arc).
+    pub fn blackout_with_policy(
+        &self,
+        policy: &crate::ambient_workplace::WorkplacePolicy,
+    ) -> anyhow::Result<()> {
+        self.push_rgb_inner(&[], policy, true)
+    }
+
     /// Explicit `[0, 0, 0]` blackout (allowed even when workplace policy revokes lighting;
     /// still enforces VID allowlist).
     pub fn blackout(&self) -> anyhow::Result<()> {
         let policy = crate::ambient_workplace::active_workplace_policy_arc();
-        self.push_rgb_inner(&[[0, 0, 0]], &policy, true)
+        self.blackout_with_policy(&policy)
     }
 
     fn push_rgb_inner(
@@ -982,34 +1004,34 @@ impl OemKeyboardRgbBackend {
                 }
             }
             OemRgbFamily::LenovoLegion4Zone => {
-                let mut z = [(0u8, 0u8, 0u8); 4];
-                for (i, slot) in z.iter_mut().enumerate() {
-                    let px = if pixels.is_empty() {
-                        [0, 0, 0]
-                    } else {
-                        pixels[(i * pixels.len() / 4).min(pixels.len() - 1)]
-                    };
-                    *slot = (px[0], px[1], px[2]);
-                }
+                let z4 = resample_zones::<4>(pixels, is_explicit_blackout);
+                let z = [
+                    (z4[0][0], z4[0][1], z4[0][2]),
+                    (z4[1][0], z4[1][1], z4[1][2]),
+                    (z4[2][0], z4[2][1], z4[2][2]),
+                    (z4[3][0], z4[3][1], z4[3][2]),
+                ];
                 let pkt = encode_legion_4zone_static(z, 2);
                 self.transport.set_feature(&pkt)?;
             }
             OemRgbFamily::LenovoLegion24Zone => {
-                let mut zones = [[0u8; 3]; 24];
-                if !pixels.is_empty() {
-                    for (i, slot) in zones.iter_mut().enumerate() {
-                        *slot = pixels[(i * pixels.len() / 24).min(pixels.len() - 1)];
-                    }
-                }
+                let zones = resample_zones::<24>(pixels, is_explicit_blackout);
                 for pkt in encode_legion_24zone_frames(&zones) {
                     self.transport.set_feature(&pkt)?;
                 }
             }
             OemRgbFamily::LenovoSpectrumGen10 => {
+                let dm = encode_legion_gen10_direct_mode(true, 1);
+                self.transport.set_feature(&dm)?;
                 let mut entries = [(0u16, [0u8; 3]); 191];
-                let count = pixels.len().min(191);
-                for (i, &rgb) in pixels.iter().take(count).enumerate() {
-                    entries[i] = ((i + 1) as u16, rgb);
+                let count = if is_explicit_blackout {
+                    191
+                } else {
+                    pixels.len().min(191)
+                };
+                for (i, slot) in entries.iter_mut().take(count).enumerate() {
+                    let rgb = if is_explicit_blackout { [0, 0, 0] } else { pixels[i] };
+                    *slot = ((i + 1) as u16, rgb);
                 }
                 let pkt = encode_legion_gen10_direct_frame(&entries[..count]);
                 self.transport.set_feature(&pkt)?;
@@ -1021,51 +1043,49 @@ impl OemKeyboardRgbBackend {
                     let sel = encode_ite8291_set_row_index(row);
                     self.transport.set_feature(&sel)?;
                     let start = usize::from(row) * 21;
-                    let slice = if start < pixels.len() {
-                        &pixels[start..(start + 21).min(pixels.len())]
-                    } else {
+                    let slice = if is_explicit_blackout || start >= pixels.len() {
                         &[]
+                    } else {
+                        &pixels[start..(start + 21).min(pixels.len())]
                     };
                     let row_pkt = encode_ite8291_row_frame(slice);
                     self.transport.write_output(&row_pkt)?;
                 }
             }
             OemRgbFamily::EneK5130I2cHid => {
-                for zone in 0..4u8 {
-                    let rgb = if is_explicit_blackout || pixels.is_empty() {
-                        [0, 0, 0]
-                    } else {
-                        pixels[(usize::from(zone) * pixels.len() / 4).min(pixels.len() - 1)]
-                    };
-                    let mode = if is_explicit_blackout { 0x01 } else { 0x02 };
-                    if let Some(pkt) = encode_ene_k5130_set_lighting(0x21, mode, 100, rgb, 1u16 << zone) {
+                let z4 = resample_zones::<4>(pixels, is_explicit_blackout);
+                let mode = if is_explicit_blackout { 0x01 } else { 0x02 };
+                for (zone, &rgb) in z4.iter().enumerate() {
+                    if let Some(pkt) =
+                        encode_ene_k5130_set_lighting(0x21, mode, 100, rgb, 1u16 << zone)
+                    {
                         self.transport.set_feature(&pkt)?;
                     }
                 }
             }
             OemRgbFamily::MsiSteelSeriesPerKey => {
                 let mut keys = [(0u8, [0u8; 3]); 4];
-                let count = pixels.len().min(4);
-                for (i, &rgb) in pixels.iter().take(count).enumerate() {
-                    keys[i] = (i as u8, rgb);
+                let count = if is_explicit_blackout { 4 } else { pixels.len().min(4) };
+                for (i, slot) in keys.iter_mut().take(count).enumerate() {
+                    let rgb = if is_explicit_blackout { [0, 0, 0] } else { pixels[i] };
+                    *slot = (i as u8, rgb);
                 }
                 let pkt = encode_msi_steelseries_per_key_0e(0, &keys[..count]);
                 self.transport.set_feature(&pkt)?;
             }
             OemRgbFamily::Ite8910Clevo => {
-                let mean = crate::universal_bridge::mean_rgb(pixels);
+                let mean = if is_explicit_blackout {
+                    [0, 0, 0]
+                } else {
+                    crate::universal_bridge::mean_rgb(pixels)
+                };
                 let bri = encode_ite8910_brightness(if is_explicit_blackout { 0 } else { 0xFF });
                 self.transport.set_feature(&bri)?;
                 let col = encode_ite8910_color(mean);
                 self.transport.set_feature(&col)?;
             }
             OemRgbFamily::LgUltraGear48 => {
-                let mut leds = [[0u8; 3]; 48];
-                if !is_explicit_blackout && !pixels.is_empty() {
-                    for (i, slot) in leds.iter_mut().enumerate() {
-                        *slot = pixels[(i * pixels.len() / 48).min(pixels.len() - 1)];
-                    }
-                }
+                let leds = resample_zones::<48>(pixels, is_explicit_blackout);
                 for chunk in encode_lg_ultragear_video_leds(&leds) {
                     self.transport.write_output(&chunk)?;
                 }
@@ -1073,19 +1093,14 @@ impl OemKeyboardRgbBackend {
             OemRgbFamily::AsusRogMonitor => {
                 let init = encode_asus_monitor_init();
                 self.transport.write_output(&init)?;
-                let mut leds = [[0u8; 3]; 20];
-                if !is_explicit_blackout && !pixels.is_empty() {
-                    for (i, slot) in leds.iter_mut().enumerate() {
-                        *slot = pixels[(i * pixels.len() / 20).min(pixels.len() - 1)];
-                    }
-                }
+                let leds = resample_zones::<20>(pixels, is_explicit_blackout);
                 let pkt = encode_asus_monitor_direct_rgb(&leds);
                 self.transport.write_output(&pkt)?;
             }
             OemRgbFamily::LianLiSlInf => {
                 let start = encode_lianli_slinf_start(1, 4);
                 self.transport.set_feature(&start)?;
-                let leds: &[[u8; 3]] = if is_explicit_blackout { &[[0, 0, 0]] } else { pixels };
+                let leds: &[[u8; 3]] = if is_explicit_blackout { &[[0, 0, 0]; 20] } else { pixels };
                 let color_pkt = encode_lianli_slinf_color_frame(0, leds);
                 self.transport.write_output(&color_pkt)?;
                 let bri_code = if is_explicit_blackout { 0x08 } else { 0x00 };
@@ -1093,7 +1108,7 @@ impl OemKeyboardRgbBackend {
                 self.transport.set_feature(&commit)?;
             }
             OemRgbFamily::NzxtHue2 => {
-                let leds: &[[u8; 3]] = if is_explicit_blackout { &[[0, 0, 0]] } else { pixels };
+                let leds: &[[u8; 3]] = if is_explicit_blackout { &[[0, 0, 0]; 40] } else { pixels };
                 let (p1, p2, apply) = encode_nzxt_hue2_direct_frames(0x01, leds);
                 self.transport.write_output(&p1)?;
                 if let Some(pkt2) = p2 {
@@ -1107,32 +1122,42 @@ impl OemKeyboardRgbBackend {
                 ram_mode[1] = LEGION7_RAM_HOST_PREFIX[1];
                 self.transport.set_feature(&ram_mode)?;
                 let mut entries = [(0u8, [0u8; 3]); 46];
-                let take = pixels.len().min(46);
-                for (i, &rgb) in pixels.iter().take(take).enumerate() {
-                    entries[i] = (i as u8, rgb);
+                let take = if is_explicit_blackout { 46 } else { pixels.len().min(46) };
+                for (i, slot) in entries.iter_mut().take(take).enumerate() {
+                    let rgb = if is_explicit_blackout { [0, 0, 0] } else { pixels[i] };
+                    *slot = (i as u8, rgb);
                 }
                 let zone_pkt = encode_legion7_zone_frame(0, &entries[..take]);
                 self.transport.set_feature(&zone_pkt)?;
             }
             OemRgbFamily::EvisionPerKey => {
-                for_each_evision_per_key_frame(pixels, |pkt| self.transport.write_output(pkt))?;
+                let src_px: &[[u8; 3]] =
+                    if is_explicit_blackout { &[[0, 0, 0]; 108] } else { pixels };
+                for_each_evision_per_key_frame(src_px, |pkt| self.transport.write_output(pkt))?;
             }
             OemRgbFamily::HyperXAlloy => {
-                for pkt in encode_hyperx_alloy_direct_frames(pixels) {
+                let src_px: &[[u8; 3]] = if is_explicit_blackout { &[] } else { pixels };
+                for pkt in encode_hyperx_alloy_direct_frames(src_px) {
                     self.transport.write_output(&pkt)?;
                 }
             }
             OemRgbFamily::AsusAura => {
                 let init = encode_asus_aura_direct_init(true);
                 self.transport.set_feature(&init)?;
-                let mean = crate::universal_bridge::mean_rgb(pixels);
+                let mean = if is_explicit_blackout {
+                    [0, 0, 0]
+                } else {
+                    crate::universal_bridge::mean_rgb(pixels)
+                };
                 let pkt = encode_asus_aura_direct_rgb(0, mean);
                 self.transport.set_feature(&pkt)?;
                 let commit = encode_asus_aura_commit();
                 self.transport.set_feature(&commit)?;
             }
             OemRgbFamily::RoyalKludge => {
-                for_each_rk_per_key_rgb_packet(pixels, |pkt| self.transport.set_feature(pkt))?;
+                let src_px: &[[u8; 3]] =
+                    if is_explicit_blackout { &[[0, 0, 0]; 108] } else { pixels };
+                for_each_rk_per_key_rgb_packet(src_px, |pkt| self.transport.set_feature(pkt))?;
             }
         }
         Ok(())
@@ -1267,10 +1292,13 @@ mod tests {
         let mode = encode_lg_ultragear_set_mode(8);
         assert_eq!(mode, [0x53, 0x43, 0xC7, 0x02, 0x02, 0x00, 8, 8 ^ 0xD7, 0x45, 0x44]);
         let chunks = encode_lg_ultragear_video_leds(&[[0x11, 0x22, 0x33]; 48]);
-        assert_eq!(&chunks[0][0..6], &[0x53, 0x43, 0xC1, 0x02, 0x91, 0x00]);
-        assert_eq!(&chunks[0][6..9], &[0x11, 0x22, 0x33]);
-        // Byte 150 = 0x42, 151 = 'E', 152 = 'D' -> chunk[2] offsets 22..25
-        assert_eq!(&chunks[2][22..25], &[0x42, 0x45, 0x44]);
+        assert_eq!(chunks[0][0], 0x00); // Explicit unnumbered Report ID
+        assert_eq!(chunks[1][0], 0x00);
+        assert_eq!(chunks[2][0], 0x00);
+        assert_eq!(&chunks[0][1..7], &[0x53, 0x43, 0xC1, 0x02, 0x91, 0x00]);
+        assert_eq!(&chunks[0][7..10], &[0x11, 0x22, 0x33]);
+        // Stream bytes 150..153 ('B','E','D') -> chunk[2] offsets 23..26 after Report ID
+        assert_eq!(&chunks[2][23..26], &[0x42, 0x45, 0x44]);
 
         assert_eq!(
             classify_oem_rgb(VID_ITE_LEGION, PID_ITE8910_CLEVO),
