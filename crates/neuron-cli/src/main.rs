@@ -213,7 +213,7 @@ enum Cmd {
     /// Lighting brightness 0-100 (`feel brightness`)
     #[command(hide = true)]
     Brightness { pct: Option<u8> },
-    /// Razer Laptop Cooling Pad (0x0F43) fan speed control (500..=3200 RPM or --off)
+    /// Cooling pad fan speed (500-3200 RPM or --off)
     Fan {
         /// Target fan speed in RPM (500..=3200, 50 RPM steps)
         #[arg(long)]
@@ -1023,7 +1023,7 @@ fn twin_cmd(action: TwinCmd) -> Result<()> {
 /// old spellings, the debug harnesses) stay reachable by name. A test keeps this table and the
 /// command tree in step.
 const HELP_GROUPS: &[(&str, &[&str])] = &[
-    ("Devices", &["list", "info", "battery", "adopt", "storage", "mode", "backup", "verify", "badge", "button", "compat", "universal"]),
+    ("Devices", &["list", "info", "battery", "fan", "adopt", "storage", "mode", "backup", "verify", "badge", "button", "compat", "universal"]),
     ("Feel", &["feel"]),
     ("Input", &["bind", "control", "action", "trigger", "cast", "gesture", "radial", "macro", "pocket", "run", "watch", "pads", "rumble", "audio", "twin"]),
     ("Lighting", &["lighting", "palette", "share"]),

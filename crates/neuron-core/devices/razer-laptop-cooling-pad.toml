@@ -79,6 +79,7 @@ rows = 1
 cols = 18
 varstore = 0x01
 led_id = 0x00
+custom_id = 0x08
 
 [lighting.effects]
 off = 0x00

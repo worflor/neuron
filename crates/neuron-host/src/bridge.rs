@@ -236,8 +236,11 @@ fn discover_from(hids: &[HidDeviceInfo], reg: &Registry) -> Vec<Discovered> {
         let Some(def) = reg.find_for_pipe(hid) else {
             continue;
         };
-        if def.lighting.is_none() {
+        let Some(light) = def.lighting.as_ref() else {
             continue; // not a paintable surface
+        };
+        if light.protocol.is_razer() && light.custom_frame.is_none() {
+            continue; // native-effect-only Razer device cannot stream custom frames
         }
         let instance = path_instance(&hid.path.as_os_str().to_string_lossy());
         if matched.iter().any(|m| m.instance == instance) {
