@@ -12,17 +12,25 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 const LEDGER: &str = include_str!("../protocol/ledger.toml");
-const DEVICE_DEFS: &[(&str, &str)] = &[
-    ("razer-naga-v2-pro.toml", include_str!("../devices/razer-naga-v2-pro.toml")),
-    ("razer-blackwidow-chroma-v2.toml", include_str!("../devices/razer-blackwidow-chroma-v2.toml")),
-    ("razer-laptop-cooling-pad.toml", include_str!("../devices/razer-laptop-cooling-pad.toml")),
-];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Ledger {
     sources: BTreeMap<String, Source>,
     fact: Vec<Fact>,
+    #[serde(default)]
+    experimental_module: Vec<ExperimentalModule>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExperimentalModule {
+    file: String,
+    risk: String,
+    status: String,
+    gate: Option<String>,
+    ungated_debt: Option<String>,
+    note: String,
 }
 
 #[derive(Deserialize)]
@@ -248,19 +256,31 @@ fn unproven_writes_are_gated_or_declared_debt() {
     }
 }
 
-/// Every command a builtin device def declares has a ledger entry of the matching direction.
+/// Every command a curated device def in `devices/*.toml` declares has a ledger entry for its
+/// dialect.
 #[test]
 fn every_device_def_command_has_a_fact() {
     let l = ledger();
-    let known: BTreeSet<(u8, u8)> = l
+    let known: BTreeSet<(String, u8, u8)> = l
         .fact
         .iter()
-        .filter(|f| f.dialect == "razer")
-        .filter_map(|f| Some((f.class?, f.id?)))
+        .filter_map(|f| Some((f.dialect.clone(), f.class?, f.id?)))
         .collect();
+    let devices_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("devices");
+    let mut def_paths: Vec<_> = std::fs::read_dir(&devices_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+        .collect();
+    def_paths.sort();
+    assert!(!def_paths.is_empty(), "expected at least one curated device def in devices/");
     let mut missing = Vec::new();
-    for (file, text) in DEVICE_DEFS {
-        let v: toml::Value = toml::from_str(text).unwrap();
+    for path in def_paths {
+        let file = path.file_name().unwrap().to_string_lossy().into_owned();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let v: toml::Value = toml::from_str(&text).unwrap();
+        let dialect = v.get("dialect").and_then(toml::Value::as_str).unwrap_or("razer");
         let mut specs: Vec<(String, &toml::Value)> = Vec::new();
         if let Some(cmds) = v.get("commands").and_then(|c| c.as_table()) {
             specs.extend(cmds.iter().map(|(k, s)| (format!("commands.{k}"), s)));
@@ -275,12 +295,89 @@ fn every_device_def_command_has_a_fact() {
         for (name, spec) in specs {
             let byte = |k: &str| spec.get(k).and_then(toml::Value::as_integer).map(|n| n as u8);
             let (Some(class), Some(id)) = (byte("class"), byte("id")) else { continue };
-            if !known.contains(&(class, id)) {
-                missing.push(format!("{file} [{name}] razer/{class:02x}/{id:02x}"));
+            if !known.contains(&(dialect.to_string(), class, id)) {
+                missing.push(format!("{file} [{name}] {dialect}/{class:02x}/{id:02x}"));
             }
         }
     }
     assert!(missing.is_empty(), "device-def commands with no ledger fact:\n  {}", missing.join("\n  "));
+}
+
+/// Every non-opcode-ledgered module that writes directly to hardware (`.set_feature(`,
+/// `.write_output(`, or `SetVCPFeature`) must be listed in `[[experimental_module]]`, and every
+/// `actuator` or `flash-write` module must reference an active gate env var or Cargo feature.
+#[test]
+fn experimental_write_modules_are_accounted_for_and_gated() {
+    const EXEMPT_INFRA: &[&str] = &[
+        "device.rs",
+        "dialect.rs",
+        "discover.rs",
+        "hall_effect.rs",
+        "hidpp.rs",
+        "lamparray.rs",
+        "layout.rs",
+        "lightprobe.rs",
+        "router.rs",
+        "synth.rs",
+        "transport.rs",
+        "via.rs",
+        "writes.rs",
+    ];
+    let l = ledger();
+    let sources = core_sources();
+    let manifest = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
+    let mut by_file: BTreeMap<&str, &ExperimentalModule> = BTreeMap::new();
+    for m in &l.experimental_module {
+        assert!(by_file.insert(m.file.as_str(), m).is_none(), "duplicate experimental_module {}", m.file);
+        assert!(!m.note.trim().is_empty(), "{}: empty note", m.file);
+        assert_eq!(m.status, "experimental", "{}: status must stay experimental until hardware-verified", m.file);
+        assert!(
+            matches!(m.risk.as_str(), "lighting" | "read-init" | "hardware-config" | "actuator" | "flash-write"),
+            "{}: unknown risk '{}'",
+            m.file,
+            m.risk
+        );
+        if matches!(m.risk.as_str(), "actuator" | "flash-write") {
+            let gate = m.gate.as_deref().unwrap_or_else(|| {
+                panic!("{}: {} module must declare a `gate`", m.file, m.risk)
+            });
+            assert!(
+                m.ungated_debt.is_none(),
+                "{}: {} module cannot use ungated_debt instead of a gate",
+                m.file,
+                m.risk
+            );
+            assert!(
+                sources.values().any(|s| s.contains(gate)) || manifest.contains(gate),
+                "{}: gate {gate} is not referenced anywhere in neuron-core",
+                m.file
+            );
+        } else {
+            assert!(
+                m.gate.is_some() || m.ungated_debt.as_deref().is_some_and(|w| !w.trim().is_empty()),
+                "{}: must declare a `gate` or non-empty `ungated_debt`",
+                m.file
+            );
+        }
+    }
+    let mut missing = Vec::new();
+    for (path, text) in &sources {
+        let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) else { continue };
+        if name.ends_with("_tests.rs") || EXEMPT_INFRA.contains(&name) {
+            continue;
+        }
+        let writes_wire = text.contains(".set_feature(")
+            || text.contains(".write_output(")
+            || text.contains("SetVCPFeature");
+        if writes_wire && !by_file.contains_key(name) {
+            missing.push(name.to_string());
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "hardware-write modules missing [[experimental_module]] entries in protocol/ledger.toml:\n  {}",
+        missing.join("\n  ")
+    );
 }
 
 /// Every razer opcode the core sends with a constant class/id has a ledger entry. Calls whose

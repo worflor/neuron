@@ -645,11 +645,30 @@ pub struct HidRaw {
     output_reports: BTreeMap<u8, u16>,
 }
 
+fn verify_uevent_vid_policy(path: &DevicePath) -> Result<()> {
+    let wp = crate::ambient_workplace::active_workplace_policy_arc();
+    if !matches!(wp.vid_policy, crate::ambient_workplace::VidPolicy::AllowList(_)) {
+        return Ok(());
+    }
+    let vid = decode_path(&path.as_os_str().to_string_lossy())
+        .and_then(|(sysfs_path, _)| {
+            std::fs::read_to_string(Path::new(sysfs_path).join("device").join("uevent")).ok()
+        })
+        .and_then(|u| crate::ble_hid::parse_hid_uevent(&u))
+        .map(|u| u.vid)
+        .ok_or_else(|| {
+            anyhow::anyhow!("workplace policy denied usb-vid: could not read hidraw uevent vendor id")
+        })?;
+    wp.enforce_vid(vid)?;
+    Ok(())
+}
+
 impl HidRaw {
     pub fn open(path: &DevicePath) -> Result<Self> {
         let dev_node = current_dev_node(path)?;
         let expected_sysfs = decode_path(&path.as_os_str().to_string_lossy()).map(|(s, _)| s.to_string());
         let fd = open_rdwr(&dev_node, expected_sysfs.as_deref())?;
+        verify_uevent_vid_policy(path)?;
         let (input_len, input_reports, output_reports) = decode_path(&path.as_os_str().to_string_lossy())
             .and_then(|(sysfs_path, col)| {
                 let dev_dir = Path::new(sysfs_path).join("device");
@@ -797,6 +816,7 @@ impl HidRawReader {
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         let expected_sysfs = decode_path(&path.as_os_str().to_string_lossy()).map(|(s, _)| s.to_string());
         verify_char_device_fd(&fd, &dev_node, expected_sysfs.as_deref())?;
+        verify_uevent_vid_policy(path)?;
         Ok(HidRawReader { fd })
     }
 }

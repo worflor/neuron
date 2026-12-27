@@ -342,9 +342,12 @@ impl DualShock3Backend {
         left_duration: u8,
         led_mask: u8,
     ) -> Result<()> {
-        if led_mask != 0 {
-            crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(VID_SONY)?;
-        }
+        let class = if led_mask != 0 && !right_on && left_force == 0 {
+            crate::safety::WriteClass::Lighting
+        } else {
+            crate::safety::WriteClass::HardwareConfig
+        };
+        crate::safety::gate_write(class, Some(VID_SONY))?;
         let pkt = build_dualshock3_output(right_on, right_duration, left_force, left_duration, led_mask);
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());

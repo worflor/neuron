@@ -145,10 +145,33 @@ impl Engine {
         }
         let signed = client::manifest(&self.ep, release)?;
         if let Some(dir) = json.parent() {
-            let _ = std::fs::remove_dir_all(dir);
-            if std::fs::create_dir_all(dir).is_ok() {
-                let _ = std::fs::write(&json, &signed.body);
-                let _ = std::fs::write(&sig, &signed.signature);
+            let json_tmp = json.with_extension("json.tmp");
+            let sig_tmp = sig.with_extension("sig.tmp");
+            let wrote = std::fs::create_dir_all(dir)
+                .and_then(|()| std::fs::write(&json_tmp, &signed.body))
+                .and_then(|()| std::fs::write(&sig_tmp, &signed.signature))
+                .and_then(|()| std::fs::rename(&json_tmp, &json))
+                .and_then(|()| std::fs::rename(&sig_tmp, &sig));
+            match wrote {
+                Ok(()) => {
+                    if let Ok(rd) = std::fs::read_dir(dir) {
+                        let keep_json = json.file_name();
+                        let keep_sig = sig.file_name();
+                        for entry in rd.flatten() {
+                            let name = entry.file_name();
+                            if Some(name.as_os_str()) != keep_json && Some(name.as_os_str()) != keep_sig {
+                                let _ = std::fs::remove_file(entry.path());
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&json_tmp);
+                    let _ = std::fs::remove_file(&sig_tmp);
+                    if crate::ambient_workplace::active_workplace_policy_arc().require_signed_bundles {
+                        return Err(Error::Io(format!("could not persist verified manifest cache: {e}")));
+                    }
+                }
             }
         }
         let (m, v) = (signed.manifest, signed.version);
@@ -207,6 +230,15 @@ impl Engine {
 
     /// Re-verify the downloaded package, build the handoff and record it as pending in `st`.
     pub fn prepare_install(&self, offer: &Offer, install_dir: &Path, pid: u32, relaunch: bool, st: &mut State) -> Result<install::Handoff, Error> {
+        let (json, sig) = self.manifest_cache(&offer.manifest.tag);
+        let sig_ok = match (std::fs::read(&json), std::fs::read(&sig)) {
+            (Ok(body), Ok(signature)) => manifest::verify(&body, &signature, &self.ep.key)
+                .is_ok_and(|(m, _)| m == offer.manifest),
+            _ => false,
+        };
+        crate::ambient_workplace::active_workplace_policy_arc()
+            .enforce_signed_bundle(sig_ok)
+            .map_err(|_| Error::BadSignature)?;
         if st.pending.is_some() {
             return Err(Error::Io("an earlier install is still pending".into()));
         }

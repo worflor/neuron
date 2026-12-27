@@ -127,6 +127,11 @@ impl UsbHidRelayBackend {
     }
 
     pub fn set_channel(&self, channel: u8, on: bool) -> Result<()> {
+        crate::safety::gate_write(
+            crate::safety::WriteClass::HardwareConfig,
+            Some(VID_VUSB_HID_RELAY),
+        )?;
+        crate::safety::gate_experimental_hardware_write("USB HID relay")?;
         if channel == 0 || channel > self.channels {
             bail!("relay channel {channel} out of bounds (1..={})", self.channels);
         }
@@ -138,6 +143,11 @@ impl UsbHidRelayBackend {
 
     /// Safely switch all channels by looping per channel (avoids firmware-dependent `0xFE`/`0xFC`).
     pub fn set_all(&self, on: bool) -> Result<()> {
+        crate::safety::gate_write(
+            crate::safety::WriteClass::HardwareConfig,
+            Some(VID_VUSB_HID_RELAY),
+        )?;
+        crate::safety::gate_experimental_hardware_write("USB HID relay")?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         for ch in 1..=self.channels {
@@ -312,6 +322,11 @@ impl FnirsiPowerMeterBackend {
     }
 
     pub fn init_stream(&self) -> Result<()> {
+        let vid = match self.model {
+            FnirsiModel::Fnb48 | FnirsiModel::C1 => VID_FNIRSI_STM,
+            FnirsiModel::Fnb48s | FnirsiModel::Fnb58 => VID_FNIRSI_AT32,
+        };
+        crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(vid))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         let third = if self.model.uses_dual_82_init() { 0x82 } else { 0x83 };
@@ -329,6 +344,11 @@ impl FnirsiPowerMeterBackend {
     }
 
     pub fn send_keepalive(&self) -> Result<()> {
+        let vid = match self.model {
+            FnirsiModel::Fnb48 | FnirsiModel::C1 => VID_FNIRSI_STM,
+            FnirsiModel::Fnb48s | FnirsiModel::Fnb58 => VID_FNIRSI_AT32,
+        };
+        crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(vid))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         let raw = build_fnirsi_cmd(0x83);
@@ -730,6 +750,7 @@ pub struct BrailleDisplayBackend {
     cell_count: usize,
     report_id: u8,
     name: String,
+    vid: Option<u16>,
 }
 
 impl BrailleDisplayBackend {
@@ -744,10 +765,18 @@ impl BrailleDisplayBackend {
             cell_count: cell_count.clamp(1, 128),
             report_id,
             name: name.into(),
+            vid: None,
         }
     }
 
+    #[must_use]
+    pub fn with_vid(mut self, vid: u16) -> Self {
+        self.vid = Some(vid);
+        self
+    }
+
     pub fn write_cells(&self, cells: &[u8]) -> Result<()> {
+        crate::safety::gate_write(crate::safety::WriteClass::Assistive, self.vid)?;
         let include_id =
             self.report_id != 0 || crate::transport::hid_schema::prefix_zero_for_unnumbered_platform();
         let total = self.cell_count + usize::from(include_id);

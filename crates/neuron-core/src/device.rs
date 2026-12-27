@@ -199,6 +199,30 @@ impl Device {
         size: u8,
         args: &[u8],
     ) -> Result<[u8; 80]> {
+        self.exec_dynamic_tx_classed(transaction_id, class, id, size, args, None)
+    }
+
+    pub(crate) fn exec_classed_tx(
+        &self,
+        transaction_id: u8,
+        class: u8,
+        id: u8,
+        size: u8,
+        args: &[u8],
+        write_class: crate::safety::WriteClass,
+    ) -> Result<[u8; 80]> {
+        self.exec_dynamic_tx_classed(transaction_id, class, id, size, args, Some(write_class))
+    }
+
+    fn exec_dynamic_tx_classed(
+        &self,
+        transaction_id: u8,
+        class: u8,
+        id: u8,
+        size: u8,
+        args: &[u8],
+        write_class: Option<crate::safety::WriteClass>,
+    ) -> Result<[u8; 80]> {
         // Raw class/id pairs are razer_report codes. Another family reads the same bytes as its
         // own command space: VIA takes the class as its command id (0x0B, the lift-off getter's
         // class, is VIA's bootloader jump; 0x07 is a custom-value SET), and HID++ takes it as a
@@ -211,12 +235,32 @@ impl Device {
                 self.def.dialect
             );
         }
-        self.on_wire(transaction_id, class, id, size, args)
+        self.on_wire_classed(transaction_id, class, id, size, args, write_class)
     }
 
     /// Frame and send through the device's own dialect. Named commands from the definition come
     /// here directly; raw codes only via [`exec_dynamic_tx`](Self::exec_dynamic_tx)'s family check.
     fn on_wire(&self, transaction_id: u8, class: u8, id: u8, size: u8, args: &[u8]) -> Result<[u8; 80]> {
+        self.on_wire_classed(transaction_id, class, id, size, args, None)
+    }
+
+    fn on_wire_classed(
+        &self,
+        transaction_id: u8,
+        class: u8,
+        id: u8,
+        size: u8,
+        args: &[u8],
+        write_class: Option<crate::safety::WriteClass>,
+    ) -> Result<[u8; 80]> {
+        if let Some(wc) = write_class {
+            crate::safety::gate_write(wc, Some(self.def.vendor_id))?;
+        } else if crate::dialect::speaks_razer_codes(&self.def.dialect) && id < 0x80 {
+            crate::safety::gate_write(
+                crate::safety::WriteClass::HardwareConfig,
+                Some(self.def.vendor_id),
+            )?;
+        }
         self.dialect()?
             .exec(self.transport.as_ref(), transaction_id, class, id, size, args)
     }
@@ -244,7 +288,14 @@ impl Device {
         // count (the matrix path, byte-identical to before).
         let size = rep.size.unwrap_or_else(|| rep.args.len().min(80) as u8);
         let tx = rep.tx.unwrap_or(self.def.transaction_id);
-        self.exec_dynamic_tx(tx, rep.class, rep.id, size, &rep.args)?;
+        self.exec_classed_tx(
+            tx,
+            rep.class,
+            rep.id,
+            size,
+            &rep.args,
+            crate::safety::WriteClass::Lighting,
+        )?;
         Ok(())
     }
 
@@ -275,6 +326,14 @@ impl Device {
         if !crate::dialect::speaks_razer_codes(&self.def.dialect) {
             return crate::dialect::Sent::Lost;
         }
+        if crate::safety::gate_write(
+            crate::safety::WriteClass::Lighting,
+            Some(self.def.vendor_id),
+        )
+        .is_err()
+        {
+            return crate::dialect::Sent::Lost;
+        }
         dialect.exec_fast(
             self.transport.as_ref(),
             tx,
@@ -294,6 +353,10 @@ impl Device {
     /// receiving a razer-framed mode packet it would misread. FAIL CLOSED on an unknown dialect,
     /// exactly like [`exec_dynamic_tx`](Self::exec_dynamic_tx) — a def we can't identify gets no bytes.
     pub fn release_custody(&self) -> Result<()> {
+        crate::safety::gate_write(
+            crate::safety::WriteClass::BlackoutOrRelease,
+            Some(self.def.vendor_id),
+        )?;
         crate::family::release_owned(self);
         self.dialect()?
             .release_custody(self.transport.as_ref(), &self.def)
@@ -302,6 +365,10 @@ impl Device {
     /// Shutdown counterpart to [`release_custody`](Self::release_custody): clears any remaining
     /// family lighting lease held for this physical unit regardless of which handle opened it.
     pub fn release_unit_custody(&self) -> Result<()> {
+        crate::safety::gate_write(
+            crate::safety::WriteClass::BlackoutOrRelease,
+            Some(self.def.vendor_id),
+        )?;
         crate::family::release_unit(self);
         self.dialect()?
             .release_custody(self.transport.as_ref(), &self.def)
@@ -337,11 +404,36 @@ impl Device {
     /// Run a named command with caller-supplied argument bytes (codes stay in the registry,
     /// values come from the call). For setters whose payload is computed at runtime.
     pub fn run_args(&self, name: &str, args: &[u8]) -> Result<[u8; 80]> {
+        self.run_args_classed_opt(name, args, None)
+    }
+
+    pub(crate) fn run_args_classed(
+        &self,
+        name: &str,
+        args: &[u8],
+        write_class: crate::safety::WriteClass,
+    ) -> Result<[u8; 80]> {
+        self.run_args_classed_opt(name, args, Some(write_class))
+    }
+
+    fn run_args_classed_opt(
+        &self,
+        name: &str,
+        args: &[u8],
+        write_class: Option<crate::safety::WriteClass>,
+    ) -> Result<[u8; 80]> {
         let cmd = self
             .def
             .command(name)
             .with_context(|| format!("device '{}' has no command '{}'", self.def.name, name))?;
-        self.on_wire(cmd.transaction_id.unwrap_or(self.def.transaction_id), cmd.class, cmd.id, cmd.size, args)
+        self.on_wire_classed(
+            cmd.transaction_id.unwrap_or(self.def.transaction_id),
+            cmd.class,
+            cmd.id,
+            cmd.size,
+            args,
+            write_class,
+        )
     }
 }
 

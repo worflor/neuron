@@ -259,6 +259,7 @@ on linux, [OpenRazer](https://github.com/openrazer/openrazer) is the mature opti
 | Basilisk V3 X HyperSpeed wake recovery (`05 09 03` → driver mode) | **contributor-tested** on Windows 11 over the USB receiver ([#38](https://github.com/worflor/neuron/issues/38#issuecomment-7628113494)): mode restored and read back across wakes; neuron's wake handler is mock-tested and still needs a live run |
 | thumb-grid binds in firmware (`02/0C`) | **proven** on the Naga V2 Pro: volatile, **normal mode only**, read back via `02/8C` and re-applied on connect/wake |
 | in-game hi-res polling · scroll *stage* table · snap-tap (SOCD) | **gated** behind `NEURON_*_WRITE` until a capture confirms; payloads unit-tested |
+| Razer Laptop Cooling Pad (`1532:0F43`) | **experimental** (mock-tested, source-derived): native effects + brightness on LED `0x00`, `0x0D/0x01` + `0x0D/0x10` fan control gated behind `NEURON_COOLING_PAD_FAN_WRITE=1` (no tachometer); not yet run on real hardware |
 | colour on Logitech (HID++ per-key and zones), QMK (VIA, VialRGB) and HID LampArray devices | **experimental** (source-derived): RAM-only writes the open-source projects agree on, read back where the protocol can; not yet run on a real device |
 | outbound OpenRGB SDK client (`openrgb-remote:*` surfaces) | **experimental** (mock-tested): v0–v5 client, hotplug, and 3-layer loop avoidance pass unit and mock-server tests; not yet run against a live OpenRGB server |
 | debounce | **no known opcode**: bails with a "needs RE" note, never a blind write |

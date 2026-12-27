@@ -2885,6 +2885,129 @@ mod imp {
     /// Ping-bloom lifetime (ms): crisp radial cue that clears cleanly.
     const PING_MS: u128 = 1100;
 
+    /// Lazy backing buffers (`dmin`, `smin`, `base`, `clean` = 16 B/px) released while hidden.
+    /// Every mutating or copying accessor calls `ensure()`, preventing empty-buffer pointer UB.
+    struct CanvasScratch {
+        dmin: Vec<f32>,
+        smin: Vec<f32>,
+        base: Vec<u32>,
+        clean: Vec<u32>,
+        w: i32,
+        h: i32,
+        count: usize,
+        clean_valid: bool,
+    }
+
+    impl CanvasScratch {
+        fn new(w: i32, h: i32, count: usize) -> Self {
+            Self {
+                dmin: Vec::new(),
+                smin: Vec::new(),
+                base: Vec::new(),
+                clean: Vec::new(),
+                w,
+                h,
+                count,
+                clean_valid: false,
+            }
+        }
+
+        fn is_allocated(&self) -> bool {
+            self.dmin.len() == self.count
+                && self.smin.len() == self.count
+                && self.base.len() == self.count
+                && self.clean.len() == self.count
+        }
+
+        fn ensure(&mut self) {
+            if self.is_allocated() {
+                return;
+            }
+            self.release();
+            self.dmin = vec![f32::MAX; self.count];
+            self.smin = vec![0.0f32; self.count];
+            self.base = vec![0u32; self.count];
+            self.clean = vec![0u32; self.count];
+        }
+
+        fn release(&mut self) {
+            drop(std::mem::take(&mut self.dmin));
+            drop(std::mem::take(&mut self.smin));
+            drop(std::mem::take(&mut self.base));
+            drop(std::mem::take(&mut self.clean));
+            self.clean_valid = false;
+        }
+
+        fn resize(&mut self, w: i32, h: i32, count: usize) {
+            self.release();
+            self.w = w;
+            self.h = h;
+            self.count = count;
+        }
+
+        fn invalidate_clean(&mut self) {
+            self.clean_valid = false;
+        }
+
+        fn reset_dmin_if_allocated(&mut self, r: Region) {
+            if !self.is_allocated() {
+                return;
+            }
+            let mut dmin = FieldBuf::new(&mut self.dmin, self.w, self.h);
+            reset_region(&mut dmin, r);
+        }
+
+        fn with_fields<R>(&mut self, f: impl FnOnce(&mut FieldBuf, &mut FieldBuf) -> R) -> R {
+            self.ensure();
+            let mut dmin = FieldBuf::new(&mut self.dmin, self.w, self.h);
+            let mut smin = FieldBuf::new(&mut self.smin, self.w, self.h);
+            f(&mut dmin, &mut smin)
+        }
+
+        fn composite_over_base(&mut self, px: &mut PixelBuf, r: Region, s: &Stroke) {
+            self.ensure();
+            let base = PixelView::new(&self.base, self.w, self.h);
+            let dmin = FieldView::new(&self.dmin, self.w, self.h);
+            let smin = FieldView::new(&self.smin, self.w, self.h);
+            composite(px, Some(base), dmin, smin, r, s);
+        }
+
+        fn restore_base_and_reset(&mut self, px: &mut PixelBuf, r: Region) {
+            if !self.is_allocated() {
+                return;
+            }
+            let base = PixelView::new(&self.base, self.w, self.h);
+            restore_region(px, base, r);
+            let mut dmin = FieldBuf::new(&mut self.dmin, self.w, self.h);
+            reset_region(&mut dmin, r);
+        }
+
+        /// # Safety
+        /// `px` must be valid for reads of `self.count` `u32` pixels.
+        unsafe fn snapshot_base_from(&mut self, px: *const u32) {
+            self.ensure();
+            std::ptr::copy_nonoverlapping(px, self.base.as_mut_ptr(), self.count);
+        }
+
+        /// # Safety
+        /// `px` must be valid for reads of `self.count` `u32` pixels.
+        unsafe fn snapshot_clean_from(&mut self, px: *const u32) {
+            self.ensure();
+            std::ptr::copy_nonoverlapping(px, self.clean.as_mut_ptr(), self.count);
+            self.clean_valid = true;
+        }
+
+        /// # Safety
+        /// `px` must be valid for writes of `self.count` `u32` pixels.
+        unsafe fn restore_clean_to(&self, px: *mut u32) -> bool {
+            if !self.clean_valid || !self.is_allocated() {
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(self.clean.as_ptr(), px, self.count);
+            true
+        }
+    }
+
     pub fn canvas_thread(rx: Receiver<Cmd>) {
         unsafe {
             let (mut vx, mut vy) = (
@@ -2923,50 +3046,18 @@ mod imp {
                 return;
             };
             std::ptr::write_bytes(px, 0, count);
-            // The raster primitives below all take a bounds-checked PixelBuf/FieldBuf instead of
-            // a loose (pointer, w, h) triple — dimensions travel WITH the pointer, so a
-            // mismatched w/h can never reach them. `w`/`h` here are the SAME authoritative values
-            // the DIB/fields were sized from (this closure never resizes them), so wrapping a
-            // fresh view at each call site is just plumbing, not a borrow the loop needs to hold.
-            // (already inside canvas_thread's outer `unsafe` block — no nested `unsafe {}` needed)
+            // Only `pixbuf!` wraps the Win32 DIB (`px`); `dmin`/`smin`/`base`/`clean` live inside
+            // `CanvasScratch` so they start unallocated and release cleanly while hidden.
             macro_rules! pixbuf {
                 ($p:expr) => {
                     &mut PixelBuf::from_raw_parts($p, w, h)
-                };
-            }
-            macro_rules! pixview {
-                ($p:expr) => {
-                    PixelView::from_raw_parts($p, w, h)
-                };
-            }
-            macro_rules! fieldbuf {
-                ($p:expr) => {
-                    &mut FieldBuf::from_raw_parts($p, w, h)
-                };
-            }
-            macro_rules! fieldview {
-                ($p:expr) => {
-                    FieldView::from_raw_parts($p, w, h)
                 };
             }
 
             let mut strokes: Vec<Stroke> = Vec::new();
             let mut live: Option<Stroke> = None;
             let mut seed_counter: u32 = 0x517C_C1B7; // per-stroke texture seeds (stable grain)
-                                                     // ── the RIBBON FIELD: per-pixel min distance to the live stroke's SPINE ──
-                                                     // The element the pipeline was missing: media alpha must come from distance to the
-                                                     // stroke's polyline, not to each stamped disc (per-disc distance gave every brush a
-                                                     // chain-of-dots look and put watercolour rims around every node). `dmin` is carved
-                                                     // segment-by-segment (so it IS the polyline distance field where carved), `base` is
-                                                     // the canvas as it was when the stroke began (joints re-resolve against it — a rim
-                                                     // that becomes interior must RECEDE, which max-blend alone can't do), `live_bbox`
-                                                     // tracks what to clean afterwards. Field invariant: f32::MAX everywhere outside a
-                                                     // stroke render.
-            let mut dmin: Vec<f32> = vec![f32::MAX; count];
-            // the stroke-local LONGITUDE: arc length at the nearest spine point (valid wherever
-            // dmin is carved) — the s of the media shaders' (s, d) UV.
-            let mut smin: Vec<f32> = vec![0.0f32; count];
-            let mut base: Vec<u32> = vec![0u32; count];
+            let mut scratch = CanvasScratch::new(w, h, count);
             let mut live_bbox: Option<Region> = None;
             let mut live_arc: f32 = 0.0; // cumulative arc length of the live stroke
             let mut selected: Vec<usize> = Vec::new();
@@ -2979,13 +3070,7 @@ mod imp {
             let mut visible = false;
             let mut shown = false;
             // ── the time-fading OVERLAY: selection waveform + laser presentation layer ──
-            // These animate, so the canvas can't stay purely event-driven while one is alive: we
-            // tick a frame clock and re-stamp the overlay from `clean` (the strokes as last
-            // composited) each frame, so nothing accumulates. `frame` is the animation phase;
-            // `clean` is refreshed on every full repaint so the overlay always sits on current ink.
             let mut frame: u32 = 0;
-            let mut clean: Vec<u32> = vec![0u32; count];
-            let mut clean_valid = false;
             // the LASER trail: screen-space points, each born at an Instant so the tail fades.
             let mut laser: Vec<LaserRun> = Vec::new();
             let mut laser_live = false; // a hold is currently feeding the trail
@@ -3038,16 +3123,12 @@ mod imp {
                             // Defensive cleanup: if a previous live stroke never sent End/DropLive
                             // (e.g. panic containment), restore the distance-field invariant first.
                             if let Some(r) = live_bbox.take() {
-                                reset_region(fieldbuf!(dmin.as_mut_ptr()), r);
+                                scratch.reset_dmin_if_allocated(r);
                             }
                             seed_counter = seed_counter.wrapping_add(0x9E3779B9);
                             // snapshot the canvas: the stroke composites over THIS substrate so
                             // every joint re-resolves correctly as the field deepens.
-                            std::ptr::copy_nonoverlapping(
-                                px.cast_const(),
-                                base.as_mut_ptr(),
-                                count,
-                            );
+                            scratch.snapshot_base_from(px.cast_const());
                             live = Some(Stroke {
                                 pts: Vec::new(),
                                 color,
@@ -3075,26 +3156,13 @@ mod imp {
                                     let from = s.pts.last().copied().unwrap_or(p);
                                     let reach = (s.width / 2.0).max(1.0) + 2.0;
                                     let seg_len = (p.0 - from.0).hypot(p.1 - from.1);
-                                    let r = carve(
-                                        fieldbuf!(dmin.as_mut_ptr()),
-                                        fieldbuf!(smin.as_mut_ptr()),
-                                        from,
-                                        p,
-                                        reach,
-                                        live_arc,
-                                        seg_len,
-                                    );
+                                    let r = scratch.with_fields(|dmin, smin| {
+                                        carve(dmin, smin, from, p, reach, live_arc, seg_len)
+                                    });
                                     if seg_len.is_finite() {
                                         live_arc += seg_len;
                                     }
-                                    composite(
-                                        pixbuf!(px),
-                                        Some(pixview!(base.as_ptr())),
-                                        fieldview!(dmin.as_ptr()),
-                                        fieldview!(smin.as_ptr()),
-                                        r,
-                                        s,
-                                    );
+                                    scratch.composite_over_base(pixbuf!(px), r, s);
                                     live_bbox = Some(union(live_bbox, r));
                                     s.pts.push(p);
                                     dirty = true;
@@ -3107,18 +3175,17 @@ mod imp {
                                     let idx = strokes.len();
                                     strokes.push(s);
                                     history.push(super::UndoOp::InsertAt(idx));
-                                    clean_valid = false; // the overlay substrate must re-snapshot
+                                    scratch.invalidate_clean(); // the overlay substrate must re-snapshot
                                 }
                             }
                             if let Some(r) = live_bbox.take() {
-                                reset_region(fieldbuf!(dmin.as_mut_ptr()), r);
+                                scratch.reset_dmin_if_allocated(r);
                             }
                         }
                         Cmd::PreviewShape(opt_shape) => {
                             if let Some(s) = live.as_ref() {
                                 if let Some(r) = live_bbox.take() {
-                                    restore_region(pixbuf!(px), pixview!(base.as_ptr()), r);
-                                    reset_region(fieldbuf!(dmin.as_mut_ptr()), r);
+                                    scratch.restore_base_and_reset(pixbuf!(px), r);
                                 }
                                 let reach = (s.width / 2.0).max(1.0) + 2.0;
                                 if let Some(mut sh) = opt_shape {
@@ -3138,64 +3205,42 @@ mod imp {
                                     }
                                     let mut preview_s = s.clone();
                                     preview_s.shape = Some(sh.clone());
-                                    if let Some(r) = carve_shape(
-                                        fieldbuf!(dmin.as_mut_ptr()),
-                                        fieldbuf!(smin.as_mut_ptr()),
-                                        &sh,
-                                        reach,
-                                    ) {
-                                        composite(
-                                            pixbuf!(px),
-                                            Some(pixview!(base.as_ptr())),
-                                            fieldview!(dmin.as_ptr()),
-                                            fieldview!(smin.as_ptr()),
-                                            r,
-                                            &preview_s,
-                                        );
+                                    if let Some(r) = scratch.with_fields(|dmin, smin| {
+                                        carve_shape(dmin, smin, &sh, reach)
+                                    }) {
+                                        scratch.composite_over_base(pixbuf!(px), r, &preview_s);
                                         live_bbox = Some(r);
                                     }
                                 } else {
                                     // Re-carve freehand ink cleanly over `base`.
-                                    let mut bb: Option<Region> = None;
-                                    let mut arc = 0.0f32;
-                                    if s.pts.len() == 1 {
-                                        bb = Some(carve(
-                                            fieldbuf!(dmin.as_mut_ptr()),
-                                            fieldbuf!(smin.as_mut_ptr()),
-                                            s.pts[0],
-                                            s.pts[0],
-                                            reach,
-                                            0.0,
-                                            0.0,
-                                        ));
-                                    }
-                                    for sw in s.pts.windows(2) {
-                                        let seg_len = (sw[1].0 - sw[0].0).hypot(sw[1].1 - sw[0].1);
-                                        bb = Some(union(
-                                            bb,
-                                            carve(
-                                                fieldbuf!(dmin.as_mut_ptr()),
-                                                fieldbuf!(smin.as_mut_ptr()),
-                                                sw[0],
-                                                sw[1],
+                                    let bb = scratch.with_fields(|dmin, smin| {
+                                        let mut bb: Option<Region> = None;
+                                        let mut arc = 0.0f32;
+                                        if s.pts.len() == 1 {
+                                            bb = Some(carve(
+                                                dmin,
+                                                smin,
+                                                s.pts[0],
+                                                s.pts[0],
                                                 reach,
-                                                arc,
-                                                seg_len,
-                                            ),
-                                        ));
-                                        if seg_len.is_finite() {
-                                            arc += seg_len;
+                                                0.0,
+                                                0.0,
+                                            ));
                                         }
-                                    }
+                                        for sw in s.pts.windows(2) {
+                                            let seg_len = (sw[1].0 - sw[0].0).hypot(sw[1].1 - sw[0].1);
+                                            bb = Some(union(
+                                                bb,
+                                                carve(dmin, smin, sw[0], sw[1], reach, arc, seg_len),
+                                            ));
+                                            if seg_len.is_finite() {
+                                                arc += seg_len;
+                                            }
+                                        }
+                                        bb
+                                    });
                                     if let Some(r) = bb {
-                                        composite(
-                                            pixbuf!(px),
-                                            Some(pixview!(base.as_ptr())),
-                                            fieldview!(dmin.as_ptr()),
-                                            fieldview!(smin.as_ptr()),
-                                            r,
-                                            s,
-                                        );
+                                        scratch.composite_over_base(pixbuf!(px), r, s);
                                         live_bbox = Some(r);
                                     }
                                 }
@@ -3207,8 +3252,7 @@ mod imp {
                             // anchor arrows to nearby snapped shapes, and render via exact SDF.
                             if let Some(mut s) = live.take() {
                                 if let Some(r) = live_bbox.take() {
-                                    restore_region(pixbuf!(px), pixview!(base.as_ptr()), r);
-                                    reset_region(fieldbuf!(dmin.as_mut_ptr()), r);
+                                    scratch.restore_base_and_reset(pixbuf!(px), r);
                                 }
                                 super::translate_shape(&mut shape, -f64::from(vx), -f64::from(vy));
                                 if let neuron::shapes::Shape::Arrow { a, b } = shape {
@@ -3231,17 +3275,14 @@ mod imp {
                                     .collect();
                                 s.shape = Some(shape);
                                 if !s.pts.is_empty() {
-                                    render_stroke(
-                                        pixbuf!(px),
-                                        fieldbuf!(dmin.as_mut_ptr()),
-                                        fieldbuf!(smin.as_mut_ptr()),
-                                        &s,
-                                    );
+                                    scratch.with_fields(|dmin, smin| {
+                                        render_stroke(pixbuf!(px), dmin, smin, &s);
+                                    });
                                     let idx = strokes.len();
                                     strokes.push(s);
                                     history.push(super::UndoOp::InsertAt(idx));
                                 }
-                                clean_valid = false; // strokes changed without a full repaint
+                                scratch.invalidate_clean(); // strokes changed without a full repaint
                                 dirty = true;
                             }
                         }
@@ -3372,9 +3413,8 @@ mod imp {
                             // the ghost vanishes EXACTLY: its region restores from the snapshot.
                             if live.take().is_some() {
                                 if let Some(r) = live_bbox.take() {
-                                    restore_region(pixbuf!(px), pixview!(base.as_ptr()), r);
-                                    reset_region(fieldbuf!(dmin.as_mut_ptr()), r);
-                                    clean_valid = false; // px region was rewritten; re-snapshot
+                                    scratch.restore_base_and_reset(pixbuf!(px), r);
+                                    scratch.invalidate_clean(); // px region was rewritten; re-snapshot
                                     dirty = true;
                                 }
                             }
@@ -3634,7 +3674,7 @@ mod imp {
                                 mark_color = 0;
                                 live = None;
                                 if let Some(r) = live_bbox.take() {
-                                    reset_region(fieldbuf!(dmin.as_mut_ptr()), r);
+                                    scratch.reset_dmin_if_allocated(r);
                                 }
                                 full = true;
                             }
@@ -3697,16 +3737,6 @@ mod imp {
                                             );
                                         }
                                     }
-                                    // Free old screen-sized buffers before allocating resized replacements
-                                    // to avoid a 40 B/px simultaneous peak during display changes.
-                                    drop(std::mem::take(&mut dmin));
-                                    drop(std::mem::take(&mut smin));
-                                    drop(std::mem::take(&mut base));
-                                    drop(std::mem::take(&mut clean));
-                                    let new_dmin = vec![f32::MAX; new_count];
-                                    let new_smin = vec![0.0f32; new_count];
-                                    let new_base = vec![0u32; new_count];
-                                    let new_clean = vec![0u32; new_count];
                                     history.translate(dx, dy);
                                     surf = new_surf;
                                     hwnd = surf.hwnd();
@@ -3717,16 +3747,12 @@ mod imp {
                                     h = nh;
                                     count = new_count;
                                     std::ptr::write_bytes(px, 0, count);
-                                    dmin = new_dmin;
-                                    smin = new_smin;
-                                    base = new_base;
-                                    clean = new_clean;
+                                    scratch.resize(nw, nh, new_count);
                                     live = None;
                                     live_bbox = None;
                                     pings.clear();
                                     laser.clear();
                                     ping_wheel = None;
-                                    clean_valid = false;
                                     shown = false;
                                     full = true;
                                 }
@@ -3803,7 +3829,7 @@ mod imp {
                     // leaks along the command path) — clear its region so the committed strokes carve
                     // into a clean field; the live stroke is re-carved fresh just below.
                     if let Some(r) = live_bbox {
-                        reset_region(fieldbuf!(dmin.as_mut_ptr()), r);
+                        scratch.reset_dmin_if_allocated(r);
                     }
                     for (i, s) in strokes.iter().enumerate() {
                         // Selected ink wears a polished static Y2K CRT chromatic aberration:
@@ -3827,58 +3853,45 @@ mod imp {
                                 prev = Some(p);
                             }
                         }
-                        render_stroke(
-                            pixbuf!(px),
-                            fieldbuf!(dmin.as_mut_ptr()),
-                            fieldbuf!(smin.as_mut_ptr()),
-                            s,
-                        );
+                        scratch.with_fields(|dmin, smin| {
+                            render_stroke(pixbuf!(px), dmin, smin, s);
+                        });
                     }
                     // a live stroke survives the repaint: re-base on the fresh canvas, RE-CARVE its
                     // whole path into the now-clean field (cleared above, so it never polluted the
                     // committed strokes at a crossing), then composite it over the fresh base.
                     if let Some(s) = live.as_ref() {
-                        std::ptr::copy_nonoverlapping(px.cast_const(), base.as_mut_ptr(), count);
+                        scratch.snapshot_base_from(px.cast_const());
                         if !s.pts.is_empty() {
                             let reach = (s.width / 2.0).max(1.0) + 2.0;
-                            let mut bb: Option<Region> = None;
-                            let mut arc = 0.0f32;
-                            if s.pts.len() == 1 {
-                                bb = Some(carve(
-                                    fieldbuf!(dmin.as_mut_ptr()),
-                                    fieldbuf!(smin.as_mut_ptr()),
-                                    s.pts[0],
-                                    s.pts[0],
-                                    reach,
-                                    0.0,
-                                    0.0,
-                                ));
-                            }
-                            for sw in s.pts.windows(2) {
-                                let seg_len = (sw[1].0 - sw[0].0).hypot(sw[1].1 - sw[0].1);
-                                bb = Some(union(
-                                    bb,
-                                    carve(
-                                        fieldbuf!(dmin.as_mut_ptr()),
-                                        fieldbuf!(smin.as_mut_ptr()),
-                                        sw[0],
-                                        sw[1],
+                            let bb = scratch.with_fields(|dmin, smin| {
+                                let mut bb: Option<Region> = None;
+                                let mut arc = 0.0f32;
+                                if s.pts.len() == 1 {
+                                    bb = Some(carve(
+                                        dmin,
+                                        smin,
+                                        s.pts[0],
+                                        s.pts[0],
                                         reach,
-                                        arc,
-                                        seg_len,
-                                    ),
-                                ));
-                                arc += seg_len;
-                            }
+                                        0.0,
+                                        0.0,
+                                    ));
+                                }
+                                for sw in s.pts.windows(2) {
+                                    let seg_len = (sw[1].0 - sw[0].0).hypot(sw[1].1 - sw[0].1);
+                                    bb = Some(union(
+                                        bb,
+                                        carve(dmin, smin, sw[0], sw[1], reach, arc, seg_len),
+                                    ));
+                                    if seg_len.is_finite() {
+                                        arc += seg_len;
+                                    }
+                                }
+                                bb
+                            });
                             if let Some(r) = bb {
-                                composite(
-                                    pixbuf!(px),
-                                    Some(pixview!(base.as_ptr())),
-                                    fieldview!(dmin.as_ptr()),
-                                    fieldview!(smin.as_ptr()),
-                                    r,
-                                    s,
-                                );
+                                scratch.composite_over_base(pixbuf!(px), r, s);
                                 live_bbox = Some(r);
                             }
                         }
@@ -3887,8 +3900,7 @@ mod imp {
                     // onto THIS each frame (so nothing accumulates and the strokes never repaint
                     // just because a ping pulsed). A live stroke makes the snapshot provisional —
                     // the overlay layer doesn't run while inking anyway.
-                    std::ptr::copy_nonoverlapping(px.cast_const(), clean.as_mut_ptr(), count);
-                    clean_valid = true;
+                    scratch.snapshot_clean_from(px.cast_const());
                     dirty = true;
                 }
                 // ── the OVERLAY pass: selection waveform + laser trail + pings + the live ping
@@ -3917,9 +3929,7 @@ mod imp {
                         // selection PRISM is only ever absent here when there is no selection —
                         // every selection-state change funnels through a `full` repaint, which
                         // draws the prism INTO clean — so the laser/ping rebuild needs bare strokes.
-                        if clean_valid {
-                            std::ptr::copy_nonoverlapping(clean.as_ptr(), px, count);
-                        } else {
+                        if !scratch.restore_clean_to(px) {
                             std::ptr::write_bytes(px, 0, count);
                             for (i, s) in strokes.iter().enumerate() {
                                 if selected.contains(&i) {
@@ -3939,19 +3949,11 @@ mod imp {
                                         prev = Some(p);
                                     }
                                 }
-                                render_stroke(
-                                    pixbuf!(px),
-                                    fieldbuf!(dmin.as_mut_ptr()),
-                                    fieldbuf!(smin.as_mut_ptr()),
-                                    s,
-                                );
+                                scratch.with_fields(|dmin, smin| {
+                                    render_stroke(pixbuf!(px), dmin, smin, s);
+                                });
                             }
-                            std::ptr::copy_nonoverlapping(
-                                px.cast_const(),
-                                clean.as_mut_ptr(),
-                                count,
-                            );
-                            clean_valid = true;
+                            scratch.snapshot_clean_from(px.cast_const());
                         }
                         frame = frame.wrapping_add(1);
                         draw_laser(pixbuf!(px), &laser, now);
@@ -3986,6 +3988,10 @@ mod imp {
                 } else if !want && shown {
                     ShowWindow(hwnd, SW_HIDE);
                     shown = false;
+                }
+                if !want && live.is_none() && scratch.is_allocated() {
+                    live_bbox = None;
+                    scratch.release();
                 }
                 if shown && (dirty || full) {
                     let pos = POINT { x: vx, y: vy };

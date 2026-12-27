@@ -433,14 +433,14 @@ impl DualSenseBackend {
         mut state: DualSenseOutputState,
         is_explicit_blackout: bool,
     ) -> Result<()> {
-        if state.lightbar_rgb.is_some() || state.player_leds.is_some() || state.mute_led.is_some() {
-            let policy = crate::ambient_workplace::active_workplace_policy_arc();
-            if is_explicit_blackout {
-                policy.enforce_vid(VID_SONY)?;
-            } else {
-                policy.enforce_lighting(VID_SONY)?;
-            }
-        }
+        let class = if is_explicit_blackout {
+            crate::safety::WriteClass::BlackoutOrRelease
+        } else if state.lightbar_rgb.is_some() || state.player_leds.is_some() || state.mute_led.is_some() {
+            crate::safety::WriteClass::Lighting
+        } else {
+            crate::safety::WriteClass::HardwareConfig
+        };
+        crate::safety::gate_write(class, Some(VID_SONY))?;
         match self.bus {
             DualSenseBus::Usb => {
                 let pkt = build_usb_output_report(state);

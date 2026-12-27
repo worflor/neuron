@@ -120,43 +120,37 @@ pub fn decode_dct_relay_state(report: &[u8]) -> Option<u8> {
 }
 
 /// Live [`CapabilityBackend`] for DCT Tech USB HID Relay Boards (`0x16C0:0x05DF`).
+///
+/// Thin compatibility wrapper over [`crate::bench_assistive::UsbHidRelayBackend`] so both relay
+/// flavors share one write-gated, experimental-gated, 8/9-byte-safe implementation.
 pub struct DctRelayBackend {
     pub name: Option<String>,
-    transport: Box<dyn Transport>,
+    inner: crate::bench_assistive::UsbHidRelayBackend,
 }
 
 impl DctRelayBackend {
     #[must_use]
     pub fn new(name: Option<String>, transport: Box<dyn Transport>) -> Self {
-        Self { name, transport }
+        Self {
+            name,
+            inner: crate::bench_assistive::UsbHidRelayBackend::new(
+                std::sync::Arc::from(transport),
+                crate::bench_assistive::HidRelayFlavor::DctTech,
+                8,
+            ),
+        }
     }
 
     pub fn set_channel(&self, channel_1based: u8, on: bool) -> Result<()> {
-        let Some(pkt) = build_dct_relay_cmd(channel_1based, on) else {
-            anyhow::bail!("relay channel {channel_1based} out of range (expected 1..=8)");
-        };
-        if let Err(denial) = crate::ambient_workplace::active_workplace_policy_arc()
-            .enforce_hardware_write(VID_DCT_RELAY)
-        {
-            anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
-        }
-        self.transport.set_feature(&pkt)
+        self.inner.set_channel(channel_1based, on)
     }
 
     pub fn set_all(&self, on: bool) -> Result<()> {
-        if let Err(denial) = crate::ambient_workplace::active_workplace_policy_arc()
-            .enforce_hardware_write(VID_DCT_RELAY)
-        {
-            anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
-        }
-        self.transport.set_feature(&build_dct_relay_all_cmd(on))
+        self.inner.set_all(on)
     }
 
     pub fn read_state_mask(&self) -> Result<u8> {
-        let mut buf = [0u8; 9];
-        let n = self.transport.get_feature(&mut buf)?;
-        decode_dct_relay_state(&buf[..n])
-            .ok_or_else(|| anyhow::anyhow!("truncated DCT relay status report ({n} bytes)"))
+        Ok(self.inner.read_state()?.mask)
     }
 }
 
@@ -201,11 +195,7 @@ impl DelcomIndicatorBackend {
     }
 
     pub fn set_leds(&self, green: bool, red: bool, blue: bool) -> Result<()> {
-        if let Err(denial) =
-            crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(VID_DELCOM)
-        {
-            anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
-        }
+        crate::safety::gate_write(crate::safety::WriteClass::Lighting, Some(VID_DELCOM))?;
         let cmd = build_delcom_led_cmd(green, red, blue);
         if crate::transport::hid_schema::prefix_zero_for_unnumbered_platform() {
             let mut framed = [0u8; 9];

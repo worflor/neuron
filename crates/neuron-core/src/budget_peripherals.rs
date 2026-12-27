@@ -440,7 +440,7 @@ pub fn build_bragi_rgb_packets(pixels: &[[u8; 3]]) -> Vec<[u8; 64]> {
 impl BragiBackend {
     /// Switch Bragi device between volatile software RGB mode and onboard hardware mode.
     pub fn set_software_lighting_mode(&self, software: bool) -> anyhow::Result<()> {
-        crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(VID_CORSAIR)?;
+        crate::safety::gate_write(crate::safety::WriteClass::Lighting, Some(VID_CORSAIR))?;
         let pkt = build_bragi_set_mode(software);
         self.transport.write_output(&pkt)
     }
@@ -452,6 +452,9 @@ impl BragiBackend {
         pixels: &[[u8; 3]],
         policy: &crate::ambient_workplace::WorkplacePolicy,
     ) -> anyhow::Result<()> {
+        if crate::safety::writes_paused() {
+            anyhow::bail!("device writes are paused");
+        }
         policy.enforce_lighting(VID_CORSAIR)?;
         let open = build_bragi_open_lighting_handle();
         self.transport.write_output(&open)?;
@@ -590,6 +593,8 @@ impl Ch57xMacroPadBackend {
 
     /// Program a key/knob binding on the CH57x pad and commit to flash.
     pub fn program_key(&self, slot: u8, layer: u8, steps: &[(u8, u8)]) -> anyhow::Result<()> {
+        crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(self.vid))?;
+        crate::safety::gate_experimental_hardware_write("CH57x macro pad flash commit")?;
         let pkt = build_ch57x_key_record(slot, layer, steps);
         self.transport.write_output(&pkt)?;
         for commit in build_ch57x_commit() {
@@ -600,7 +605,8 @@ impl Ch57xMacroPadBackend {
 
     /// Set the CH57x pad onboard LED mode & color and commit.
     pub fn set_led_mode(&self, layer: u8, color: Ch57xLedColor, mode: Ch57xLedMode) -> anyhow::Result<()> {
-        crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(self.vid)?;
+        crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(self.vid))?;
+        crate::safety::gate_experimental_hardware_write("CH57x macro pad flash commit")?;
         let pkt = build_ch57x_led_record(layer, color, mode);
         self.transport.write_output(&pkt)?;
         for commit in build_ch57x_commit() {
@@ -669,8 +675,7 @@ pub const fn build_steelseries_zone_rgb_packet(zone: u8, rgb: [u8; 3]) -> [u8; 6
 impl SteelSeriesBackend {
     /// Push volatile per-key RGB updates to a SteelSeries Apex/Prism keyboard.
     pub fn push_per_key_rgb(&self, entries: &[(u8, [u8; 3])]) -> anyhow::Result<()> {
-        crate::ambient_workplace::active_workplace_policy_arc()
-            .enforce_lighting(VID_STEELSERIES)?;
+        crate::safety::gate_write(crate::safety::WriteClass::Lighting, Some(VID_STEELSERIES))?;
         for chunk in entries.chunks(15) {
             let pkt = build_steelseries_apex_per_key_packet(chunk);
             self.transport.set_feature(&pkt)?;
@@ -680,8 +685,7 @@ impl SteelSeriesBackend {
 
     /// Push a volatile zone RGB color to a SteelSeries Apex/Prism device.
     pub fn set_zone_rgb(&self, zone: u8, rgb: [u8; 3]) -> anyhow::Result<()> {
-        crate::ambient_workplace::active_workplace_policy_arc()
-            .enforce_lighting(VID_STEELSERIES)?;
+        crate::safety::gate_write(crate::safety::WriteClass::Lighting, Some(VID_STEELSERIES))?;
         let pkt = build_steelseries_zone_rgb_packet(zone, rgb);
         self.transport.set_feature(&pkt)
     }

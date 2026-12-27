@@ -157,6 +157,7 @@ impl Co2MiniBackend {
 
     /// Send the mandatory 9-byte `SET_FEATURE` handshake to start sensor streaming.
     pub fn init_stream(&self) -> Result<()> {
+        crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(VID_HOLTEK))?;
         let feat = build_co2mini_init_feature(self.key);
         self.transport.set_feature(&feat)
     }

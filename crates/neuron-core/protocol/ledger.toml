@@ -3584,3 +3584,165 @@ evidence = [
   { kind = "source", src = "benson-cooling-pad", at = "Program.cs", what = "0x0D/0x10 size=0x03 [0x00, 0x06, 0x00, 0x00] stops fan without turning off LEDs" },
   { kind = "source", src = "ehog-razerpad", at = "razerpad.c#L523-L534", what = "Tests 0x0D/0x10 tx=0x02 size=0x03 on RC21-0230 hardware (credits benson-cooling-pad for packet RE)" },
 ]
+
+# ------------------------------------------------------------------------------------------------
+# Experimental direct-wire modules (outside opcode-keyed [[fact]] tables)
+# ------------------------------------------------------------------------------------------------
+#
+# `tests/protocol_ledger.rs` checks that every non-exempt module calling `.set_feature(`,
+# `.write_output(`, or `SetVCPFeature` appears here with `status = "experimental"` until verified
+# on real hardware. Physical `actuator` and `flash-write` modules must declare a live `gate`.
+
+[[experimental_module]]
+file = "argb_ecosystem.rs"
+risk = "lighting"
+status = "experimental"
+ungated_debt = "Volatile RGB lighting writes gated by safety::writes_paused() and WorkplacePolicy; spec-derived, not yet run on real hardware."
+note = "NZXT Hue 2, HyperX wireless, and ASUS ROG wireless experimental lighting backends."
+
+[[experimental_module]]
+file = "bench_assistive.rs"
+risk = "actuator"
+status = "experimental"
+gate = "NEURON_EXPERIMENTAL_HARDWARE_WRITE"
+note = "USB HID relays (DCTTech/ucreatefun 0x16C0:0x05DF) require explicit opt-in; FNIRSI init/keepalive and HID Braille output are gated by safety::gate_write."
+
+[[experimental_module]]
+file = "budget_peripherals.rs"
+risk = "flash-write"
+status = "experimental"
+gate = "NEURON_EXPERIMENTAL_HARDWARE_WRITE"
+note = "CH57x flash commit commands require explicit opt-in; Corsair Bragi and SteelSeries volatile lighting are gated by safety::gate_write."
+
+[[experimental_module]]
+file = "ddcci.rs"
+risk = "hardware-config"
+status = "experimental"
+ungated_debt = "VESA MCCS monitor VCP writes gated by safety::gate_write(None); luminance uses Lighting, other VCPs use HardwareConfig. Experimental across non-tested panels."
+note = "DXVA2/DDC-CI monitor control backend (brightness, contrast, volume, mute, input, power)."
+
+[[experimental_module]]
+file = "desk_hardware.rs"
+risk = "hardware-config"
+status = "experimental"
+ungated_debt = "Mic mute and volatile HyperX QuadCast 2 S RGB gated by safety::gate_write / writes_paused() + WorkplacePolicy; CoolingHubBackend is read-only."
+note = "Desk audio (Shure/HyperX) and read-only cooling hub telemetry backends."
+
+[[experimental_module]]
+file = "desk_rescue.rs"
+risk = "hardware-config"
+status = "experimental"
+ungated_debt = "Stream Dock CRT wake/sleep/keepalive/brightness/clear commands gated by safety::gate_write; spec-derived, not yet run on real hardware."
+note = "Mirabox/Stream Dock CRT LCD macro deck backend."
+
+[[experimental_module]]
+file = "dualsense.rs"
+risk = "hardware-config"
+status = "experimental"
+ungated_debt = "Reversible controller lighting/rumble/trigger state gated by safety::gate_write (BlackoutOrRelease / Lighting / HardwareConfig); not yet run on real hardware."
+note = "Sony DualSense USB/Bluetooth output backend."
+
+[[experimental_module]]
+file = "eink_industrial.rs"
+risk = "actuator"
+status = "experimental"
+gate = "NEURON_EXPERIMENTAL_HARDWARE_WRITE"
+note = "DctRelayBackend delegates to UsbHidRelayBackend (NEURON_EXPERIMENTAL_HARDWARE_WRITE); Delcom indicator LEDs use safety::gate_write(Lighting)."
+
+[[experimental_module]]
+file = "env_desk.rs"
+risk = "read-init"
+status = "experimental"
+ungated_debt = "CO2Mini SET_FEATURE stream-init handshake gated by safety::gate_write(HardwareConfig); spec-derived, not yet run on real hardware."
+note = "Holtek/ZyAura CO2Mini sensor init handshake."
+
+[[experimental_module]]
+file = "flight_panels.rs"
+risk = "lighting"
+status = "experimental"
+ungated_debt = "Saitek Pro Flight panel LED/LCD feature reports gated by safety::gate_write(Lighting); spec-derived, not yet run on real hardware."
+note = "Saitek/Logitech Pro Flight Switch/Multi/Radio panel display backend."
+
+[[experimental_module]]
+file = "haptics_universal.rs"
+risk = "actuator"
+status = "experimental"
+gate = "NEURON_HAPTICS_WRITE"
+note = "USB-IF HUTRR 63 ManualTrigger haptic output gated behind NEURON_HAPTICS_WRITE (stop remains permitted for teardown) and safety::gate_write."
+
+[[experimental_module]]
+file = "hid_haptics.rs"
+risk = "actuator"
+status = "experimental"
+gate = "NEURON_HAPTICS_WRITE"
+note = "XInput-HID shadow verified on PowerA pad 2026-09-30; non-shadow HID PID motors stay gated behind NEURON_HAPTICS_WRITE."
+
+[[experimental_module]]
+file = "hid_telephony.rs"
+risk = "lighting"
+status = "experimental"
+ungated_debt = "USB-IF HID Telephony LED output reports gated by safety::gate_write(Lighting, self.vid); not yet run on real hardware."
+note = "HID Telephony headset/speakerphone mute/ring LED backend."
+
+[[experimental_module]]
+file = "legacy_surfaces.rs"
+risk = "lighting"
+status = "experimental"
+ungated_debt = "SpaceMouse and PowerMate LED output reports gated by safety::gate_write(Lighting); spec-derived, not yet run on real hardware."
+note = "3DConnexion SpaceMouse and Griffin PowerMate indicator LED backends."
+
+[[experimental_module]]
+file = "nintendo.rs"
+risk = "hardware-config"
+status = "experimental"
+ungated_debt = "Wii Remote and Switch controller LED/rumble/subcommands gated by safety::gate_write; spec-derived, not yet run on real hardware."
+note = "Nintendo Wii Remote and Switch Pro/Joy-Con backends."
+
+[[experimental_module]]
+file = "oem_rgb.rs"
+risk = "lighting"
+status = "experimental"
+ungated_debt = "Volatile OEM laptop RGB writes gated by safety::writes_paused() and WorkplacePolicy; spec-derived, not yet run on real hardware."
+note = "OEM keyboard RGB backends (AlienFX ELC, Lenovo Legion, etc.)."
+
+[[experimental_module]]
+file = "pos_rhythm_scales.rs"
+risk = "hardware-config"
+status = "experimental"
+ungated_debt = "GHL magic-wake and USB scale tare feature reports gated by safety::gate_write(HardwareConfig); PCsensor pedal reads remain ungated."
+note = "Guitar Hero Live dongle, USB HID scale, and PCsensor footswitch backends."
+
+[[experimental_module]]
+file = "retro_adapters.rs"
+risk = "hardware-config"
+status = "experimental"
+ungated_debt = "DualShock 3 rumble/LED writes gated by safety::gate_write (Lighting for LED-only, HardwareConfig when motors enabled); spec-derived."
+note = "GameCube adapter and Sony DualShock 3 backends."
+
+[[experimental_module]]
+file = "status_beacon.rs"
+risk = "lighting"
+status = "experimental"
+ungated_debt = "Blink(1), Luxafor, and Kuando indicator LED/keepalive writes gated by safety::gate_write; spec-derived, not yet run on real hardware."
+note = "USB HID desktop status beacon lighting backends."
+
+[[experimental_module]]
+file = "streamdeck.rs"
+risk = "hardware-config"
+status = "experimental"
+ungated_debt = "Elgato Stream Deck brightness/key images use Lighting and reset uses HardwareConfig via safety::gate_write; spec-derived, not yet run on real hardware."
+note = "Elgato Stream Deck HID backend."
+
+[[experimental_module]]
+file = "studio_control.rs"
+risk = "lighting"
+status = "experimental"
+ungated_debt = "Blackmagic Speed Editor button/jog LED writes gated by safety::gate_write(Lighting); auth challenge uses read/feature handshake."
+note = "Blackmagic DaVinci Speed Editor HID backend."
+
+[[experimental_module]]
+file = "xkeys.rs"
+risk = "lighting"
+status = "experimental"
+ungated_debt = "P.I. Engineering X-keys indicator and key backlight reports gated by safety::gate_write(Lighting); spec-derived, not yet run on real hardware."
+note = "P.I. Engineering X-keys HID backend."

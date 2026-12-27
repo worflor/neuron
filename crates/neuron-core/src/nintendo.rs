@@ -1133,7 +1133,7 @@ impl WiimoteBackend {
     }
 
     pub fn set_player_leds(&self, led_mask: u8) -> Result<()> {
-        crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(VID_NINTENDO)?;
+        crate::safety::gate_write(crate::safety::WriteClass::Lighting, Some(VID_NINTENDO))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         let pkt = wiimote_led_report(led_mask, self.rumble_active.load(Ordering::Relaxed));
@@ -1141,6 +1141,7 @@ impl WiimoteBackend {
     }
 
     pub fn set_rumble(&self, on: bool) -> Result<()> {
+        crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(VID_NINTENDO))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         self.transport.write_output(&[WIIMOTE_OUT_RUMBLE, u8::from(on)])?;
@@ -1462,7 +1463,7 @@ impl SwitchControllerBackend {
     }
 
     pub fn set_player_leds(&self, solid_mask: u8, flash_mask: u8) -> Result<()> {
-        crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(VID_NINTENDO)?;
+        crate::safety::gate_write(crate::safety::WriteClass::Lighting, Some(VID_NINTENDO))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         let byte = (solid_mask & 0x0F) | ((flash_mask & 0x0F) << 4);

@@ -99,13 +99,29 @@ const NORMAL_MODE: u8 = 0x00;
 /// (dialect-routed), so a non-razer family can't be handed a razer-framed mode packet. This raw form
 /// is for the RAZER-EXPLICIT paths only (`ensure_custody`, the CLI `mode` verb).
 pub fn set_device_mode(d: &Device, mode: u8) -> Result<[u8; 80]> {
-    if writes_paused() {
-        bail!("device writes are paused");
-    }
+    set_device_mode_for(d, mode, crate::safety::WriteClass::HardwareConfig)
+}
+
+/// [`set_device_mode`] tagged with the caller's [`WriteClass`](crate::safety::WriteClass) so
+/// volatile lighting custody flips remain permitted when `allow_lighting` is true under
+/// `enterprise_restricted()`.
+pub(crate) fn set_device_mode_for(
+    d: &Device,
+    mode: u8,
+    class: crate::safety::WriteClass,
+) -> Result<[u8; 80]> {
+    crate::safety::gate_write(class, Some(d.def.vendor_id))?;
     if refuses_mode_writes(&d.def) {
         bail!("{} never takes device-mode writes", d.def.name);
     }
-    d.exec_dynamic(CLASS_DEVICE_MODE, ID_DEVICE_MODE_SET, 0x02, &[mode, 0x00])
+    d.exec_classed_tx(
+        d.def.transaction_id,
+        CLASS_DEVICE_MODE,
+        ID_DEVICE_MODE_SET,
+        0x02,
+        &[mode, 0x00],
+        class,
+    )
 }
 
 /// Razer Tartarus Pro: it resets when it receives a device-mode write (`razerkbd_driver.c`
@@ -142,7 +158,7 @@ pub fn ensure_custody(d: &Device) -> u8 {
             let _ = set_device_mode(d, DRIVER_MODE);
         }
         crate::registry::Custody::Firmware if prior == Some(DRIVER_MODE) => {
-            let _ = set_device_mode(d, NORMAL_MODE);
+            let _ = set_device_mode_for(d, NORMAL_MODE, crate::safety::WriteClass::BlackoutOrRelease);
         }
         _ => {}
     }
@@ -1965,12 +1981,10 @@ fn ensure_cooling_pad_target(d: &Device) -> Result<()> {
 }
 
 /// Set the Razer Laptop Cooling Pad (`1532:0F43`) fan speed (`500..=3200 RPM`, 50 RPM steps).
-/// Gated by `writes_paused()`, VID/PID `1532:0F43`, and `NEURON_COOLING_PAD_FAN_WRITE=1`.
+/// Gated by `safety::gate_write(HardwareConfig)`, VID/PID `1532:0F43`, and `NEURON_COOLING_PAD_FAN_WRITE=1`.
 /// Returns the quantized RPM written to the device.
 pub fn set_cooling_pad_fan_rpm(d: &Device, rpm: u16) -> Result<u16> {
-    if writes_paused() {
-        bail!("[writes paused]");
-    }
+    crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(d.def.vendor_id))?;
     ensure_cooling_pad_target(d)?;
     let (payload, applied_rpm) = build_cooling_pad_fan_rpm_payload(rpm)?;
     if !cooling_pad_fan_write_enabled() {
@@ -1978,35 +1992,38 @@ pub fn set_cooling_pad_fan_rpm(d: &Device, rpm: u16) -> Result<u16> {
             "cooling pad fan write (0x0D/0x01) is gated until confirmed on owner hardware — set NEURON_COOLING_PAD_FAN_WRITE=1 to enable"
         );
     }
-    d.exec_dynamic_tx(
+    d.exec_classed_tx(
         COOLING_PAD_TX,
         CLASS_COOLING,
         ID_COOLING_FAN_RPM_SET,
         COOLING_PAD_DATA_SIZE,
         &payload,
+        crate::safety::WriteClass::HardwareConfig,
     )
     .map_err(|e| anyhow::anyhow!("cooling pad fan RPM write (0x0D/0x01) was not accepted: {e}"))?;
     Ok(applied_rpm)
 }
 
 /// Turn off / release the Razer Laptop Cooling Pad (`1532:0F43`) fan while leaving LEDs on.
-/// Gated by `writes_paused()`, VID/PID `1532:0F43`, and `NEURON_COOLING_PAD_FAN_WRITE=1`.
+/// Gated by `safety::gate_write(BlackoutOrRelease)`, VID/PID `1532:0F43`, and `NEURON_COOLING_PAD_FAN_WRITE=1`.
 pub fn set_cooling_pad_fan_off(d: &Device) -> Result<()> {
-    if writes_paused() {
-        bail!("[writes paused]");
-    }
+    crate::safety::gate_write(
+        crate::safety::WriteClass::BlackoutOrRelease,
+        Some(d.def.vendor_id),
+    )?;
     ensure_cooling_pad_target(d)?;
     if !cooling_pad_fan_write_enabled() {
         bail!(
             "cooling pad fan-off write (0x0D/0x10) is gated until confirmed on owner hardware — set NEURON_COOLING_PAD_FAN_WRITE=1 to enable"
         );
     }
-    d.exec_dynamic_tx(
+    d.exec_classed_tx(
         COOLING_PAD_TX,
         CLASS_COOLING,
         ID_COOLING_FAN_OFF,
         COOLING_PAD_DATA_SIZE,
         &[0x00, 0x06, 0x00, 0x00],
+        crate::safety::WriteClass::BlackoutOrRelease,
     )
     .map_err(|e| anyhow::anyhow!("cooling pad fan-off write (0x0D/0x10) was not accepted: {e}"))?;
     Ok(())

@@ -183,7 +183,24 @@ impl SimpleHapticsController {
     }
 
     /// Send a manual haptic feedback trigger over `t`.
+    ///
+    /// Triggering waveforms (`waveform_ordinal != ORDINAL_STOP`) requires `NEURON_HAPTICS_WRITE=1`
+    /// and passes [`crate::safety::gate_write`]; `stop` uses `WriteClass::BlackoutOrRelease`.
     pub fn send_trigger(&self, t: &dyn Transport, cmd: HapticsCommand) -> Result<()> {
+        let is_stop = cmd.waveform_ordinal == ORDINAL_STOP;
+        let class = if is_stop {
+            crate::safety::WriteClass::BlackoutOrRelease
+        } else {
+            crate::safety::WriteClass::HardwareConfig
+        };
+        crate::safety::gate_write(class, None)?;
+        if !is_stop {
+            let enabled = std::env::var_os("NEURON_HAPTICS_WRITE")
+                .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
+            if !enabled {
+                bail!("experimental HID haptics trigger is gated: set NEURON_HAPTICS_WRITE=1 to opt in");
+            }
+        }
         let Some(report) = self.encode_trigger(cmd) else {
             bail!("failed to encode HUTRR 63 ManualTrigger output report");
         };

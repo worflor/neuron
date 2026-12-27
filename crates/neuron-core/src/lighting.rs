@@ -1651,7 +1651,7 @@ impl<'a> Lights<'a> {
                 .unwrap_or(0)
                 != 0x03
             {
-                crate::writes::set_device_mode(dev, 0x03)?;
+                crate::writes::set_device_mode_for(dev, 0x03, crate::safety::WriteClass::Lighting)?;
             }
             *controlled = true;
         }

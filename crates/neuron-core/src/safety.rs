@@ -125,6 +125,77 @@ pub fn writes_paused() -> bool {
     WRITES_PAUSED.load(Ordering::SeqCst)
 }
 
+/// Environment variable that opts into experimental physical-actuator or hardware-config writes
+/// that have not yet been verified on real hardware.
+pub const EXPERIMENTAL_HARDWARE_WRITE_ENV: &str = "NEURON_EXPERIMENTAL_HARDWARE_WRITE";
+
+/// True when `NEURON_EXPERIMENTAL_HARDWARE_WRITE` is set to a truthy value (not empty, `"0"`, or `"false"`).
+#[must_use]
+pub fn experimental_hardware_write_enabled() -> bool {
+    std::env::var_os(EXPERIMENTAL_HARDWARE_WRITE_ENV)
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+}
+
+/// Gate an experimental write whose physical side effects (relays, cooling curves, flash/EEPROM)
+/// have not yet been run on real hardware.
+pub fn gate_experimental_hardware_write(target: &str) -> anyhow::Result<()> {
+    if experimental_hardware_write_enabled() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "experimental hardware write to {target} is gated: set {EXPERIMENTAL_HARDWARE_WRITE_ENV}=1 to opt in"
+    )
+}
+
+/// Category of hardware write checked by [`gate_write`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteClass {
+    /// Device configuration, actuators, mode switches, or bus-level state changes.
+    HardwareConfig,
+    /// Volatile lighting, brightness, or indicator LED writes.
+    Lighting,
+    /// Returning hardware to firmware custody or blacking out active outputs.
+    /// Still honors `writes_paused()` and `vid_policy`, never blocked by `!allow_lighting`
+    /// or `!allow_hardware_writes`.
+    BlackoutOrRelease,
+    /// Assistive output (e.g. HID Braille displays): honors `writes_paused()` and `vid_policy`,
+    /// never blocked by `!allow_lighting` or `!allow_hardware_writes`.
+    Assistive,
+}
+
+/// Enforce both the process-wide `writes_paused()` kill-switch and the active `WorkplacePolicy`.
+///
+/// Fails closed when `vid` is `None` and `VidPolicy::AllowList(_)` is active.
+pub fn gate_write(class: WriteClass, vid: Option<u16>) -> anyhow::Result<()> {
+    if writes_paused() {
+        anyhow::bail!("device writes are paused");
+    }
+    let policy = crate::ambient_workplace::active_workplace_policy_arc();
+    if let Some(v) = vid {
+        policy.enforce_vid(v)?;
+    } else if matches!(policy.vid_policy, crate::ambient_workplace::VidPolicy::AllowList(_)) {
+        anyhow::bail!("workplace policy denied usb-vid: unknown vendor id under enterprise allowlist");
+    }
+    match class {
+        WriteClass::HardwareConfig => {
+            if !policy.allow_hardware_writes {
+                anyhow::bail!(
+                    "workplace policy denied hardware-write: hardware configuration writes disabled by workplace policy"
+                );
+            }
+        }
+        WriteClass::Lighting => {
+            if !policy.allow_lighting {
+                anyhow::bail!(
+                    "workplace policy denied lighting: lighting output disabled by workplace policy"
+                );
+            }
+        }
+        WriteClass::BlackoutOrRelease | WriteClass::Assistive => {}
+    }
+    Ok(())
+}
+
 pub fn set_state(state: SafetyState) {
     set_input_armed(state.input_armed);
     set_writes_paused(state.writes_paused);
@@ -283,5 +354,50 @@ mod tests {
     fn live_operation_lease_refuses_while_disarmed() {
         assert!(!input_armed());
         assert!(while_input_armed().is_none());
+    }
+
+    #[test]
+    fn gate_write_enforces_pause_policy_and_unknown_vid() {
+        use crate::ambient_workplace::{
+            set_session_workplace_policy, VidPolicy, WorkplacePolicy,
+        };
+        let _r = Restore::acquire();
+        set_writes_paused(false);
+        set_session_workplace_policy(WorkplacePolicy::default());
+        assert!(gate_write(WriteClass::HardwareConfig, Some(0x1532)).is_ok());
+        assert!(gate_write(WriteClass::Lighting, None).is_ok());
+
+        set_writes_paused(true);
+        assert!(gate_write(WriteClass::Lighting, Some(0x1532)).is_err());
+        assert!(gate_write(WriteClass::BlackoutOrRelease, Some(0x1532)).is_err());
+        set_writes_paused(false);
+
+        let mut restricted = WorkplacePolicy::enterprise_restricted();
+        restricted.vid_policy = VidPolicy::AllowList(vec![0x1532]);
+        set_session_workplace_policy(restricted);
+        assert!(gate_write(WriteClass::HardwareConfig, Some(0x1532)).is_err());
+        assert!(gate_write(WriteClass::Lighting, Some(0x1532)).is_ok());
+        assert!(gate_write(WriteClass::BlackoutOrRelease, Some(0x1532)).is_ok());
+        assert!(gate_write(WriteClass::Assistive, Some(0x1532)).is_ok());
+        assert!(gate_write(WriteClass::Lighting, Some(0x046D)).is_err());
+        assert!(gate_write(WriteClass::Lighting, None).is_err());
+        assert!(gate_write(WriteClass::Assistive, None).is_err());
+        set_session_workplace_policy(WorkplacePolicy::default());
+    }
+
+    #[test]
+    fn experimental_hardware_write_gate_defaults_closed() {
+        let _r = Restore::acquire();
+        let saved = std::env::var_os(EXPERIMENTAL_HARDWARE_WRITE_ENV);
+        std::env::remove_var(EXPERIMENTAL_HARDWARE_WRITE_ENV);
+        assert!(gate_experimental_hardware_write("test-relay").is_err());
+        std::env::set_var(EXPERIMENTAL_HARDWARE_WRITE_ENV, "0");
+        assert!(gate_experimental_hardware_write("test-relay").is_err());
+        std::env::set_var(EXPERIMENTAL_HARDWARE_WRITE_ENV, "1");
+        assert!(gate_experimental_hardware_write("test-relay").is_ok());
+        match saved {
+            Some(v) => std::env::set_var(EXPERIMENTAL_HARDWARE_WRITE_ENV, v),
+            None => std::env::remove_var(EXPERIMENTAL_HARDWARE_WRITE_ENV),
+        }
     }
 }

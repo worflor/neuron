@@ -959,23 +959,39 @@ impl DdcMonitorBackend {
         self.transport.get_vcp(vcp)
     }
 
-    pub fn write_vcp(&self, vcp: u8, value: u16) -> Result<()> {
+    fn send_vcp(&self, vcp: u8, value: u16, class: crate::safety::WriteClass) -> Result<()> {
+        crate::safety::gate_write(class, None)?;
         self.transport.set_vcp(vcp, value)
+    }
+
+    pub fn write_vcp(&self, vcp: u8, value: u16) -> Result<()> {
+        let class = if vcp == VCP_LUMINANCE {
+            crate::safety::WriteClass::Lighting
+        } else {
+            crate::safety::WriteClass::HardwareConfig
+        };
+        self.send_vcp(vcp, value, class)
     }
 
     /// Switch monitor active input source (VCP `0x60`, e.g. HDMI-1 / DP-1 / USB-C).
     pub fn set_input_source(&self, input: MonitorInputSource) -> Result<()> {
-        self.transport.set_vcp(VCP_INPUT_SOURCE, input.to_vcp_value())
+        self.send_vcp(
+            VCP_INPUT_SOURCE,
+            input.to_vcp_value(),
+            crate::safety::WriteClass::HardwareConfig,
+        )
     }
 
     /// Switch input on LG monitors requiring private VCP `0xF4` with host source address `0x50`.
     pub fn set_lg_private_input(&self, value: u16) -> Result<()> {
+        crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, None)?;
         self.transport
             .set_vcp_with_host(DDCCI_LG_HOST_ADDR, VCP_LG_INPUT_SOURCE, value)
     }
 
     /// Switch to a named [`MonitorInputSlot`] (standard `0x60` or LG private `0xF4`).
     pub fn set_input_slot(&self, slot: &MonitorInputSlot) -> Result<()> {
+        crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, None)?;
         if slot.use_lg_private_host {
             self.transport
                 .set_vcp_with_host(DDCCI_LG_HOST_ADDR, slot.vcp_code, slot.value)
@@ -1024,7 +1040,7 @@ impl DdcMonitorBackend {
         let p = percent.min(100);
         let max = self.resolve_max(VCP_AUDIO_VOLUME, &self.cached_max_volume)?;
         let raw = ((u32::from(p) * u32::from(max) + 50) / 100) as u16;
-        self.transport.set_vcp(VCP_AUDIO_VOLUME, raw)?;
+        self.send_vcp(VCP_AUDIO_VOLUME, raw, crate::safety::WriteClass::HardwareConfig)?;
         Ok(p)
     }
 
@@ -1033,18 +1049,26 @@ impl DdcMonitorBackend {
         let p = percent.min(100);
         let max = self.resolve_max(VCP_CONTRAST, &self.cached_max_contrast)?;
         let raw = ((u32::from(p) * u32::from(max) + 50) / 100) as u16;
-        self.transport.set_vcp(VCP_CONTRAST, raw)?;
+        self.send_vcp(VCP_CONTRAST, raw, crate::safety::WriteClass::HardwareConfig)?;
         Ok(p)
     }
 
     /// Set monitor speaker mute state (VCP `0x8D`: `1` = mute, `2` = unmute per MCCS 2.2a).
     pub fn set_mute(&self, muted: bool) -> Result<()> {
-        self.transport.set_vcp(VCP_AUDIO_MUTE, if muted { 0x01 } else { 0x02 })
+        self.send_vcp(
+            VCP_AUDIO_MUTE,
+            if muted { 0x01 } else { 0x02 },
+            crate::safety::WriteClass::HardwareConfig,
+        )
     }
 
     /// Set monitor power mode (VCP `0xD6`: On / Standby / Off).
     pub fn set_power_mode(&self, mode: MonitorPowerMode) -> Result<()> {
-        self.transport.set_vcp(VCP_POWER_MODE, mode as u16)
+        self.send_vcp(
+            VCP_POWER_MODE,
+            mode as u16,
+            crate::safety::WriteClass::HardwareConfig,
+        )
     }
 }
 
@@ -1072,7 +1096,7 @@ impl CapabilityBackend for DdcMonitorBackend {
         let p = percent.min(100);
         let max = self.resolve_max(VCP_LUMINANCE, &self.cached_max_luminance)?;
         let raw = ((u32::from(p) * u32::from(max) + 50) / 100) as u16;
-        self.transport.set_vcp(VCP_LUMINANCE, raw)?;
+        self.send_vcp(VCP_LUMINANCE, raw, crate::safety::WriteClass::Lighting)?;
         Ok(p)
     }
 }

@@ -354,15 +354,12 @@ impl StatusBeaconBackend {
             BeaconKind::LuxaforFlag => VID_LUXAFOR,
             BeaconKind::KuandoBusylight => VID_KUANDO,
         };
-        let policy = crate::ambient_workplace::active_workplace_policy_arc();
-        let check = if is_explicit_blackout {
-            policy.enforce_vid(vid)
+        let class = if is_explicit_blackout {
+            crate::safety::WriteClass::BlackoutOrRelease
         } else {
-            policy.enforce_lighting(vid)
+            crate::safety::WriteClass::Lighting
         };
-        if let Err(denial) = check {
-            anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
-        }
+        crate::safety::gate_write(class, Some(vid))?;
         match self.kind {
             BeaconKind::Blink1 => {
                 let pkt = blink1_set_rgb(r, g, b, 0);
@@ -386,9 +383,7 @@ impl StatusBeaconBackend {
             BeaconKind::LuxaforFlag => VID_LUXAFOR,
             BeaconKind::KuandoBusylight => VID_KUANDO,
         };
-        if let Err(denial) = crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(vid) {
-            anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
-        }
+        crate::safety::gate_write(crate::safety::WriteClass::Lighting, Some(vid))?;
         match self.kind {
             BeaconKind::Blink1 => {
                 let ms = u32::from(timeout_secs.max(1)) * 1000;

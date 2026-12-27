@@ -235,19 +235,6 @@ impl<'a, T: Copy> RasterView<'a, T> {
         }
     }
 
-    /// Wrap a raw const pointer whose extent the caller has verified out-of-band.
-    ///
-    /// # Safety
-    /// `px` must be valid for reads of `w * h` contiguous `T`s for the lifetime `'a`.
-    pub unsafe fn from_raw_parts(px: *const T, w: i32, h: i32) -> Self {
-        RasterView {
-            px,
-            w,
-            h,
-            _marker: PhantomData,
-        }
-    }
-
     #[inline]
     #[allow(dead_code)] // part of the seam's complete surface; exercised by the raster tests today
     pub fn w(&self) -> i32 {

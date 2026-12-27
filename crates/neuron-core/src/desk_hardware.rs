@@ -336,8 +336,7 @@ impl DeskAudioBackend {
 
     /// Set hardware mute / mute LED on supported microphones (policy-gated).
     pub fn set_mute(&self, muted: bool) -> Result<()> {
-        crate::ambient_workplace::active_workplace_policy_arc()
-            .enforce_hardware_write(self.vid)?;
+        crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(self.vid))?;
         match self.family {
             DeskAudioFamily::ShureMv7 => {
                 let pkt = encode_shure_mv7_mute_cmd(muted);
@@ -359,6 +358,9 @@ impl DeskAudioBackend {
         pixels: &[[u8; 3]],
         policy: &crate::ambient_workplace::WorkplacePolicy,
     ) -> Result<()> {
+        if crate::safety::writes_paused() {
+            anyhow::bail!("device writes are paused");
+        }
         policy.enforce_lighting(self.vid)?;
         ensure!(
             self.family == DeskAudioFamily::HyperXQuadCast2S,

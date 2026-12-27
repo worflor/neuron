@@ -266,6 +266,9 @@ pub fn export_bundle(slug: &str) -> Result<String, String> {
 
 /// Import a user effect from a TOML bundle string.
 pub fn import_bundle(text: &str) -> Result<Saved, String> {
+    crate::ambient_workplace::active_workplace_policy_arc()
+        .enforce_signed_bundle(false)
+        .map_err(|d| d.to_string())?;
     let bundle: UserEffectBundle = toml::from_str(text).map_err(|e| format!("not a saved-effect bundle: {e}"))?;
     let name = bundle.name.trim();
     if name.is_empty() {
