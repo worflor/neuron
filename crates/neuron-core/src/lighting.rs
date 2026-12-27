@@ -1636,6 +1636,9 @@ impl<'a> Lights<'a> {
         px: &[Rgb],
         controlled: &mut bool,
     ) -> anyhow::Result<()> {
+        if def.protocol.is_razer() && def.custom_frame.is_none() {
+            return Ok(());
+        }
         if !*controlled {
             if dev.def.custody() == crate::registry::Custody::Firmware
                 || crate::writes::refuses_mode_writes(&dev.def)
@@ -1751,6 +1754,11 @@ impl<'a> Lights<'a> {
         mut stop: impl FnMut() -> bool,
     ) -> anyhow::Result<()> {
         use std::time::{Duration, Instant};
+        if self.def.protocol.is_razer() && self.def.custom_frame.is_none() {
+            // Native-effect-only Razer device (no per-zone custom-frame protocol): do not force
+            // driver-mode custody or emit unverified 0x0F/0x03 custom-frame writes.
+            return Ok(());
+        }
         self.ensure_control()?;
         if !self.def.protocol.is_razer() {
             return self.animate_family(fps, produce, secs, stop);

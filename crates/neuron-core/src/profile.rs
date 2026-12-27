@@ -742,8 +742,13 @@ impl Profile {
             let mut any = false;
             for (def, pid, path) in lit_devices(devices.registry()) {
                 if !keep_going() { break; }
+                let Some(l) = def.lighting.clone() else {
+                    continue;
+                };
+                if l.protocol.is_razer() && l.custom_frame.is_none() {
+                    continue;
+                }
                 if let Ok(d) = Device::open_path(def.clone(), pid, &path) {
-                    let l = def.lighting.clone().expect("lit device has lighting");
                     let cells = crate::pattern::Compositor::from_defs(&self.lighting)
                         .render(l.rows, l.cols, 0.0);
                     let mut canvas = lighting::Canvas::new(l.rows, l.cols);
@@ -919,10 +924,15 @@ pub fn capture_from_device(
         if let Ok(b) = crate::capability::brightness_percent(d) {
             p.brightness = Some(b);
         }
-        if let Ok(secs) = crate::capability::idle_timeout_secs(d) {
-            p.idle_secs = Some(u32::from(secs));
+        if d.def.supports(crate::registry::Capability::Battery) {
+            if let Ok(secs) = crate::capability::idle_timeout_secs(d) {
+                p.idle_secs = Some(u32::from(secs));
+            }
         }
-        if d.def.dialect == "razer" {
+        if d.def.dialect == "razer"
+            && (d.def.supports(crate::registry::Capability::Dpi)
+                || d.def.supports(crate::registry::Capability::SetDpi))
+        {
             if let Ok(lvl) = writes::lift_off_distance(d) {
                 p.lod = Some(lvl.min(2));
             }

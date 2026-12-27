@@ -368,7 +368,7 @@ fn schedule_static_dpi_flash(
         }
         let Some(def) = reg.find_for_pipe(&info).cloned() else { continue };
         let Some(ldef) = def.lighting.clone() else { continue };
-        if !ldef.protocol.is_razer() {
+        if !ldef.protocol.is_razer() || ldef.custom_frame.is_none() {
             continue;
         }
         let Some(scene) = restorable_static_scene(info.pid) else { continue };
@@ -1424,6 +1424,7 @@ impl AppRuntime {
     pub fn light_fps_default(&self) -> Option<(u32, bool)> {
         self.selected_def()
             .and_then(|d| d.lighting)
+            .filter(|l| !l.protocol.is_razer() || l.custom_frame.is_some())
             .map(|l| match l.protocol {
                 neuron::lighting::Protocol::Legacy => (30, true),
                 _ => (30, false),
@@ -1548,6 +1549,12 @@ impl AppRuntime {
                                 .lighting
                                 .clone()
                                 .ok_or_else(|| "device has no lighting".to_string())?;
+                            if ldef.protocol.is_razer() && ldef.custom_frame.is_none() {
+                                return Err(
+                                    "device supports native effects only (no per-zone custom-frame protocol)"
+                                        .to_string(),
+                                );
+                            }
                             let target = neuron::pattern::SurfaceIdentity { pid: i.pid, unit: i.instance(), plane: "base".into(), dimensions: (ldef.rows, ldef.cols) };
                             let mut live = neuron::pattern::LiveComposite::new(target, defs.clone()).map_err(|e| format!("scene: {e:?}"))?;
                             {
@@ -2382,32 +2389,45 @@ pub fn read_perf_snapshot(pid: u16, unit: &str, dialect: &str) -> PerfSnapshot {
     let Ok(d) = Device::open_path(def.clone(), i.pid, &i.path) else {
         return snap;
     };
-    snap.idle_secs = cap::idle_timeout_secs(&d).ok();
+    if def.supports(neuron::registry::Capability::Battery) {
+        snap.idle_secs = cap::idle_timeout_secs(&d).ok();
+    }
     // The ACTIVE getter (0x04/0x86) is the user's REAL cycle; the slot-table fallback
     // (0x04/0x83) covers boards without 0x86 — seeding the editor from the slot table is how
     // a stray apply CORRUPTED the user's onboard cycle with factory stages (live incident
     // 2026-07-07). Bind the reply ONCE — both the stage list and the active index decode from
     // the same buffer (identical layout for either getter).
-    if let Ok(s) = d.run("dpi_stages_active").or_else(|_| d.run("dpi_stages")) {
-        snap.dpi_stages = neuron::writes::decode_dpi_stages(&s);
-        snap.dpi_active = neuron::writes::decode_dpi_active(&s);
-    }
-    // Asymmetric LOD first (device reports split mode); else symmetric level.
-    snap.lod_async_capable = neuron::writes::supports_lod_async(&d);
-    snap.lod_async = if snap.lod_async_capable {
-        neuron::writes::lift_off_async(&d)
-    } else {
-        None
-    };
-    if snap.lod_async.is_none() {
-        match neuron::writes::lift_off_distance(&d) {
-            Ok(l) => snap.lod_level = Some(l.min(2)),
-            Err(e) => eprintln!("[perf] lift_off_distance read failed on PID {pid:04x}: {e}"),
+    if def.commands.contains_key("dpi_stages_active")
+        || def.supports(neuron::registry::Capability::DpiStages)
+    {
+        if let Ok(s) = d.run("dpi_stages_active").or_else(|_| d.run("dpi_stages")) {
+            snap.dpi_stages = neuron::writes::decode_dpi_stages(&s);
+            snap.dpi_active = neuron::writes::decode_dpi_active(&s);
         }
     }
-    // FIRMWARE GAME MODE (the Win-key kill) — same one-open sweep, best-effort. A device with
-    // no game_mode command (every mouse) errors before any I/O, so `.ok()` = None for free.
-    snap.game_mode = neuron::capability::game_mode(&d).ok();
+    // Lift-off distance is a mouse optical-sensor register (0x0B/0x85, 0x0B/0x8B): only probe it
+    // on DPI-capable devices so keyboards, cooling pads, and stands never receive stray mouse I/O.
+    if def.supports(neuron::registry::Capability::Dpi)
+        || def.supports(neuron::registry::Capability::SetDpi)
+    {
+        // Asymmetric LOD first (device reports split mode); else symmetric level.
+        snap.lod_async_capable = neuron::writes::supports_lod_async(&d);
+        snap.lod_async = if snap.lod_async_capable {
+            neuron::writes::lift_off_async(&d)
+        } else {
+            None
+        };
+        if snap.lod_async.is_none() {
+            match neuron::writes::lift_off_distance(&d) {
+                Ok(l) => snap.lod_level = Some(l.min(2)),
+                Err(e) => eprintln!("[perf] lift_off_distance read failed on PID {pid:04x}: {e}"),
+            }
+        }
+    }
+    // FIRMWARE GAME MODE (the Win-key kill) — same one-open sweep, capability-gated.
+    if def.supports(neuron::registry::Capability::GameMode) {
+        snap.game_mode = neuron::capability::game_mode(&d).ok();
+    }
     snap
 }
 

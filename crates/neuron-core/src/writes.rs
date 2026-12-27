@@ -1679,6 +1679,9 @@ pub fn ensure_custody_at(d: &Device, tx: u8) -> Option<u8> {
 #[must_use]
 pub fn first_light_heal(d: &Device, def: &DeviceDef) -> Option<u8> {
     let l = def.lighting.as_ref()?;
+    if l.protocol.is_razer() && l.custom_frame.is_none() {
+        return None;
+    }
     def.command("lighting_state")?;
     let display = l.custom_display_report();
     let display_size = display.size.unwrap_or_else(|| display.args.len().min(80) as u8);

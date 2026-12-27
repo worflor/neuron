@@ -212,7 +212,12 @@ enum Cmd {
     },
     /// Lighting brightness 0-100 (`feel brightness`)
     #[command(hide = true)]
-    Brightness { pct: Option<u8> },
+    Brightness {
+        pct: Option<u8>,
+        /// Target a specific device by hex PID (e.g. 0f43)
+        #[arg(long)]
+        pid: Option<String>,
+    },
     /// Cooling pad fan speed (500-3200 RPM or --off)
     Fan {
         /// Target fan speed in RPM (500..=3200, 50 RPM steps)
@@ -221,6 +226,9 @@ enum Cmd {
         /// Stop / release the cooling pad fan (leaves lighting active)
         #[arg(long)]
         off: bool,
+        /// Target a specific device by hex PID (e.g. 0f43)
+        #[arg(long)]
+        pid: Option<String>,
     },
     /// Keyboard firmware game mode (`feel game-mode`)
     ///
@@ -1240,8 +1248,8 @@ fn run() -> Result<()> {
         } => dpi_stages_cmd(&reg, &stages, active, persist)?,
         Cmd::Scroll { stage, volatile } => scroll_cmd(&reg, stage, volatile)?,
         Cmd::Lod { lift, landing, sym } => lod_cmd(&reg, lift, landing, sym)?,
-        Cmd::Brightness { pct } => brightness_cmd(&reg, pct)?,
-        Cmd::Fan { rpm, off } => fan_cmd(&reg, rpm, off)?,
+        Cmd::Brightness { pct, pid } => brightness_cmd(&reg, pct, pid.as_deref())?,
+        Cmd::Fan { rpm, off, pid } => fan_cmd(&reg, rpm, off, pid.as_deref())?,
         Cmd::GameMode { state } => gamemode_cmd(&reg, state.as_deref())?,
         Cmd::Sniper(a) => setup_cmd::sniper(a)?,
         Cmd::Storage { raw } => storage_status(&reg, raw)?,
@@ -2981,8 +2989,47 @@ fn dpi_stages_cmd(reg: &Registry, stages: &[u16], active: u8, persist: bool) -> 
     Ok(())
 }
 
+/// Open a specific device by hex PID if `--pid` was given, verifying `matches_def`.
+fn open_by_pid_matching(
+    reg: &Registry,
+    pid_hex: &str,
+    matches_def: impl Fn(&DeviceDef) -> bool,
+    requirement: &str,
+) -> Result<Device> {
+    let want = parse_pid(pid_hex)?;
+    let find_in = |r: &Registry| -> Result<Option<Device>> {
+        let mut infos = transport::enumerate()?;
+        r.prefer_live_links(&mut infos);
+        let mut saw_pid = false;
+        for i in &infos {
+            if i.pid != want {
+                continue;
+            }
+            if let Some(def) = r.find_for_pipe(i) {
+                saw_pid = true;
+                if matches_def(def) {
+                    return Device::open_path(def.clone(), i.pid, &i.path).map(Some);
+                }
+            }
+        }
+        if saw_pid {
+            bail!("device pid {want:04x} does not support {requirement}");
+        }
+        Ok(None)
+    };
+    if let Some(dev) = find_in(reg)? {
+        return Ok(dev);
+    }
+    if let Some(reg2) = adopt_and_reload() {
+        if let Some(dev) = find_in(&reg2)? {
+            return Ok(dev);
+        }
+    }
+    bail!("no connected device has pid {want:04x} (see `neuron list`)")
+}
+
 /// Razer Laptop Cooling Pad (1532:0F43) fan speed control (`--rpm 500..=3200` or `--off`).
-fn fan_cmd(reg: &Registry, rpm: Option<u16>, off: bool) -> Result<()> {
+fn fan_cmd(reg: &Registry, rpm: Option<u16>, off: bool, pid: Option<&str>) -> Result<()> {
     if rpm.is_some() && off {
         bail!("--rpm and --off cannot be combined; pass one or the other");
     }
@@ -2990,7 +3037,10 @@ fn fan_cmd(reg: &Registry, rpm: Option<u16>, off: bool) -> Result<()> {
         // Validate bounds before opening USB hardware so bad inputs (e.g. `--rpm 0`) fail fast.
         let _ = writes::build_cooling_pad_fan_rpm_payload(target_rpm)?;
     }
-    let d = open_with_command(reg, "set_fan_rpm")?;
+    let d = match pid {
+        Some(p) => open_by_pid_matching(reg, p, |def| def.commands.contains_key("set_fan_rpm"), "set_fan_rpm")?,
+        None => open_with_command(reg, "set_fan_rpm")?,
+    };
     if let Some(target_rpm) = rpm {
         let applied = writes::set_cooling_pad_fan_rpm(&d, target_rpm)?;
         return out::emit(
@@ -4099,7 +4149,7 @@ fn polling_cmd(reg: &Registry, hz: Option<u32>) -> Result<()> {
     }
 }
 
-fn brightness_cmd(reg: &Registry, pct: Option<u8>) -> Result<()> {
+fn brightness_cmd(reg: &Registry, pct: Option<u8>, pid: Option<&str>) -> Result<()> {
     if let Some(p) = pct.filter(|&p| p > 100) {
         bail!("brightness {p} must be 0-100");
     }
@@ -4111,13 +4161,16 @@ fn brightness_cmd(reg: &Registry, pct: Option<u8>) -> Result<()> {
     } else {
         neuron::registry::Capability::Brightness
     };
-    let d = Device::open_with_capability(reg, capability)
-        // MISS: adopt brand-new hardware once, retry against the fresh registry (zero-cost when
-        // the device already resolves).
-        .or_else(|e| match adopt_and_reload() {
-            Some(reg2) => Device::open_with_capability(&reg2, capability),
-            None => Err(e),
-        })?;
+    let d = match pid {
+        Some(p) => open_by_pid_matching(reg, p, |def| def.supports(capability), &format!("{capability:?}"))?,
+        None => Device::open_with_capability(reg, capability)
+            // MISS: adopt brand-new hardware once, retry against the fresh registry (zero-cost when
+            // the device already resolves).
+            .or_else(|e| match adopt_and_reload() {
+                Some(reg2) => Device::open_with_capability(&reg2, capability),
+                None => Err(e),
+            })?,
+    };
     if let Some(p) = pct {
         // lighting writes need driver mode; ensure it (reversible) via the canonical core helper.
         // VISITOR discipline: capture the prior mode and restore it on exit — don't leave the driver
@@ -4686,7 +4739,12 @@ fn open_for_info(reg: &Registry, pid: Option<&str>) -> Result<(Device, usize, us
 
 /// A device pid typed as hex, with or without `0x`.
 fn parse_pid(s: &str) -> Result<u16> {
-    u16::from_str_radix(s.trim().trim_start_matches("0x"), 16).map_err(|_| anyhow::anyhow!("'{s}' is not a device pid. Use hex, like 00a8 (see `neuron list`)."))
+    let trimmed = s.trim();
+    let hex = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")).unwrap_or(trimmed);
+    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("'{s}' is not a device pid. Use hex, like 00a8 (see `neuron list`).");
+    }
+    u16::from_str_radix(hex, 16).map_err(|_| anyhow::anyhow!("'{s}' is not a device pid. Use hex, like 00a8 (see `neuron list`)."))
 }
 
 fn info(d: &Device, pos: usize, total: usize) -> Result<()> {
