@@ -15,6 +15,7 @@ const LEDGER: &str = include_str!("../protocol/ledger.toml");
 const DEVICE_DEFS: &[(&str, &str)] = &[
     ("razer-naga-v2-pro.toml", include_str!("../devices/razer-naga-v2-pro.toml")),
     ("razer-blackwidow-chroma-v2.toml", include_str!("../devices/razer-blackwidow-chroma-v2.toml")),
+    ("razer-laptop-cooling-pad.toml", include_str!("../devices/razer-laptop-cooling-pad.toml")),
 ];
 
 #[derive(Deserialize)]

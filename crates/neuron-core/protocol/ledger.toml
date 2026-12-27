@@ -43,6 +43,24 @@
 # Sources
 # ------------------------------------------------------------------------------------------------
 
+[sources.benson-cooling-pad]
+url = "https://github.com/Benson5650/FanControl.RazerCoolingPadPlugin"
+license = "MIT"
+sha = "f5caa5d20d71e09e425e028495fa196b499dd674"
+note = "Windows HID plugin for Razer Laptop Cooling Pad (1532:0F43, RC21-0230, fw 1.10.00_r1); verified 0x0D/0x01 RPM and 0x0D/0x10 fan-off packets."
+
+[sources.hbmartin-cooling-pad]
+url = "https://github.com/hbmartin/razer-cooling-pad-mac"
+license = "MIT"
+sha = "79fe6e773cfd95cbfa3a2defacb02b5b9d3acf48"
+note = "Independent macOS controller for Razer Laptop Cooling Pad (1532:0F43); confirms 0x0D/0x01 fan RPM and 0x0F/0x02, 0x0F/0x04 lighting."
+
+[sources.ehog-razerpad]
+url = "https://github.com/ehog/razerpad-mac"
+license = "MIT"
+sha = "edf49fc91741e7812dc53dba24951edf08dfd1e3"
+note = "Independent controller for RC21-0230 (1532:0F43) corroborating tx=0x02, class 0x0D fan commands, and class 0x0F extended-matrix lighting."
+
 [sources.openrazer]
 url = "https://github.com/openrazer/openrazer"
 license = "GPL-2.0-or-later"
@@ -3513,4 +3531,54 @@ grade = "single"
 gate = "NEURON_SENSA_WRITE"
 evidence = [
   { kind = "source", src = "razer-kraken-v4-pro-linux", at = "docs/PROTOCOL.md", what = "Kraken V4 Pro class 0x0F id 0x03 8-LED custom RGB frame layout and XOR checksum" },
+]
+
+# ------------------------------------------------------------------------------------------------
+# Razer Laptop Cooling Pad (1532:0F43, RC21-0230) — Issue #53
+# ------------------------------------------------------------------------------------------------
+
+[[fact]]
+key = "razer/tx/cooling-pad-0f43"
+dialect = "razer"
+kind = "tx"
+layout = "transaction_id = 0x02 (fan 0x0D and lighting 0x0F); standard getters also answer on 0x1F/0x3F/0x9F/0xFF"
+meaning = "Razer Laptop Cooling Pad (RC21-0230, 1532:0F43) control transaction_id."
+devices = ["0f43"]
+grade = "agreed"
+evidence = [
+  { kind = "source", src = "benson-cooling-pad", at = "Program.cs", what = "Uses tx=0x02 for 0x0D/0x01 fan RPM and 0x0D/0x10 fan off on fw 1.10.00_r1" },
+  { kind = "source", src = "ehog-razerpad", at = "README.md", what = "Hardware-verified tx=0x02 on RC21-0230 for fan and 0x0F/0x02 extended-matrix lighting" },
+]
+
+[[fact]]
+key = "razer/0d/01"
+dialect = "razer"
+kind = "set"
+class = 0x0d
+id = 0x01
+layout = "tx=0x02, size=0x03, args=[0x01, 0x05, (rpm/50) lo, (rpm/50) hi]; 500..=3200 RPM in 50 RPM steps (raw 10..=64)"
+meaning = "Set Razer Laptop Cooling Pad (1532:0F43) fan speed in 50 RPM increments. Device has no physical tachometer; GET_FEATURE echoes the last commanded setpoint."
+devices = ["0f43"]
+grade = "agreed"
+gate = "NEURON_COOLING_PAD_FAN_WRITE"
+evidence = [
+  { kind = "source", src = "benson-cooling-pad", at = "Program.cs", what = "91B HID Feature report 0x0D/0x01 size=0x03 args=[0x01, 0x05, raw_lo, raw_hi], CRC = raw ^ 0x0B" },
+  { kind = "source", src = "hbmartin-cooling-pad", at = "README.md", what = "Independent confirmation of 0x0D/0x01 500-3200 RPM in 50 RPM steps on 1532:0F43" },
+  { kind = "source", src = "ehog-razerpad", at = "README.md", what = "Independent confirmation of 0x0D/0x01 tx=0x02 on RC21-0230" },
+]
+
+[[fact]]
+key = "razer/0d/10"
+dialect = "razer"
+kind = "set"
+class = 0x0d
+id = 0x10
+layout = "tx=0x02, size=0x03, args=[0x00, 0x06, 0x00, 0x00], CRC=0x18"
+meaning = "Turn off / release the Razer Laptop Cooling Pad (1532:0F43) fan while leaving 18-LED Chroma underglow active."
+devices = ["0f43"]
+grade = "agreed"
+gate = "NEURON_COOLING_PAD_FAN_WRITE"
+evidence = [
+  { kind = "source", src = "benson-cooling-pad", at = "Program.cs", what = "0x0D/0x10 size=0x03 [0x00, 0x06, 0x00, 0x00] stops fan without turning off LEDs" },
+  { kind = "source", src = "ehog-razerpad", at = "README.md", what = "Independent confirmation of 0x0D/0x10 fan-off packet on RC21-0230" },
 ]
