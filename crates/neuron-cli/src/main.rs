@@ -2394,7 +2394,7 @@ fn lighting_effect(
     }
     if !apply {
         println!(
-            "(nothing sent — add --apply --pid <pid> to fire one gated NOSTORE write when ready.)"
+            "(nothing sent — add --apply --pid <pid> to fire one gated write when ready.)"
         );
     }
     Ok(())

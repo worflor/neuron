@@ -2881,6 +2881,14 @@ mod tests {
     #[test]
     fn cooling_pad_fan_wire_bytes_crc_and_gates_match_verified_spec() {
         let _lock = crate::safety::GATE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct ResetGate;
+        impl Drop for ResetGate {
+            fn drop(&mut self) {
+                set_writes_paused(false);
+                std::env::remove_var("NEURON_COOLING_PAD_FAN_WRITE");
+            }
+        }
+        let _reset = ResetGate;
         let def: crate::registry::DeviceDef =
             toml::from_str(include_str!("../devices/razer-laptop-cooling-pad.toml")).unwrap();
         let mock = Arc::new(

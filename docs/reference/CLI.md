@@ -299,8 +299,12 @@ switches to which profile. First match wins; `default` is where a non-matching a
 
 `feel show`; `feel timing [--hold-ms N] [--gap-ms N] [--coyote-ms N] [--hypershift hold|latch|smart|one-shot]`;
 `feel sniper [--trigger SPEC \| --trigger] [--dpi N] [--unbind]` (`--bind` is the old spelling; bare `--trigger` presses a control); and the device verbs
-`feel dpi|polling|stages|scroll|lod|brightness|game-mode|idle`, identical to their top-level forms. Every
+`feel dpi|polling|stages|scroll|lod|brightness|game-mode|idle`, identical to their top-level forms (`brightness` also accepts `--pid PID`). Every
 device write is verified by read-back.
+
+### fan
+
+`fan [--rpm 500..=3200 | --off] [--pid PID]`: Razer Laptop Cooling Pad (`1532:0F43`) fan speed in 50 RPM steps, or release back to firmware with lighting left on. No flag prints range and gate state. Writes require `NEURON_COOLING_PAD_FAN_WRITE=1` until verified on hardware; the pad has no tachometer.
 
 ### badge
 
@@ -435,6 +439,7 @@ dump / apply              a setup document / {sections:[{section, status, detail
 | Profiles: capture/save, apply, rename, delete, default, app rules | `profile new|set|save|capture|apply|rename|delete|route` |
 | Device badges | `badge list|set|clear` |
 | Feel: DPI, stages, polling, brightness, scroll stage, LOD, sleep timer, game mode, sniper | `feel ...` (and the top-level verbs) |
+| Cooling pad fan speed / release (`1532:0F43`) | `fan [--rpm RPM \| --off] [--pid PID]` (gated behind `NEURON_COOLING_PAD_FAN_WRITE=1`) |
 | Timing windows, tap/hold, coyote | `feel timing` |
 | Settings: accents, notifications, connections, phoenix, launch to tray | `config app ...` |
 | Import wizard | `import` (survey, lists Synapse 3 mapping logs), `import FILE [--apply]` (a Synapse export, or a Synapse 3 `*Mapping*.log`) |

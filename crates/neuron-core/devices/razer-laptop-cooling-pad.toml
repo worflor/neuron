@@ -9,9 +9,12 @@
 #   - IF1 (Input):   Keyboard + Consumer + System Control + vendor input reports.
 #
 # Transaction ID:
-#   - `0x02` is hardware-verified for both fan control (`0x0D/0x01`, `0x0D/0x10`) and extended-matrix
-#     lighting (`0x0F/0x02`, `0x0F/0x04`) across Benson5650, ehog/razerpad-mac, and openrazer#2382.
+#   - `0x02` is reported hardware-verified upstream for fan control (`0x0D/0x01`, `0x0D/0x10`) and
+#     extended-matrix lighting (`0x0F/0x02`, `0x0F/0x04`) across Benson5650, ehog/razerpad-mac, and
+#     openrazer#2382; not yet run by neuron on a physical 0x0F43.
 #   - Standard getters (`0x00/0x81`, `0x00/0x82`, `0x00/0x84`) also answer on 0x1F/0x3F/0x9F/0xFF.
+#   - Breathing nuance: `Framing::Fixed` sends `args[3] = 0x01` (OpenRazer single-color) while
+#     ehog/razerpad-mac sends `0x00`; verify on owner hardware.
 #
 # Lighting:
 #   - 1x18 LED underglow strip using extended-matrix `0x0F/0x02` with `framing = "fixed"`,

@@ -1596,7 +1596,7 @@ impl<'a> Lights<'a> {
         }
         if let Some(rep) = self.def.native_effect_report(e, color, persist) {
             self.dev.apply_lighting(&rep)?;
-        } else if e.is_emulatable() {
+        } else if e.is_emulatable() && self.def.custom_frame.is_some() {
             let frame = render_frame(
                 e,
                 self.def.rows,
@@ -2662,6 +2662,27 @@ mod tests {
         assert!(
             mock.log().is_empty(),
             "a Razer device without custom_frame must send zero packets on paint_px"
+        );
+    }
+
+    #[test]
+    fn native_only_device_refuses_missing_emulatable_effect() {
+        let mut def: crate::registry::DeviceDef =
+            toml::from_str(include_str!("../devices/razer-laptop-cooling-pad.toml")).unwrap();
+        let ldef = def.lighting.as_mut().unwrap();
+        ldef.effects.remove("wave");
+        let ldef = ldef.clone();
+        assert!(!ldef.available().contains(&Effect::Wave));
+        let mock = std::sync::Arc::new(crate::transport::mock::MockDevice::razer(
+            0x0F43,
+            "Razer Laptop Cooling Pad",
+        ));
+        let dev = crate::device::Device::with_transport(def, 0x0F43, Box::new(mock.handle()));
+        let lights = Lights::new(&dev, ldef);
+        assert!(lights.set_effect(Effect::Wave, None, true).is_err());
+        assert!(
+            mock.log().iter().all(|p| (p[7], p[8]) == (0x00, 0x84)),
+            "refused missing effect must not emit any lighting write"
         );
     }
 }
