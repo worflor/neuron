@@ -639,7 +639,7 @@ enum LightingCmd {
         /// also preview a brightness set, 0..=100
         #[arg(long)]
         brightness: Option<u8>,
-        /// ACTUALLY send it (gated write). Only NOSTORE/volatile effects are allowed here.
+        /// ACTUALLY send it (gated write). Permits volatile NOSTORE effects and curated built-in definitions.
         #[arg(long)]
         apply: bool,
         /// restrict to one device PID (hex), e.g. 00a8 — recommended for the first validation
@@ -2981,9 +2981,7 @@ fn dpi_stages_cmd(reg: &Registry, stages: &[u16], active: u8, persist: bool) -> 
     Ok(())
 }
 
-/// Sensor lift-off distance: read the current, or write a symmetric level / asymmetric split.
-/// Every write read-back-verifies (bails on mismatch, never a false success) — the point here is
-/// to HARDWARE-CONFIRM the asymmetric path on the Naga via the shared `0x0B/0x85` getter.
+/// Razer Laptop Cooling Pad (1532:0F43) fan speed control (`--rpm 500..=3200` or `--off`).
 fn fan_cmd(reg: &Registry, rpm: Option<u16>, off: bool) -> Result<()> {
     if rpm.is_some() && off {
         bail!("--rpm and --off cannot be combined; pass one or the other");
@@ -3049,6 +3047,9 @@ fn fan_cmd(reg: &Registry, rpm: Option<u16>, off: bool) -> Result<()> {
     )
 }
 
+/// Sensor lift-off distance: read the current, or write a symmetric level / asymmetric split.
+/// Every write read-back-verifies (bails on mismatch, never a false success) — the point here is
+/// to HARDWARE-CONFIRM the asymmetric path on the Naga via the shared `0x0B/0x85` getter.
 fn lod_cmd(reg: &Registry, lift: Option<u8>, landing: Option<u8>, sym: Option<u8>) -> Result<()> {
     // The DPI-capable mouse (the Naga); its sensor class rides the same control interface.
     let d = open_with_command(reg, "dpi")?;

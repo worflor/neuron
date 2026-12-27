@@ -53,7 +53,8 @@ note = "Windows HID plugin for Razer Laptop Cooling Pad (1532:0F43, RC21-0230, f
 url = "https://github.com/hbmartin/razer-cooling-pad-mac"
 license = "MIT"
 sha = "79fe6e773cfd95cbfa3a2defacb02b5b9d3acf48"
-note = "Independent macOS controller for Razer Laptop Cooling Pad (1532:0F43); confirms 0x0D/0x01 fan RPM and 0x0F/0x02, 0x0F/0x04 lighting."
+derived_from = "benson-cooling-pad"
+note = "macOS controller for Razer Laptop Cooling Pad (1532:0F43); replicates fan packets from benson-cooling-pad and lighting packets from openrazer."
 
 [sources.ehog-razerpad]
 url = "https://github.com/ehog/razerpad-mac"
@@ -3563,7 +3564,7 @@ grade = "agreed"
 gate = "NEURON_COOLING_PAD_FAN_WRITE"
 evidence = [
   { kind = "source", src = "benson-cooling-pad", at = "Program.cs", what = "91B HID Feature report 0x0D/0x01 size=0x03 args=[0x01, 0x05, raw_lo, raw_hi], CRC = raw ^ 0x0B" },
-  { kind = "source", src = "hbmartin-cooling-pad", at = "README.md", what = "Independent confirmation of 0x0D/0x01 500-3200 RPM in 50 RPM steps on 1532:0F43" },
+  { kind = "source", src = "hbmartin-cooling-pad", at = "README.md", what = "Corroborates 0x0D/0x01 500-3200 RPM in 50 RPM steps on 1532:0F43 (derived from benson-cooling-pad)" },
   { kind = "source", src = "ehog-razerpad", at = "README.md", what = "Independent confirmation of 0x0D/0x01 tx=0x02 on RC21-0230" },
 ]
 
