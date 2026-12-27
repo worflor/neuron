@@ -1509,7 +1509,7 @@ export component DevicePanel inherits VerticalLayout {
                                     field-width: 220px;
                                     placeholder: "800/1600/3200/6400";
                                     text <=> State.dpi-stages;
-                                    invalid: !State.dpi-stages-valid;
+                                    invalid: State.dpi-stages-error;
                                     edited(t) => { State.dpi-stages-edited(t); }
                                     // draft only — Enter just confirms the text; the global apply commits
                                     // it (an immediate apply here would write stages while DPI/rate/etc.
@@ -1527,7 +1527,7 @@ export component DevicePanel inherits VerticalLayout {
                                     alignment: center; horizontal-stretch: 1; min-width: 0px;
                                     Mono {
                                         text: State.dpi-stages-note;
-                                        color: State.dpi-stages-valid ? Theme.text-faint : Theme.danger;
+                                        color: State.dpi-stages-error ? Theme.danger : Theme.text-faint;
                                         overflow: elide; min-width: 0px;
                                     }
                                 }
@@ -1976,13 +1976,13 @@ export component DevicePanel inherits VerticalLayout {
                                     field-width: 160px;
                                     placeholder: "300";
                                     text <=> State.idle-secs-text;
-                                    invalid: !State.idle-secs-valid;
+                                    invalid: State.idle-secs-error;
                                     edited(t) => { State.idle-edited(t); }
-                                    accepted(t) => { State.apply-idle(State.idle-secs); }
+                                    accepted(t) => { if !State.writes-paused && State.idle-secs-valid { State.apply-idle(State.idle-secs); } }
                                 }
                                 Mono {
                                     text: State.idle-secs-note;
-                                    color: State.idle-secs-valid ? Theme.text-faint : Theme.danger;
+                                    color: State.idle-secs-error ? Theme.danger : Theme.text-faint;
                                     overflow: elide;
                                     min-width: 0px;
                                 }

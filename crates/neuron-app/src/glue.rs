@@ -2362,9 +2362,9 @@ pub fn install(app: &AppWindow) -> SharedRt {
             let hz = st.get_polling_hz() as u32;
             let pct = st.get_brightness() as u8;
             let stages = st.get_dpi_stages().to_string();
-            let active = st.get_dpi_active_stage().max(0) as u8;
             let dpi_stages = if can_dpi && st.get_dpi_stages_valid() {
-                runtime::parse_dpi_stages_input(stages.as_str(), active).ok()
+                resolve_dpi_active_stage_for_write(st.get_dpi_active_stage())
+                    .and_then(|active| runtime::parse_dpi_stages_input(stages.as_str(), active).ok())
             } else {
                 None
             };
@@ -7384,13 +7384,32 @@ fn init_perf_controls(app: &AppWindow) {
 /// A guard drops the result if the user has already switched to a different unit.
 static PERF_SCAN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Reset EVERY perf-sweep-seeded device-truth property back to its honest unread/pending state.
+/// Called on device switch (`seed_perf_async` pending), worker failure (`None`), and deselect so
+/// no previous board's DPI stages, active stage, idle timer, async LOD sliders, or firmware game
+/// mode can ever leak onto the next device or be written back as hardware truth.
+fn reset_perf_sweep_state(st: &State, pending: bool) {
+    let placeholder = if pending { "…" } else { PERF_VALUE_UNKNOWN };
+    st.set_idle_readout(placeholder.into());
+    st.set_idle_secs_text(PERF_VALUE_UNKNOWN.into());
+    sync_idle_editor(st);
+    st.set_dpi_stages(PERF_VALUE_UNKNOWN.into());
+    st.set_dpi_active_stage(-1);
+    sync_stage_nums(st);
+    st.set_lod_async(false);
+    st.set_lod_lift(8);
+    st.set_lod_land(8);
+    st.set_lod_level(-1);
+    st.set_lod_readout(placeholder.into());
+    st.set_game_mode_on(false);
+}
+
 fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
     let gen = PERF_SCAN_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     let st = app.global::<State>();
     // pending state — never show the PREVIOUS board's numbers against the new board's name.
-    st.set_idle_readout("…".into());
-    st.set_lod_level(-1);
-    st.set_lod_readout("…".into());
+    reset_perf_sweep_state(&st, true);
+    stamp_feel_baseline(&st);
     let (pid, unit, dialect) = {
         let s = sh.borrow();
         (
@@ -7423,11 +7442,11 @@ fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
                 }
                 let st = app.global::<State>();
                 let Some(snap) = snap else {
-                    // the worker never produced a snapshot — leave the readouts honest instead of
-                    // stuck on "…", but still resume lighting (that half doesn't need the snapshot).
-                    st.set_idle_readout("\u{2014}".into());
-                    st.set_lod_level(-1);
+                    // the worker never produced a snapshot — leave every perf-sweep control honest
+                    // instead of stuck on "…" or carrying prior-board state, then still resume lighting.
+                    reset_perf_sweep_state(&st, false);
                     st.set_lod_readout(unread_lod_readout(pid, &unit).into());
+                    stamp_feel_baseline(&st);
                     if resume_lighting && LIGHTING_READY.load(std::sync::atomic::Ordering::Acquire) {
                         load_lighting_into_state(&app, sh);
                         let _ = apply_current_lighting(&app, sh);
@@ -7440,7 +7459,10 @@ fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
                         st.set_idle_secs(f32::from(s));
                         st.set_idle_secs_text(s.to_string().into());
                     }
-                    None => st.set_idle_readout("—".into()),
+                    None => {
+                        st.set_idle_readout(PERF_VALUE_UNKNOWN.into());
+                        st.set_idle_secs_text(PERF_VALUE_UNKNOWN.into());
+                    }
                 }
                 sync_idle_editor(&st);
                 if !snap.dpi_stages.is_empty() {
@@ -7451,16 +7473,16 @@ fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
                         .collect::<Vec<_>>()
                         .join("/");
                     st.set_dpi_stages(joined.into());
+                } else {
+                    st.set_dpi_stages(PERF_VALUE_UNKNOWN.into());
                 }
-                // Seed the ACTIVE stage index from hardware truth. The GUI previously NEVER did, so
-                // the one-gesture apply always wrote "stage 1 active" regardless of the device's real
-                // onboard cycle. Set it BEFORE `sync_stage_nums` (which only clamps DOWN against the
-                // list), and only when it actually indexes inside the seeded stages.
-                if let Some(idx) = snap.dpi_active {
-                    if (idx as usize) < snap.dpi_stages.len() {
-                        st.set_dpi_active_stage(i32::from(idx));
-                    }
-                }
+                // Seed the ACTIVE stage index from hardware truth, or `-1` (unread) on None / OOB.
+                // Never leave a prior board's or default 0 index standing in as hardware truth.
+                let seeded_active = snap
+                    .dpi_active
+                    .filter(|&idx| usize::from(idx) < snap.dpi_stages.len())
+                    .map_or(-1, i32::from);
+                st.set_dpi_active_stage(seeded_active);
                 sync_stage_nums(&st);
                 st.set_sel_can_lod_async(snap.lod_async_capable);
                 if let Some((lift, land)) = snap.lod_async.filter(|_| snap.lod_async_capable) {
@@ -7470,18 +7492,20 @@ fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
                     st.set_lod_readout(format!("lift {lift} / land {land}").into());
                 } else if let Some(lvl) = snap.lod_level {
                     st.set_lod_async(false);
+                    st.set_lod_lift(8);
+                    st.set_lod_land(8);
                     st.set_lod_level(i32::from(lvl));
                     st.set_lod_readout(lod_level_label(i32::from(lvl)).into());
                 } else {
                     st.set_lod_async(false);
+                    st.set_lod_lift(8);
+                    st.set_lod_land(8);
                     st.set_lod_level(-1);
                     st.set_lod_readout(unread_lod_readout(pid, &unit).into());
                 }
                 // FIRMWARE GAME MODE (the KEY GUARD's device-side sibling) — seed the toggle from the
-                // same sweep's device truth. `None` (a mouse / unreadable board) leaves it off.
-                if let Some(on) = snap.game_mode {
-                    st.set_game_mode_on(on);
-                }
+                // same sweep's device truth. `None` (a mouse / unreadable board) explicitly clears it.
+                st.set_game_mode_on(snap.game_mode.unwrap_or(false));
                 if resume_lighting && LIGHTING_READY.load(std::sync::atomic::Ordering::Acquire) {
                     load_lighting_into_state(&app, sh);
                     let _ = apply_current_lighting(&app, sh);
@@ -7562,13 +7586,35 @@ fn maybe_settle(sh: &SharedRt, pid: u16, unit: &str, selected: bool) {
     });
 }
 
+/// Honest "not read from device yet" sentinel shared by perf-sweep text editors (`dpi-stages`,
+/// `idle-secs-text`). Matches `SCROLL_STAGE_UNKNOWN` so unread fields are blocked (`valid = false`)
+/// without accusing the user of invalid input (`error = false`).
+const PERF_VALUE_UNKNOWN: &str = "\u{2014}";
+const PERF_VALUE_UNKNOWN_NOTE: &str = "not read from device yet";
+
+/// Convert the UI's `dpi-active-stage` (`-1` unread / `0..N-1` active) into a wire-safe `u8`.
+/// Returns `None` when unread (`< 0`) so apply paths never fabricate stage 1 (`0`) on the wire.
+fn resolve_dpi_active_stage_for_write(active: i32) -> Option<u8> {
+    u8::try_from(active).ok()
+}
+
 struct DpiStageParse {
     nums: Vec<i32>,
     valid: bool,
+    error: bool,
     note: String,
 }
 
 fn parse_dpi_stage_editor(list: &str) -> DpiStageParse {
+    if list.trim() == PERF_VALUE_UNKNOWN {
+        return DpiStageParse {
+            nums: Vec::new(),
+            valid: false,
+            error: false,
+            note: PERF_VALUE_UNKNOWN_NOTE.into(),
+        };
+    }
+
     let mut nums = Vec::new();
     let mut bad = Vec::new();
     for tok in list
@@ -7583,6 +7629,7 @@ fn parse_dpi_stage_editor(list: &str) -> DpiStageParse {
     }
 
     let valid = !nums.is_empty() && nums.len() <= DPI_STAGE_CAPACITY && bad.is_empty();
+    let error = !bad.is_empty() || nums.len() > DPI_STAGE_CAPACITY;
     let note = if !bad.is_empty() {
         format!("invalid: {} (use {DPI_MIN}-{DPI_MAX})", bad.join(", "))
     } else if nums.is_empty() {
@@ -7597,19 +7644,22 @@ fn parse_dpi_stage_editor(list: &str) -> DpiStageParse {
         format!("{} stage{plural} ready", nums.len())
     };
 
-    DpiStageParse { nums, valid, note }
+    DpiStageParse { nums, valid, error, note }
 }
 
 /// Re-parse the stage-list string into the [int] model the chips + fader detents render, clamping
-/// the active-stage index into the new range.
+/// the active-stage index into the new range (while preserving `-1` unread).
 fn sync_stage_nums(st: &State) {
     let parsed = parse_dpi_stage_editor(st.get_dpi_stages().as_str());
     let nums = parsed.nums;
     let max_idx = (nums.len() as i32 - 1).max(0);
-    if st.get_dpi_active_stage() > max_idx {
+    if nums.is_empty() {
+        st.set_dpi_active_stage(-1);
+    } else if st.get_dpi_active_stage() > max_idx {
         st.set_dpi_active_stage(max_idx);
     }
     st.set_dpi_stages_valid(parsed.valid);
+    st.set_dpi_stages_error(parsed.error);
     st.set_dpi_stages_note(parsed.note.into());
     st.set_dpi_stage_nums(ModelRc::new(VecModel::from(nums)));
 }
@@ -7709,14 +7759,23 @@ fn sync_scroll_stage_editor(st: &State) {
 
 struct IdleParse {
     secs: Option<u32>,
+    error: bool,
     note: String,
 }
 
 fn parse_idle_editor(text: &str) -> IdleParse {
     let trimmed = text.trim();
+    if trimmed == PERF_VALUE_UNKNOWN {
+        return IdleParse {
+            secs: None,
+            error: false,
+            note: PERF_VALUE_UNKNOWN_NOTE.into(),
+        };
+    }
     if trimmed.is_empty() {
         return IdleParse {
             secs: None,
+            error: false,
             note: "enter seconds".into(),
         };
     }
@@ -7729,11 +7788,13 @@ fn parse_idle_editor(text: &str) -> IdleParse {
             };
             IdleParse {
                 secs: Some(v),
+                error: false,
                 note,
             }
         }
         _ => IdleParse {
             secs: None,
+            error: true,
             note: format!("use {IDLE_MIN_SECS}-{IDLE_MAX_SECS} seconds"),
         },
     }
@@ -7748,6 +7809,7 @@ fn sync_idle_editor(st: &State) {
         }
         None => st.set_idle_secs_valid(false),
     }
+    st.set_idle_secs_error(parsed.error);
     st.set_idle_secs_note(parsed.note.into());
 }
 
@@ -7773,9 +7835,15 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
                         st.set_status_line("writes paused".into());
                         return;
                     }
+                    let Some(active_u8) = resolve_dpi_active_stage_for_write(active) else {
+                        let msg = "pick an active stage before applying DPI stages";
+                        st.set_perf_status(msg.into());
+                        st.set_status_line(msg.into());
+                        return;
+                    };
                     let (stages, active) = match runtime::parse_dpi_stages_input(
                         list.as_str(),
-                        active.max(0) as u8,
+                        active_u8,
                     ) {
                         Ok(v) => v,
                         Err(msg) => {
@@ -8355,6 +8423,9 @@ fn apply_lod_readout(app: &AppWindow, pid: u16, unit: &str, readout: runtime::Lo
             st.set_lod_readout(lod_level_label(lvl).into());
         }
         runtime::LodReadout::Unread => {
+            st.set_lod_async(false);
+            st.set_lod_lift(8);
+            st.set_lod_land(8);
             st.set_lod_level(-1);
             st.set_lod_readout(unread_lod_readout(pid, unit).into());
         }
@@ -8781,14 +8852,12 @@ fn select_device_at(app: &AppWindow, sh: &SharedRt, idx: i32) {
         st.set_sel_can_idle(false);
         st.set_sel_can_hyperpoll(false);
         st.set_sel_can_lod_async(false);
-        st.set_lod_async(false);
-        st.set_lod_level(-1);
-        st.set_lod_readout("\u{2014}".into());
         st.set_sel_can_plate(false);
-        // the KEY GUARD firmware sibling gate + its live state — unset with every other row gate
-        // (the round-8 rule) so a cleared panel can't keep showing the previous keyboard's row.
+        // the KEY GUARD firmware sibling gate — unset with every other row gate (the round-8 rule)
+        // and reset every perf-sweep-seeded device-truth control uniformly via reset_perf_sweep_state.
         st.set_sel_can_game_mode(false);
-        st.set_game_mode_on(false);
+        reset_perf_sweep_state(&st, false);
+        stamp_feel_baseline(&st);
         // MECHANICAL ADVANTAGES is per-SELECTED-device: nothing selected → the whole section is gone,
         // never a stray "GATED" card under no device.
         st.set_snap_tap_supported(false);
@@ -14292,6 +14361,51 @@ mod reconcile_units_tests {
             "state.slint's scroll-stages-note default must match SCROLL_STAGE_UNKNOWN_NOTE \
              ({SCROLL_STAGE_UNKNOWN_NOTE:?}), got: {note_line}"
         );
+    }
+
+    #[test]
+    fn perf_sweep_unread_sentinels_block_writeback_without_blaming_user() {
+        assert_eq!(resolve_dpi_active_stage_for_write(-1), None);
+        assert_eq!(resolve_dpi_active_stage_for_write(-99), None);
+        assert_eq!(resolve_dpi_active_stage_for_write(0), Some(0));
+        assert_eq!(resolve_dpi_active_stage_for_write(4), Some(4));
+
+        let dpi_unread = parse_dpi_stage_editor(PERF_VALUE_UNKNOWN);
+        assert!(!dpi_unread.valid && !dpi_unread.error && dpi_unread.nums.is_empty());
+        assert_eq!(dpi_unread.note, PERF_VALUE_UNKNOWN_NOTE);
+
+        let dpi_bad = parse_dpi_stage_editor("banana");
+        assert!(!dpi_bad.valid && dpi_bad.error);
+
+        let idle_unread = parse_idle_editor(PERF_VALUE_UNKNOWN);
+        assert!(idle_unread.secs.is_none() && !idle_unread.error);
+        assert_eq!(idle_unread.note, PERF_VALUE_UNKNOWN_NOTE);
+
+        let idle_bad = parse_idle_editor("999999");
+        assert!(idle_bad.secs.is_none() && idle_bad.error);
+    }
+
+    #[test]
+    fn state_slint_perf_sweep_defaults_start_unread() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/state.slint");
+        let src = std::fs::read_to_string(&path).expect("ui/state.slint must be readable");
+        for (needle, expected) in [
+            ("in-out property <int> dpi-active-stage:", "-1;"),
+            ("in-out property <int> feel-base-active-stage:", "-1;"),
+            ("in-out property <string> dpi-stages:", "\u{2014}"),
+            ("in-out property <string> idle-secs-text:", "\u{2014}"),
+            ("in-out property <int> lod-level:", "-1;"),
+            ("in-out property <bool> game-mode-on:", "false;"),
+        ] {
+            let line = src
+                .lines()
+                .find(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("missing declaration {needle} in state.slint"));
+            assert!(
+                line.contains(expected),
+                "expected {needle} to default to unread ({expected}), got: {line}"
+            );
+        }
     }
 }
 

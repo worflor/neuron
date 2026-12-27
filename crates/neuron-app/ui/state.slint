@@ -195,8 +195,8 @@ export global State {
     in-out property <float> feel-base-dpi: 1600;
     in-out property <float> feel-base-polling: 1000;
     in-out property <float> feel-base-brightness: 75;
-    in-out property <string> feel-base-stages: "800/1600/3200";
-    in-out property <int> feel-base-active-stage: 0;
+    in-out property <string> feel-base-stages: "—";
+    in-out property <int> feel-base-active-stage: -1;
     out property <bool> feel-dirty:
         (root.sel-can-dpi && round(root.dpi) != round(root.feel-base-dpi))
         || (root.sel-can-poll && round(root.polling-hz) != round(root.feel-base-polling))
@@ -206,11 +206,12 @@ export global State {
 
     // ── EVERY perf control Synapse buries (Device panel) ─────────────────
     // DPI STAGE LIST — the cycle, applied as a full table (writes::set_dpi_stages).
-    in-out property <string> dpi-stages: "800/1600/3200";  // editable "/"-separated list
-    in-out property <[int]> dpi-stage-nums: [800, 1600, 3200]; // parsed stages (chips + fader detents)
-    in-out property <int> dpi-active-stage: 0;
-    in-out property <bool> dpi-stages-valid: true;
-    in-out property <string> dpi-stages-note: "3 stages ready";
+    in-out property <string> dpi-stages: "—";              // editable "/"-separated list ("—" = unread)
+    in-out property <[int]> dpi-stage-nums: [];            // parsed stages (chips + fader detents)
+    in-out property <int> dpi-active-stage: -1;            // -1 unread / 0..N-1 active stage index
+    in-out property <bool> dpi-stages-valid: false;
+    in-out property <bool> dpi-stages-error: false;        // true only for invalid user input (never unread)
+    in-out property <string> dpi-stages-note: "not read from device yet";
     callback dpi-stages-edited(string);              // re-parse the list into dpi-stage-nums
     callback apply-dpi-stages(string, int);
     // SCROLL / HyperScroll stages (gated until class 0x0B is hardware-verified). Default is the
@@ -235,9 +236,10 @@ export global State {
     callback unbind-sniper();       // drop the sniper rule (the split button's right half)
     // SLEEP / idle-off timer (seconds). Read-back shown; write verify-gated (NEURON_IDLE_WRITE).
     in-out property <float> idle-secs: 300;
-    in-out property <string> idle-secs-text: "300";
-    in-out property <bool> idle-secs-valid: true;
-    in-out property <string> idle-secs-note: "300s ready";
+    in-out property <string> idle-secs-text: "—";
+    in-out property <bool> idle-secs-valid: false;
+    in-out property <bool> idle-secs-error: false;         // true only for invalid user input (never unread)
+    in-out property <string> idle-secs-note: "not read from device yet";
     in-out property <string> idle-readout: "—";       // live read of the current device value
     callback idle-edited(string);
     callback apply-idle(float);
