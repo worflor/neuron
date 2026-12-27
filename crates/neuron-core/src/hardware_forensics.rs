@@ -1827,6 +1827,394 @@ pub fn parse_hid_recorder_text(text: &str) -> Vec<HidRecorderDevice> {
     devices
 }
 
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Wave 9: Reverse-Engineered Cooling, Fan & Zero-Driver USB-HID Sensor Codecs
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Razer Laptop Cooling Pad (`1532:0F43`, RC21-0230) fan RPM setter (`0x0D/0x01`, `tx 0x02`).
+/// Clamps to hardware range `500..=3200 RPM` in 50 RPM steps (`raw = 10..=64`).
+/// Matches Benson5650 / ehog / hbmartin wire captures (`data_size = 0x03`, `CRC = raw ^ 0x0B`).
+#[must_use]
+pub fn encode_razer_cooling_pad_fan_rpm_set(rpm: u16) -> [u8; 90] {
+    let raw = rpm.clamp(500, 3200) / 50;
+    let [lo, hi] = raw.to_le_bytes();
+    let mut pkt = build_razer_90b_packet(0x02, 0x0D, 0x01, &[0x01, 0x05, lo, hi]);
+    // Wire captures send `data_size = 0x03` on 0x0D/0x01; preserve exact wire byte and recompute CRC.
+    pkt[5] = 0x03;
+    pkt[88] = wire_checksum::xor_seeded(0, &pkt[2..88]);
+    pkt
+}
+
+/// Razer Laptop Cooling Pad (`1532:0F43`) fan off / release (`0x0D/0x10`, `tx 0x02`).
+/// Stops the fan while leaving the 18-LED Chroma underglow active (`CRC = 0x18`).
+#[must_use]
+pub fn encode_razer_cooling_pad_fan_off() -> [u8; 90] {
+    let mut pkt = build_razer_90b_packet(0x02, 0x0D, 0x10, &[0x00, 0x06, 0x00, 0x00]);
+    pkt[5] = 0x03;
+    pkt[88] = wire_checksum::xor_seeded(0, &pkt[2..88]);
+    pkt
+}
+
+/// Decode echoed commanded fan RPM from a 91-byte `GET_FEATURE` reply on `1532:0F43`
+/// (the Cooling Pad has no physical tachometer; `buf[11..13]` LE16 * 50 echoes the last setpoint).
+#[must_use]
+pub fn decode_razer_cooling_pad_echo_rpm(report91: &[u8]) -> Option<u16> {
+    if report91.len() < 13 || report91[1] != 0x02 || report91[7] != 0x0D || report91[8] != 0x01 {
+        return None;
+    }
+    let raw = u16::from_le_bytes([report91[11], report91[12]]);
+    raw.checked_mul(50)
+}
+
+/// Razer Laptop Cooling Pad (`1532:0F43`) hardware-verified static RGB (`0x0F/0x02`, `VARSTORE=1`, `ZERO_LED`).
+#[must_use]
+pub fn encode_razer_cooling_pad_static_rgb(rgb: [u8; 3]) -> [u8; 90] {
+    build_razer_90b_packet(
+        0x02,
+        0x0F,
+        0x02,
+        &[0x01, 0x00, 0x01, 0x00, 0x00, 0x01, rgb[0], rgb[1], rgb[2]],
+    )
+}
+
+/// Razer Laptop Cooling Pad (`1532:0F43`) hardware-verified brightness (`0x0F/0x04`).
+#[must_use]
+pub fn encode_razer_cooling_pad_brightness(brightness: u8) -> [u8; 90] {
+    build_razer_90b_packet(0x02, 0x0F, 0x04, &[0x01, 0x00, brightness])
+}
+
+/// Operating modes for the 8-channel Razer PWM PC Fan Controller (`1532:0F3C`, mainline Linux `hwmon` v6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RazerPwmFanMode {
+    Manual = 0x04,
+    Quiet = 0x05,
+    Normal = 0x06,
+    Performance = 0x07,
+}
+
+/// Razer PWM PC Fan Controller (`1532:0F3C`) fan presence & 3/4-wire type query (`0x00/0xB5`).
+#[must_use]
+pub fn encode_razer_pwm_fan_info_get(seq: u8) -> [u8; 90] {
+    let tx = (seq % 31).saturating_add(1);
+    let mut pkt = build_razer_90b_packet(tx, 0x00, 0xB5, &[]);
+    pkt[5] = 80;
+    pkt[88] = wire_checksum::xor_seeded(0, &pkt[2..88]);
+    pkt
+}
+
+/// Razer PWM PC Fan Controller (`1532:0F3C`) channel mode setter (`0x0D/0x02`, `channel 0..8`).
+#[must_use]
+pub fn encode_razer_pwm_fan_mode_set(seq: u8, channel: u8, mode: RazerPwmFanMode) -> Option<[u8; 90]> {
+    if channel >= 8 {
+        return None;
+    }
+    let tx = (seq % 31).saturating_add(1);
+    Some(build_razer_90b_packet(tx, 0x0D, 0x02, &[0x01, channel + 5, mode as u8, 0x00]))
+}
+
+/// Razer PWM PC Fan Controller (`1532:0F3C`) manual duty cycle setter (`0x0D/0x0D`, `0..=100%`).
+/// Note: firmware rounds any non-zero duty `< 33%` up to `33%`; `0%` disables the fan.
+#[must_use]
+pub fn encode_razer_pwm_fan_duty_set(seq: u8, channel: u8, percent: u8) -> Option<[u8; 90]> {
+    if channel >= 8 {
+        return None;
+    }
+    let tx = (seq % 31).saturating_add(1);
+    Some(build_razer_90b_packet(tx, 0x0D, 0x0D, &[0x01, channel + 5, percent.min(100)]))
+}
+
+/// Razer PWM PC Fan Controller (`1532:0F3C`) tachometer RPM query (`0x0D/0x81`, `channel 0..8`).
+#[must_use]
+pub fn encode_razer_pwm_fan_rpm_get(seq: u8, channel: u8) -> Option<[u8; 90]> {
+    if channel >= 8 {
+        return None;
+    }
+    let tx = (seq % 31).saturating_add(1);
+    let mut pkt = build_razer_90b_packet(tx, 0x0D, 0x81, &[0x01, channel + 5]);
+    pkt[5] = 6;
+    pkt[88] = wire_checksum::xor_seeded(0, &pkt[2..88]);
+    Some(pkt)
+}
+
+/// Decode real tachometer RPM (`be32` at `pkt90[10..14]`) from a `0x0D/0x81` reply on `1532:0F3C`.
+#[must_use]
+pub fn decode_razer_pwm_fan_rpm_reply(pkt90: &[u8; 90]) -> Option<u32> {
+    if pkt90[0] != 0x02 || pkt90[6] != 0x0D || pkt90[7] != 0x81 {
+        return None;
+    }
+    Some(u32::from_be_bytes([pkt90[10], pkt90[11], pkt90[12], pkt90[13]]))
+}
+
+/// Supported Aquacomputer USB-HID sensor controllers (`VID 0x0C70`, `aquacomputer_d5next.c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AquacomputerKind {
+    Quadro,       // 0xF00D
+    D5Next,       // 0xF00E
+    Farbwerk360,  // 0xF010
+    Octo,         // 0xF011
+    HighFlowNext, // 0xF012
+}
+
+/// Decoded single Aquacomputer fan/pump telemetry channel (10-byte stride, big-endian).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AquacomputerFanTelemetry {
+    pub voltage_mv: u32,
+    pub current_ma: u16,
+    pub power_cw: u16,
+    pub rpm: u16,
+}
+
+/// Decoded passive HID Input Report `0x01` telemetry from an Aquacomputer controller (`VID 0x0C70`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AquacomputerTelemetry {
+    pub coolant_temp_cdeg: Option<i16>,
+    pub external_temp_cdeg: Option<i16>,
+    pub flow_dl_per_hour: Option<u16>,
+    pub water_quality_pct: Option<u16>,
+    pub dissipated_power_w: Option<u16>,
+    pub conductivity_ns_cm: Option<u16>,
+    pub v12_mv: Option<u32>,
+    pub v5_mv: Option<u32>,
+    pub fans: Vec<AquacomputerFanTelemetry>,
+}
+
+fn read_be16(buf: &[u8], off: usize) -> Option<u16> {
+    let slice = buf.get(off..off + 2)?;
+    Some(u16::from_be_bytes([slice[0], slice[1]]))
+}
+
+fn read_aqc_temp_cdeg(buf: &[u8], off: usize) -> Option<i16> {
+    let raw = read_be16(buf, off)?;
+    if raw == 0x7FFF {
+        None
+    } else {
+        Some(raw as i16)
+    }
+}
+
+fn read_aqc_fan(buf: &[u8], base: usize) -> Option<AquacomputerFanTelemetry> {
+    Some(AquacomputerFanTelemetry {
+        voltage_mv: u32::from(read_be16(buf, base + 0x02)?) * 10,
+        current_ma: read_be16(buf, base + 0x04)?,
+        power_cw: read_be16(buf, base + 0x06)?,
+        rpm: read_be16(buf, base + 0x08)?,
+    })
+}
+
+/// Decode passive HID Input Report `0x01` from Aquacomputer controllers (`drivers/hwmon/aquacomputer_d5next.c`).
+#[must_use]
+pub fn decode_aquacomputer_report(kind: AquacomputerKind, report: &[u8]) -> Option<AquacomputerTelemetry> {
+    if report.first().copied() != Some(0x01) {
+        return None;
+    }
+    let mut out = AquacomputerTelemetry::default();
+    match kind {
+        AquacomputerKind::D5Next => {
+            if report.len() < 0x76 {
+                return None;
+            }
+            out.v12_mv = read_be16(report, 0x37).map(|v| u32::from(v) * 10);
+            out.v5_mv = read_be16(report, 0x39).map(|v| u32::from(v) * 10);
+            out.coolant_temp_cdeg = read_aqc_temp_cdeg(report, 0x57);
+            if let Some(pump) = read_aqc_fan(report, 0x6C) {
+                out.fans.push(pump);
+            }
+            if let Some(fan) = read_aqc_fan(report, 0x5F) {
+                out.fans.push(fan);
+            }
+        }
+        AquacomputerKind::Quadro => {
+            if report.len() < 0xA1 {
+                return None;
+            }
+            out.coolant_temp_cdeg = read_aqc_temp_cdeg(report, 0x34);
+            out.flow_dl_per_hour = read_be16(report, 0x6E);
+            for off in [0x70, 0x7D, 0x8A, 0x97] {
+                if let Some(f) = read_aqc_fan(report, off) {
+                    out.fans.push(f);
+                }
+            }
+        }
+        AquacomputerKind::Octo => {
+            if report.len() < 0xE2 {
+                return None;
+            }
+            out.coolant_temp_cdeg = read_aqc_temp_cdeg(report, 0x3D);
+            out.flow_dl_per_hour = read_be16(report, 0x7B);
+            for off in [0x7D, 0x8A, 0x97, 0xA4, 0xB1, 0xBE, 0xCB, 0xD8] {
+                if let Some(f) = read_aqc_fan(report, off) {
+                    out.fans.push(f);
+                }
+            }
+        }
+        AquacomputerKind::Farbwerk360 => {
+            if report.len() < 0x5A {
+                return None;
+            }
+            out.coolant_temp_cdeg = read_aqc_temp_cdeg(report, 0x32);
+        }
+        AquacomputerKind::HighFlowNext => {
+            if report.len() < 101 {
+                return None;
+            }
+            out.flow_dl_per_hour = read_be16(report, 81);
+            out.coolant_temp_cdeg = read_aqc_temp_cdeg(report, 85);
+            out.external_temp_cdeg = read_aqc_temp_cdeg(report, 87);
+            out.water_quality_pct = read_be16(report, 89);
+            out.dissipated_power_w = if out.external_temp_cdeg.is_some() {
+                read_be16(report, 91)
+            } else {
+                None
+            };
+            out.conductivity_ns_cm = read_be16(report, 95);
+            out.v5_mv = read_be16(report, 97).map(|v| u32::from(v) * 10);
+        }
+    }
+    Some(out)
+}
+
+/// Decoded NZXT Kraken X3 / Z3 / 2023 / Elite HID Input Report `0x75` (`drivers/hwmon/nzxt-kraken3.c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NzxtKrakenTelemetry {
+    /// Liquid temperature in tenths of °C (e.g. `324` = `32.4 °C`).
+    pub liquid_temp_ddeg: u16,
+    pub pump_rpm: u16,
+    pub pump_duty_pct: u8,
+    pub fan_rpm: Option<u16>,
+    pub fan_duty_pct: Option<u8>,
+}
+
+/// Decode NZXT Kraken `0x75` status report. Returns `None` on wrong ID, short packet, or `0xFF/0xFF` fault sentinel.
+#[must_use]
+pub fn decode_nzxt_kraken_status(report: &[u8], has_fan_channel: bool) -> Option<NzxtKrakenTelemetry> {
+    if report.len() < 20 || report[0] != 0x75 {
+        return None;
+    }
+    if report[15] == 0xFF && report[16] == 0xFF {
+        return None;
+    }
+    let liquid_temp_ddeg = u16::from(report[15]) * 10 + u16::from(report[16]);
+    let pump_rpm = u16::from_le_bytes([report[17], report[18]]);
+    let pump_duty_pct = report[19];
+    let (fan_rpm, fan_duty_pct) = if has_fan_channel && report.len() >= 26 {
+        (Some(u16::from_le_bytes([report[23], report[24]])), Some(report[25]))
+    } else {
+        (None, None)
+    };
+    Some(NzxtKrakenTelemetry {
+        liquid_temp_ddeg,
+        pump_rpm,
+        pump_duty_pct,
+        fan_rpm,
+        fan_duty_pct,
+    })
+}
+
+/// Decoded NZXT Smart Device V2 / RGB & Fan Controller `0x67` speed report (`drivers/hwmon/nzxt-smart2.c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NzxtSmart2SpeedTelemetry {
+    pub fan_rpm: [u16; 8],
+    pub duty_pct: [u8; 8],
+    pub noise_db: u8,
+}
+
+/// Decode NZXT Smart Device V2 / RGB & Fan Controller `0x67` (type `0x02` speed) report.
+#[must_use]
+pub fn decode_nzxt_smart2_speed_status(report: &[u8]) -> Option<NzxtSmart2SpeedTelemetry> {
+    if report.len() < 57 || report[0] != 0x67 || report[1] != 0x02 {
+        return None;
+    }
+    let mut fan_rpm = [0u16; 8];
+    let mut duty_pct = [0u8; 8];
+    for i in 0..8 {
+        let base = 24 + i * 2;
+        fan_rpm[i] = u16::from_le_bytes([report[base], report[base + 1]]);
+        duty_pct[i] = report[40 + i];
+    }
+    Some(NzxtSmart2SpeedTelemetry {
+        fan_rpm,
+        duty_pct,
+        noise_db: report[56],
+    })
+}
+
+/// Build a 63-byte Corsair Commander Pro (`0x1B1C:0x0C10`) read-only telemetry request (`corsair-cpro.c`).
+#[must_use]
+pub fn encode_corsair_cpro_read(cmd: u8, channel: u8) -> [u8; 63] {
+    let mut pkt = [0u8; 63];
+    pkt[0] = cmd;
+    pkt[1] = channel;
+    pkt
+}
+
+/// Decode Corsair Commander Pro (`0x1B1C:0x0C10`) `0x11` temperature reply (`be16 s16`, centi-°C).
+/// Returns `None` on non-zero status byte (e.g. `0x11` sensor disconnected).
+#[must_use]
+pub fn decode_corsair_cpro_temp_cdeg(resp: &[u8]) -> Option<i16> {
+    if resp.len() < 3 || resp[0] != 0x00 {
+        return None;
+    }
+    Some(i16::from_be_bytes([resp[1], resp[2]]))
+}
+
+/// Decode Corsair Commander Pro (`0x1B1C:0x0C10`) `0x12` (mV) or `0x21` (RPM) big-endian `u16` reply.
+#[must_use]
+pub fn decode_corsair_cpro_u16_be(resp: &[u8]) -> Option<u16> {
+    if resp.len() < 3 || resp[0] != 0x00 {
+        return None;
+    }
+    Some(u16::from_be_bytes([resp[1], resp[2]]))
+}
+
+/// Zero-PID-table USB-IF HID Sensor Page (`UsagePage 0x0020`, HUTRR 39b / `hid-sensor-ids.h`) categories.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HidSensorKind {
+    AmbientLight,      // 0x0041 (Lux data: 0x04D1)
+    HingeAngle,        // 0x020B (Linux HID_USAGE_SENSOR_HINGE)
+    DeviceOrientation, // 0x008A (Tilt X/Y/Z: 0x047F..=0x0481)
+    Accelerometer3d,   // 0x0073 (Accel X/Y/Z: 0x0453..=0x0455)
+    HumanPresence,     // 0x0011 (Presence: 0x04B1, Proximity: 0x04B2)
+    Temperature,       // 0x0033 (Env Temp: 0x0434)
+    Humidity,          // 0x0032 (Atmospheric Humidity: 0x0433)
+    Pressure,          // 0x0031 (Atmospheric Pressure: 0x0431)
+}
+
+/// Standard USB-IF HID Sensor Page (`0x0020`) data-field usage IDs for `CompiledReportMap` lookup.
+pub mod hid_sensor_usages {
+    pub const USAGE_PAGE_SENSORS: u16 = 0x0020;
+    pub const ILLUMINANCE_LUX: u16 = 0x04D1;
+    pub const HINGE_COLLECTION: u16 = 0x020B;
+    pub const ORIENT_TILT_X: u16 = 0x047F;
+    pub const ORIENT_TILT_Y: u16 = 0x0480;
+    pub const ORIENT_TILT_Z: u16 = 0x0481;
+    pub const HUMAN_PRESENCE: u16 = 0x04B1;
+    pub const HUMAN_PROXIMITY: u16 = 0x04B2;
+    pub const ENVIRONMENTAL_TEMPERATURE: u16 = 0x0434;
+    pub const ATMOSPHERIC_HUMIDITY: u16 = 0x0433;
+    pub const ATMOSPHERIC_PRESSURE: u16 = 0x0431;
+}
+
+/// Classify any USB-IF HID Sensor Page (`0x0020`) collection with zero hardcoded VID/PID tables.
+#[must_use]
+pub fn classify_hid_sensor_collection(usage_page: u16, usage: u16) -> Option<HidSensorKind> {
+    if usage_page != hid_sensor_usages::USAGE_PAGE_SENSORS {
+        return None;
+    }
+    match usage {
+        0x0041 => Some(HidSensorKind::AmbientLight),
+        0x020B => Some(HidSensorKind::HingeAngle),
+        0x008A => Some(HidSensorKind::DeviceOrientation),
+        0x0073 => Some(HidSensorKind::Accelerometer3d),
+        0x0011 => Some(HidSensorKind::HumanPresence),
+        0x0033 => Some(HidSensorKind::Temperature),
+        0x0032 => Some(HidSensorKind::Humidity),
+        0x0031 => Some(HidSensorKind::Pressure),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2234,5 +2622,105 @@ mod tests {
         assert_eq!(encode_loupedeck_set_color(1, 0x07, [1, 2, 3]).unwrap()[9..13], [0x07, 1, 2, 3]);
         let g6 = encode_creative_g6_static_rgb([10, 20, 30], 0xFF);
         assert_eq!(&g6[0..13], &[0x00, 0x5A, 0x3A, 0x09, 0x0A, 0, 0x03, 0x01, 0x01, 0xFF, 30, 20, 10]);
+    }
+
+    #[test]
+    fn wave9_razer_cooling_pad_pwm_fan_aquacomputer_nzxt_cpro_and_hid_sensors() {
+        // Razer Laptop Cooling Pad (1532:0F43): 1500 RPM -> raw 30 (0x1E), CRC = 0x1E ^ 0x0B = 0x15
+        let pad_rpm = encode_razer_cooling_pad_fan_rpm_set(1500);
+        assert_eq!(pad_rpm[1], 0x02);
+        assert_eq!(pad_rpm[5], 0x03);
+        assert_eq!(pad_rpm[6], 0x0D);
+        assert_eq!(pad_rpm[7], 0x01);
+        assert_eq!(&pad_rpm[8..12], &[0x01, 0x05, 30, 0]);
+        assert_eq!(pad_rpm[88], 30 ^ 0x0B);
+
+        // Fan off (0x0D/0x10): CRC = 0x18
+        let pad_off = encode_razer_cooling_pad_fan_off();
+        assert_eq!(&pad_off[5..12], &[0x03, 0x0D, 0x10, 0x00, 0x06, 0x00, 0x00]);
+        assert_eq!(pad_off[88], 0x18);
+
+        // Echoed RPM reply (91-byte HID Feature report)
+        let mut echo91 = frame_razer_90b_for_hid_feature(&pad_rpm);
+        echo91[1] = 0x02; // status = success
+        assert_eq!(decode_razer_cooling_pad_echo_rpm(&echo91), Some(1500));
+
+        // Hardware-verified static RGB (0x0F/0x02, VARSTORE=1, ZERO_LED) & brightness (0x0F/0x04)
+        let pad_rgb = encode_razer_cooling_pad_static_rgb([0x10, 0x20, 0x30]);
+        assert_eq!(&pad_rgb[6..17], &[0x0F, 0x02, 0x01, 0x00, 0x01, 0x00, 0x00, 0x01, 0x10, 0x20, 0x30]);
+        let pad_bri = encode_razer_cooling_pad_brightness(200);
+        assert_eq!(&pad_bri[6..11], &[0x0F, 0x04, 0x01, 0x00, 200]);
+
+        // Razer PWM PC Fan Controller (1532:0F3C, mainline Linux hwmon v6)
+        assert!(encode_razer_pwm_fan_mode_set(1, 8, RazerPwmFanMode::Manual).is_none());
+        let pwm_mode = encode_razer_pwm_fan_mode_set(0, 2, RazerPwmFanMode::Manual).unwrap();
+        assert_eq!(pwm_mode[1], 1); // rolling tx 1..31
+        assert_eq!(&pwm_mode[6..12], &[0x0D, 0x02, 0x01, 7, 0x04, 0x00]);
+        let pwm_duty = encode_razer_pwm_fan_duty_set(3, 0, 75).unwrap();
+        assert_eq!(&pwm_duty[6..11], &[0x0D, 0x0D, 0x01, 5, 75]);
+        let mut rpm_reply = encode_razer_pwm_fan_rpm_get(4, 0).unwrap();
+        rpm_reply[0] = 0x02;
+        rpm_reply[10..14].copy_from_slice(&1850u32.to_be_bytes());
+        assert_eq!(decode_razer_pwm_fan_rpm_reply(&rpm_reply), Some(1850));
+
+        // Aquacomputer High Flow Next (0x0C70:0xF012)
+        let mut hfn = [0u8; 101];
+        hfn[0] = 0x01;
+        hfn[81..83].copy_from_slice(&1450u16.to_be_bytes()); // 145.0 L/h (1450 dL/h)
+        hfn[85..87].copy_from_slice(&3125u16.to_be_bytes()); // 31.25 C
+        hfn[87..89].copy_from_slice(&0x7FFFu16.to_be_bytes()); // external N/A
+        hfn[89..91].copy_from_slice(&98u16.to_be_bytes()); // 98% quality
+        hfn[91..93].copy_from_slice(&250u16.to_be_bytes()); // ignored because external is N/A
+        hfn[95..97].copy_from_slice(&42u16.to_be_bytes()); // 42 nS/cm
+        hfn[97..99].copy_from_slice(&502u16.to_be_bytes()); // 5.02 V = 5020 mV
+        let aqc = decode_aquacomputer_report(AquacomputerKind::HighFlowNext, &hfn).unwrap();
+        assert_eq!(aqc.flow_dl_per_hour, Some(1450));
+        assert_eq!(aqc.coolant_temp_cdeg, Some(3125));
+        assert_eq!(aqc.external_temp_cdeg, None);
+        assert_eq!(aqc.dissipated_power_w, None);
+        assert_eq!(aqc.conductivity_ns_cm, Some(42));
+        assert_eq!(aqc.v5_mv, Some(5020));
+
+        // NZXT Kraken Z3 (0x1E71:0x3008) status report 0x75 + SATA fault sentinel
+        let mut kraken = [0u8; 64];
+        kraken[0] = 0x75;
+        kraken[15] = 32;
+        kraken[16] = 4; // 32.4 C
+        kraken[17..19].copy_from_slice(&2650u16.to_le_bytes());
+        kraken[19] = 80;
+        kraken[23..25].copy_from_slice(&1100u16.to_le_bytes());
+        kraken[25] = 45;
+        let kt = decode_nzxt_kraken_status(&kraken, true).unwrap();
+        assert_eq!(kt.liquid_temp_ddeg, 324);
+        assert_eq!(kt.pump_rpm, 2650);
+        assert_eq!(kt.fan_rpm, Some(1100));
+        kraken[15] = 0xFF;
+        kraken[16] = 0xFF;
+        assert!(decode_nzxt_kraken_status(&kraken, true).is_none());
+
+        // NZXT Smart Device V2 (0x67, type 0x02)
+        let mut s2 = [0u8; 64];
+        s2[0] = 0x67;
+        s2[1] = 0x02;
+        s2[24..26].copy_from_slice(&1320u16.to_le_bytes());
+        s2[40] = 55;
+        s2[56] = 38;
+        let s2t = decode_nzxt_smart2_speed_status(&s2).unwrap();
+        assert_eq!(s2t.fan_rpm[0], 1320);
+        assert_eq!(s2t.duty_pct[0], 55);
+        assert_eq!(s2t.noise_db, 38);
+
+        // Corsair Commander Pro (0x1B1C:0x0C10)
+        assert_eq!(&encode_corsair_cpro_read(0x11, 0)[0..2], &[0x11, 0]);
+        assert_eq!(decode_corsair_cpro_temp_cdeg(&[0x00, 0x0B, 0xB8]), Some(3000)); // 30.00 C
+        assert_eq!(decode_corsair_cpro_temp_cdeg(&[0x11, 0x00, 0x00]), None); // disconnected
+        assert_eq!(decode_corsair_cpro_u16_be(&[0x00, 0x04, 0xB0]), Some(1200)); // 1200 RPM
+
+        // USB-IF HID Sensor Page (0x0020) zero-PID-table classification
+        assert_eq!(classify_hid_sensor_collection(0x0020, 0x0041), Some(HidSensorKind::AmbientLight));
+        assert_eq!(classify_hid_sensor_collection(0x0020, 0x020B), Some(HidSensorKind::HingeAngle));
+        assert_eq!(classify_hid_sensor_collection(0x0020, 0x0011), Some(HidSensorKind::HumanPresence));
+        assert_eq!(classify_hid_sensor_collection(0x0020, 0x0033), Some(HidSensorKind::Temperature));
+        assert_eq!(classify_hid_sensor_collection(0x0001, 0x0041), None);
     }
 }
