@@ -164,6 +164,7 @@ pub fn is_adopted_command(c: &crate::registry::CommandSpec) -> bool {
 /// so the write holds when the board reached the value, came closer to it, or is within that
 /// rounding; a board that stayed put is an error.
 pub fn set_brightness(dev: &crate::device::Device, level: u8) -> Result<()> {
+    crate::safety::gate_write(crate::safety::WriteClass::Lighting, Some(dev.def.vendor_id))?;
     let read = || dev.run("brightness").map(|a| a[2]);
     let before = read()?;
     let channel_id = dev.def.command("set_brightness").map(|c| c.id);

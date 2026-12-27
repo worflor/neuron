@@ -259,6 +259,7 @@ impl HidTelephonyController {
 /// Live [`CapabilityBackend`] wrapping a USB-IF HID Telephony headset/speakerphone transport.
 pub struct HidTelephonyBackend {
     pub name: Option<String>,
+    pub vid: Option<u16>,
     pub controller: HidTelephonyController,
     transport: Box<dyn Transport>,
 }
@@ -270,10 +271,17 @@ impl HidTelephonyBackend {
         controller: HidTelephonyController,
         transport: Box<dyn Transport>,
     ) -> Self {
-        Self { name, controller, transport }
+        Self { name, vid: None, controller, transport }
+    }
+
+    #[must_use]
+    pub fn with_vid(mut self, vid: u16) -> Self {
+        self.vid = Some(vid);
+        self
     }
 
     pub fn write_leds(&self, state: TelephonyLedState) -> anyhow::Result<()> {
+        crate::safety::gate_write(crate::safety::WriteClass::Lighting, self.vid)?;
         let pkts = if crate::transport::hid_schema::prefix_zero_for_unnumbered_platform() {
             self.controller.encode_led_reports_hid(state)
         } else {

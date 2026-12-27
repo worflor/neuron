@@ -236,12 +236,14 @@ impl FlightPanelBackend {
 
     /// Update the Pro Flight Switch Panel landing-gear LEDs via HID Feature Report.
     pub fn set_switch_leds(&self, nose: GearLedColor, left: GearLedColor, right: GearLedColor) -> anyhow::Result<()> {
+        crate::safety::gate_write(crate::safety::WriteClass::Lighting, Some(VID_SAITEK))?;
         let pkt = encode_switch_panel_leds_hid(nose, left, right);
         self.transport.set_feature(&pkt)
     }
 
     /// Update the Pro Flight Multi Panel 7-segment LCD & autopilot LEDs via HID Feature Report.
     pub fn set_multi_panel(&self, upper: [u8; 5], lower: [u8; 5], led_mask: u8) -> anyhow::Result<()> {
+        crate::safety::gate_write(crate::safety::WriteClass::Lighting, Some(VID_SAITEK))?;
         let pkt = encode_multi_panel_hid(upper, lower, led_mask);
         self.transport.set_feature(&pkt)
     }
@@ -254,6 +256,7 @@ impl FlightPanelBackend {
         lower_active: [u8; 5],
         lower_standby: [u8; 5],
     ) -> anyhow::Result<()> {
+        crate::safety::gate_write(crate::safety::WriteClass::Lighting, Some(VID_SAITEK))?;
         let pkt = encode_radio_panel_hid(upper_active, upper_standby, lower_active, lower_standby);
         self.transport.set_feature(&pkt)
     }

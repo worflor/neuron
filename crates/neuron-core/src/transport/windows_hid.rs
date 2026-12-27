@@ -459,6 +459,19 @@ impl WinHid {
                 let err = std::io::Error::last_os_error();
                 bail!("CreateFileW on control interface failed: {err}");
             }
+            let wp = crate::ambient_workplace::active_workplace_policy_arc();
+            if matches!(wp.vid_policy, crate::ambient_workplace::VidPolicy::AllowList(_)) {
+                let mut attr: HIDD_ATTRIBUTES = std::mem::zeroed();
+                attr.Size = std::mem::size_of::<HIDD_ATTRIBUTES>() as u32;
+                if HidD_GetAttributes(h, &raw mut attr) == 0 {
+                    CloseHandle(h);
+                    bail!("workplace policy denied usb-vid: HidD_GetAttributes failed");
+                }
+                if let Err(denial) = wp.enforce_vid(attr.VendorID) {
+                    CloseHandle(h);
+                    return Err(denial.into());
+                }
+            }
             let mut output_len = 0usize;
             let mut input_len = 0usize;
             let mut feature_len = 0usize;
@@ -577,6 +590,19 @@ impl WinHidReader {
             );
             if h == INVALID_HANDLE_VALUE {
                 bail!("CreateFile (read) failed — collection is OS-protected or busy");
+            }
+            let wp = crate::ambient_workplace::active_workplace_policy_arc();
+            if matches!(wp.vid_policy, crate::ambient_workplace::VidPolicy::AllowList(_)) {
+                let mut attr: HIDD_ATTRIBUTES = std::mem::zeroed();
+                attr.Size = std::mem::size_of::<HIDD_ATTRIBUTES>() as u32;
+                if HidD_GetAttributes(h, &raw mut attr) == 0 {
+                    CloseHandle(h);
+                    bail!("workplace policy denied usb-vid: HidD_GetAttributes failed");
+                }
+                if let Err(denial) = wp.enforce_vid(attr.VendorID) {
+                    CloseHandle(h);
+                    return Err(denial.into());
+                }
             }
             let ev = CreateEventW(ptr::null(), 1, 0, ptr::null());
             if ev.is_null() {

@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{sync_channel, Receiver, Sender, SyncSender, TrySendError};
 
 use crate::adapters::chroma::{ChromaServer, HttpRequest, HttpResponse};
 use crate::adapters::obs::{ObsClient, ObsEvent};
@@ -670,14 +670,18 @@ fn parse_http_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, u16> {
     if !host_is_loopback(host.as_deref()) {
         return Err(403);
     }
-    if matches!(method.as_str(), "POST" | "PUT") && content_type.is_some_and(|value| {
-        !value.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/json")
-    }) {
-        return Err(415);
-    }
     let content_length = content_length.unwrap_or(0);
     if content_length > (1 << 20) {
         return Err(413);
+    }
+    // Empty-body PUTs (e.g. Chroma /heartbeat from clients that default Content-Type) stay allowed.
+    if content_length > 0
+        && matches!(method.as_str(), "POST" | "PUT")
+        && content_type.is_some_and(|value| {
+            !value.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/json")
+        })
+    {
+        return Err(415);
     }
     let total = header_end + content_length;
     if buf.len() < total {
@@ -1317,15 +1321,49 @@ fn set_err(slot: &Arc<Mutex<String>>, msg: &str) {
 }
 
 const ORGB_MAX_IN_FLIGHT_DNS: usize = 4;
-static ORGB_DNS_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const ORGB_DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+const ORGB_DNS_CACHE_CAP: usize = 16;
 
-struct DnsInFlightGuard;
+type DnsResult = std::result::Result<Vec<SocketAddr>, String>;
+type DnsWaiter = Arc<(Mutex<Option<DnsResult>>, std::sync::Condvar)>;
+
+struct DnsCacheState {
+    entries: HashMap<String, (Instant, Vec<SocketAddr>)>,
+    in_flight: HashMap<String, DnsWaiter>,
+}
+
+static ORGB_DNS_STATE: std::sync::LazyLock<Mutex<DnsCacheState>> =
+    std::sync::LazyLock::new(|| {
+        Mutex::new(DnsCacheState {
+            entries: HashMap::new(),
+            in_flight: HashMap::new(),
+        })
+    });
+
+struct DnsInFlightGuard {
+    key: String,
+    waiter: DnsWaiter,
+    completed: bool,
+}
+
 impl Drop for DnsInFlightGuard {
     fn drop(&mut self) {
-        ORGB_DNS_IN_FLIGHT.fetch_sub(1, Ordering::Release);
+        let mut st = ORGB_DNS_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        st.in_flight.remove(&self.key);
+        drop(st);
+        if !self.completed {
+            let (lock, cv) = &*self.waiter;
+            let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot.is_none() {
+                *slot = Some(Err("DNS resolution aborted".to_string()));
+                cv.notify_all();
+            }
+        }
     }
 }
 
+/// Pure-std interruptible resolver with positive 30s TTL caching and per-`addr` in-flight
+/// coalescing so reconnect loops against one slow hostname cannot exhaust all 4 DNS slots.
 pub(crate) fn resolve_addrs_interruptible(
     addr: &str,
     stop: &AtomicBool,
@@ -1333,45 +1371,84 @@ pub(crate) fn resolve_addrs_interruptible(
     if let Ok(sa) = addr.parse::<SocketAddr>() {
         return Ok(vec![sa]);
     }
-    if ORGB_DNS_IN_FLIGHT
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < ORGB_MAX_IN_FLIGHT_DNS).then_some(n + 1)
-        })
-        .is_err()
-    {
-        return Err("DNS resolver concurrency limit reached".to_string());
-    }
-    let addr_owned = addr.to_string();
-    let (tx, rx) = channel();
-    if crate::worker::spawn_named("neuron-orgb-dns", move || {
-        let _guard = DnsInFlightGuard;
-        let res = addr_owned
-            .to_socket_addrs()
-            .map(|iter| iter.take(ORGB_MAX_DNS_CANDIDATES).collect::<Vec<_>>())
-            .map_err(|e| format!("invalid address: {e}"));
-        let _ = tx.send(res);
-    })
-    .is_err()
-    {
-        ORGB_DNS_IN_FLIGHT.fetch_sub(1, Ordering::Release);
-        return Err("DNS worker spawn failed".to_string());
-    }
+    let waiter = {
+        let mut st = ORGB_DNS_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        if let Some((expires, addrs)) = st.entries.get(addr) {
+            if now < *expires {
+                return Ok(addrs.clone());
+            }
+            st.entries.remove(addr);
+        }
+        if let Some(existing) = st.in_flight.get(addr) {
+            Arc::clone(existing)
+        } else {
+            if st.in_flight.len() >= ORGB_MAX_IN_FLIGHT_DNS {
+                return Err("DNS resolver concurrency limit reached".to_string());
+            }
+            let w: DnsWaiter = Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+            let key = addr.to_string();
+            let key_worker = key.clone();
+            let waiter_worker = Arc::clone(&w);
+            st.in_flight.insert(key.clone(), Arc::clone(&w));
+            if crate::worker::spawn_named("neuron-orgb-dns", move || {
+                let mut guard = DnsInFlightGuard {
+                    key: key_worker.clone(),
+                    waiter: Arc::clone(&waiter_worker),
+                    completed: false,
+                };
+                let res = key_worker
+                    .to_socket_addrs()
+                    .map(|iter| iter.take(ORGB_MAX_DNS_CANDIDATES).collect::<Vec<_>>())
+                    .map_err(|e| format!("invalid address: {e}"));
+                if let Ok(ref addrs) = res {
+                    if !addrs.is_empty() {
+                        let mut cache = ORGB_DNS_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+                        let now = Instant::now();
+                        cache.entries.retain(|_, (exp, _)| now < *exp);
+                        if cache.entries.len() >= ORGB_DNS_CACHE_CAP {
+                            if let Some(oldest) = cache
+                                .entries
+                                .iter()
+                                .min_by_key(|(_, (exp, _))| *exp)
+                                .map(|(k, _)| k.clone())
+                            {
+                                cache.entries.remove(&oldest);
+                            }
+                        }
+                        cache.entries.insert(key_worker, (now + ORGB_DNS_CACHE_TTL, addrs.clone()));
+                    }
+                }
+                let (lock, cv) = &*waiter_worker;
+                *lock.lock().unwrap_or_else(PoisonError::into_inner) = Some(res);
+                guard.completed = true;
+                cv.notify_all();
+            })
+            .is_err()
+            {
+                st.in_flight.remove(&key);
+                return Err("DNS worker spawn failed".to_string());
+            }
+            w
+        }
+    };
     let deadline = Instant::now() + ORGB_DNS_TIMEOUT;
+    let (lock, cv) = &*waiter;
+    let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
+        if let Some(ref res) = *slot {
+            return res.clone();
+        }
         if stop.load(Ordering::Acquire) {
             return Err("stopped".to_string());
         }
-        match rx.recv_timeout(Duration::from_millis(25)) {
-            Ok(res) => return res,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if Instant::now() >= deadline {
-                    return Err("DNS resolution timed out".to_string());
-                }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("DNS resolution aborted".to_string());
-            }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("DNS resolution timed out".to_string());
         }
+        let step = deadline.saturating_duration_since(now).min(Duration::from_millis(25));
+        let (next, _) = cv.wait_timeout(slot, step).unwrap_or_else(PoisonError::into_inner);
+        slot = next;
     }
 }
 
@@ -2352,6 +2429,10 @@ mod tests {
             let request = format!("POST /razer/chromasdk HTTP/1.1\r\nHost: localhost\r\n{header}Content-Length: 2\r\n\r\n{{}}");
             assert!(parse_http_request(request.as_bytes()).unwrap().is_some());
         }
+        let empty_hb = b"PUT /razer/chromasdk/sess/1/heartbeat HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\n\r\n";
+        assert!(parse_http_request(empty_hb).unwrap().is_some());
+        let bad_put = b"PUT /razer/chromasdk/sess/1/keyboard HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}";
+        assert_eq!(parse_http_request(bad_put).err(), Some(415));
     }
 
     #[test]
@@ -2566,5 +2647,45 @@ mod tests {
         let text = String::from_utf8_lossy(&resp);
         assert!(text.starts_with("HTTP/1.1 400 Bad Request\r\n"), "got: {text}");
         assert!(text.contains("Connection: close\r\n"), "got: {text}");
+    }
+
+    #[test]
+    fn dns_cache_serves_fresh_positive_entries_and_coalesces_waiters() {
+        let stop = AtomicBool::new(false);
+        let lit = resolve_addrs_interruptible("127.0.0.1:6742", &stop).expect("literal addr");
+        assert_eq!(lit, vec!["127.0.0.1:6742".parse().unwrap()]);
+
+        let cached_sa: SocketAddr = "127.0.0.1:6743".parse().unwrap();
+        {
+            let mut st = ORGB_DNS_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+            st.entries.insert(
+                "cached-unit-test.invalid:6743".to_string(),
+                (Instant::now() + Duration::from_secs(10), vec![cached_sa]),
+            );
+        }
+        let hit = resolve_addrs_interruptible("cached-unit-test.invalid:6743", &stop)
+            .expect("must hit positive cache");
+        assert_eq!(hit, vec![cached_sa]);
+
+        let waiter: DnsWaiter = Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+        let key = "coalesced-unit-test.invalid:6744".to_string();
+        {
+            let mut st = ORGB_DNS_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+            st.in_flight.insert(key.clone(), Arc::clone(&waiter));
+        }
+        let w_bg = Arc::clone(&waiter);
+        let key_bg = key.clone();
+        let bg = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            let mut st = ORGB_DNS_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+            st.in_flight.remove(&key_bg);
+            drop(st);
+            let (lock, cv) = &*w_bg;
+            *lock.lock().unwrap_or_else(PoisonError::into_inner) = Some(Ok(vec![cached_sa]));
+            cv.notify_all();
+        });
+        let got = resolve_addrs_interruptible(&key, &stop).expect("must coalesce onto in-flight waiter");
+        assert_eq!(got, vec![cached_sa]);
+        bg.join().unwrap();
     }
 }

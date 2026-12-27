@@ -245,7 +245,7 @@ const CAPABILITY_MATRIX: &[CapabilityEvidenceRow] = &[
     CapabilityEvidenceRow { protocol: "physical_world", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "remote_control", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "env_desk", tier: EvidenceTier::BackendRouted, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: true, cli_wired: false },
-    CapabilityEvidenceRow { protocol: "uvc_camera", tier: EvidenceTier::BackendRouted, router_hint: false, live_backend: true, lighting_sink: false, input_bridge: false, cli_wired: false },
+    CapabilityEvidenceRow { protocol: "uvc_camera", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "desk_audio", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "cooling_hub", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "signal_stub", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
@@ -790,4 +790,73 @@ fn composite_devices_respect_priority_and_shape_guards() {
     )
     .expect("should dispatch highest-priority backend");
     assert_eq!(backend.dialect(), "nintendo-switch");
+
+    // 5. Generic Obdev V-USB (0x16C0:0x05DF) without a relay product-name prefix must NOT route
+    // to a relay backend; a named USBRelay/HIDRelay with feature_len >= 8 routes to usb-hid-relay.
+    let vusb_unknown = CandidateEndpoint {
+        link: TransportLink {
+            vid: 0x16C0,
+            pid: 0x05DF,
+            serial: Some("VUSB-1".into()),
+            os_unit_key: "/dev/hidraw205".into(),
+            bt_mac: None,
+            pnp_id: None,
+            kind: TransportLinkKind::WiredUsb,
+            os_battery: None,
+        },
+        name: Some("Custom V-USB Device".into()),
+        report_map: None,
+        hid_meta: None,
+        usage_page: 0xFF00,
+        usage: 0x0001,
+        input_len: 8,
+        output_len: 8,
+        feature_len: 8,
+    };
+    assert!(UniversalDeviceRouter::open_live_backend(
+        &vusb_unknown,
+        &[DescriptorProbeHint::DctRelay],
+        |_| Some(Box::new(DummyHid)),
+    )
+    .is_none());
+
+    let vusb_relay = CandidateEndpoint {
+        name: Some("USBRelay4".into()),
+        ..vusb_unknown
+    };
+    let relay_backend = UniversalDeviceRouter::open_live_backend(
+        &vusb_relay,
+        &[DescriptorProbeHint::DctRelay],
+        |_| Some(Box::new(DummyHid)),
+    )
+    .expect("named USBRelay with 8B feature report should route");
+    assert_eq!(relay_backend.dialect(), "usb-hid-relay");
+
+    // 6. Zero-output HidBraille must be refused by the envelope guard.
+    let braille_zero_out = CandidateEndpoint {
+        link: TransportLink {
+            vid: 0x0F4E,
+            pid: 0x0114,
+            serial: Some("BR-0".into()),
+            os_unit_key: "/dev/hidraw206".into(),
+            bt_mac: None,
+            pnp_id: None,
+            kind: TransportLinkKind::WiredUsb,
+            os_battery: None,
+        },
+        name: Some("Focus 40 Blue".into()),
+        report_map: None,
+        hid_meta: None,
+        usage_page: 0x0041,
+        usage: 0x0001,
+        input_len: 41,
+        output_len: 0,
+        feature_len: 0,
+    };
+    assert!(UniversalDeviceRouter::open_live_backend(
+        &braille_zero_out,
+        &[DescriptorProbeHint::HidBraille],
+        |_| Some(Box::new(DummyHid)),
+    )
+    .is_none());
 }

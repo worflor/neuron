@@ -138,7 +138,7 @@ impl SpaceMouseBackend {
     }
 
     pub fn set_led(&self, on: bool) -> Result<()> {
-        crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(self.vid)?;
+        crate::safety::gate_write(crate::safety::WriteClass::Lighting, Some(self.vid))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         self.transport.write_output(&spacemouse_led_report(on))
@@ -232,7 +232,7 @@ impl PowerMateBackend {
 
     /// Set static LED brightness (`0..=255`) via Interrupt OUT (safe on Windows & Linux).
     pub fn set_brightness(&self, brightness: u8) -> Result<()> {
-        crate::ambient_workplace::active_workplace_policy_arc().enforce_lighting(VID_GRIFFIN)?;
+        crate::safety::gate_write(crate::safety::WriteClass::Lighting, Some(VID_GRIFFIN))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         if crate::transport::hid_schema::prefix_zero_for_unnumbered_platform() {

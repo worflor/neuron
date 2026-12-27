@@ -99,13 +99,29 @@ const NORMAL_MODE: u8 = 0x00;
 /// (dialect-routed), so a non-razer family can't be handed a razer-framed mode packet. This raw form
 /// is for the RAZER-EXPLICIT paths only (`ensure_custody`, the CLI `mode` verb).
 pub fn set_device_mode(d: &Device, mode: u8) -> Result<[u8; 80]> {
-    if writes_paused() {
-        bail!("device writes are paused");
-    }
+    set_device_mode_for(d, mode, crate::safety::WriteClass::HardwareConfig)
+}
+
+/// [`set_device_mode`] tagged with the caller's [`WriteClass`](crate::safety::WriteClass) so
+/// volatile lighting custody flips remain permitted when `allow_lighting` is true under
+/// `enterprise_restricted()`.
+pub(crate) fn set_device_mode_for(
+    d: &Device,
+    mode: u8,
+    class: crate::safety::WriteClass,
+) -> Result<[u8; 80]> {
+    crate::safety::gate_write(class, Some(d.def.vendor_id))?;
     if refuses_mode_writes(&d.def) {
         bail!("{} never takes device-mode writes", d.def.name);
     }
-    d.exec_dynamic(CLASS_DEVICE_MODE, ID_DEVICE_MODE_SET, 0x02, &[mode, 0x00])
+    d.exec_classed_tx(
+        d.def.transaction_id,
+        CLASS_DEVICE_MODE,
+        ID_DEVICE_MODE_SET,
+        0x02,
+        &[mode, 0x00],
+        class,
+    )
 }
 
 /// Razer Tartarus Pro: it resets when it receives a device-mode write (`razerkbd_driver.c`
@@ -142,7 +158,7 @@ pub fn ensure_custody(d: &Device) -> u8 {
             let _ = set_device_mode(d, DRIVER_MODE);
         }
         crate::registry::Custody::Firmware if prior == Some(DRIVER_MODE) => {
-            let _ = set_device_mode(d, NORMAL_MODE);
+            let _ = set_device_mode_for(d, NORMAL_MODE, crate::safety::WriteClass::BlackoutOrRelease);
         }
         _ => {}
     }

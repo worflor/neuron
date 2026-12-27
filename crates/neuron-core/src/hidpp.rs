@@ -1651,6 +1651,7 @@ pub fn write_dpi(
     dpi_x: u16,
     dpi_y: u16,
 ) -> Result<DpiReading> {
+    crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(HIDPP_VID))?;
     if dpi_x == 0 || dpi_y == 0 || dpi_x == u16::MAX || dpi_y == u16::MAX {
         bail!("DPI must be in 1..=65534 (got ({dpi_x}, {dpi_y}))");
     }
@@ -1697,6 +1698,7 @@ pub fn write_report_rate_hz(
     table: &FeatureTable,
     hz: u16,
 ) -> Result<u16> {
+    crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(HIDPP_VID))?;
     let ms: u8 = match hz {
         1000 => 1,
         500 => 2,
@@ -1879,6 +1881,7 @@ pub fn write_cid_reporting(
     cid: u16,
     patch: CidReportingPatch,
 ) -> Result<()> {
+    crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(HIDPP_VID))?;
     let fidx = table
         .index_of(FEATURE_REPROG_CONTROLS_V4)
         .ok_or_else(|| anyhow::anyhow!("device does not expose ReprogControlsV4 (0x1B04)"))?;
@@ -2018,6 +2021,7 @@ pub fn write_smartshift(
     auto_disengage: Option<u8>,
     tunable_torque: Option<u8>,
 ) -> Result<()> {
+    crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(HIDPP_VID))?;
     if auto_disengage == Some(0) {
         bail!("SmartShift auto_disengage must be 1..=255 (0 is the wire 'keep' sentinel)");
     }
@@ -2136,6 +2140,7 @@ pub fn write_hires_wheel_mode(
     table: &FeatureTable,
     mode: HiResWheelMode,
 ) -> Result<()> {
+    crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(HIDPP_VID))?;
     let fidx = table
         .index_of(FEATURE_HIRES_WHEEL)
         .ok_or_else(|| anyhow::anyhow!("device does not expose HiResWheel (0x2121)"))?;
@@ -2312,6 +2317,7 @@ pub fn change_host(
     table: &FeatureTable,
     host: u8,
 ) -> Result<()> {
+    crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(HIDPP_VID))?;
     let fidx = table
         .index_of(FEATURE_CHANGE_HOST)
         .ok_or_else(|| anyhow::anyhow!("device does not expose ChangeHost (0x1814)"))?;

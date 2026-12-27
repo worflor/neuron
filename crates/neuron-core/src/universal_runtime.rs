@@ -106,6 +106,9 @@ impl AsyncElgatoSink {
                     }
                 };
                 // Revocation-consistent policy check immediately before hitting the wire.
+                if crate::safety::writes_paused() {
+                    continue;
+                }
                 if !is_blackout && !crate::ambient_workplace::active_workplace_policy_arc().allow_lighting {
                     continue;
                 }
@@ -206,6 +209,8 @@ pub enum DeskLightingSink {
     /// Novation Launchpad X 8×8 RGB matrix fed via a raw MIDI SysEx output callback.
     LaunchpadX {
         name: String,
+        /// Verified USB vendor id when known (`None` fails closed under `VidPolicy::AllowList`).
+        vid: Option<u16>,
         write_sysex: SysExWriter,
     },
     /// Elgato Key Light / Key Light Air / Ring Light / Light Strip over local HTTP (synchronous).
@@ -294,6 +299,9 @@ impl DeskLightingSink {
         policy: &crate::ambient_workplace::WorkplacePolicy,
         is_explicit_blackout: bool,
     ) -> Result<()> {
+        if crate::safety::writes_paused() {
+            anyhow::bail!("device writes are paused");
+        }
         if !is_explicit_blackout && !policy.allow_lighting {
             anyhow::bail!("workplace policy denied lighting sink '{}'", self.label());
         }
@@ -306,6 +314,20 @@ impl DeskLightingSink {
                 crate::status_beacon::BeaconKind::LuxaforFlag => crate::status_beacon::VID_LUXAFOR,
                 crate::status_beacon::BeaconKind::KuandoBusylight => crate::status_beacon::VID_KUANDO,
             }),
+            Self::LaunchpadX { vid, .. } => {
+                if vid.is_none()
+                    && matches!(
+                        policy.vid_policy,
+                        crate::ambient_workplace::VidPolicy::AllowList(_)
+                    )
+                {
+                    anyhow::bail!(
+                        "workplace policy denied usb-vid: LaunchpadX '{}' has no verified vendor id under enterprise allowlist",
+                        self.label()
+                    );
+                }
+                *vid
+            }
             _ => None,
         };
         if let Some(vid) = usb_vid {
@@ -725,6 +747,7 @@ mod tests {
         });
         rt.add_sink(DeskLightingSink::LaunchpadX {
             name: "LPX".into(),
+            vid: None,
             write_sysex: Box::new(move |pkt| {
                 if let Ok(mut g) = lp_cap_clone.lock() {
                     g.push(pkt.to_vec());

@@ -449,6 +449,9 @@ impl OemKeyboardRgbBackend {
         policy: &crate::ambient_workplace::WorkplacePolicy,
         is_explicit_blackout: bool,
     ) -> anyhow::Result<()> {
+        if crate::safety::writes_paused() {
+            anyhow::bail!("device writes are paused");
+        }
         let check = if is_explicit_blackout {
             policy.enforce_vid(self.vid)
         } else {

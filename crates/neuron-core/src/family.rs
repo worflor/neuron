@@ -75,6 +75,7 @@ fn held<'a>(slot: &'a mut Slot, dev: &Device, def: &LightingDef) -> Result<&'a m
 
 /// Take the unit's lighting, if neuron doesn't hold it already.
 pub(crate) fn take(dev: &Device, def: &LightingDef) -> Result<()> {
+    crate::safety::gate_write(crate::safety::WriteClass::Lighting, Some(dev.def.vendor_id))?;
     let slot = slot_of(dev);
     let mut slot = lock(&slot);
     held(&mut slot, dev, def).map(|_| ())
@@ -109,6 +110,7 @@ pub fn mean_of(px: &[Rgb]) -> Rgb {
 
 /// Paint one frame on a family device, taking its lighting first if needed.
 pub(crate) fn paint(dev: &Device, def: &LightingDef, px: &[Rgb]) -> Result<Sent> {
+    crate::safety::gate_write(crate::safety::WriteClass::Lighting, Some(dev.def.vendor_id))?;
     let slot = slot_of(dev);
     let mut slot = lock(&slot);
     let t = dev.lighting_transport()?;

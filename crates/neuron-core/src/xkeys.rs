@@ -282,11 +282,13 @@ impl XKeysBackend {
     }
 
     pub fn set_indicator(&self, is_red: bool, state: XKeysLedState) -> anyhow::Result<()> {
+        crate::safety::gate_write(crate::safety::WriteClass::Lighting, Some(VID_PI_ENGINEERING))?;
         let pkt = cmd_set_indicator_led(is_red, state);
         self.transport.write_output(&pkt)
     }
 
     pub fn set_rgb_key(&self, col_1based: u8, row_1based: u8, r: u8, g: u8, b: u8, flash: bool) -> anyhow::Result<()> {
+        crate::safety::gate_write(crate::safety::WriteClass::Lighting, Some(VID_PI_ENGINEERING))?;
         let pkt = match self.model.backlight {
             XKeysBacklightMode::Remap24Rgb => cmd_set_remap24_rgb(col_1based, row_1based, r, g, b, flash),
             XKeysBacklightMode::Rgbx2 => {

@@ -1434,7 +1434,23 @@ fn hutrr63_simple_haptics_controller_discovers_encodes_and_stops_without_vid_pid
     assert_eq!(desc.dialect, "hid-haptics");
     assert!(desc.capabilities.contains(&"haptics-repeat"));
 
+    struct EnvReset(&'static str, Option<std::ffi::OsString>);
+    impl Drop for EnvReset {
+        fn drop(&mut self) {
+            match self.1.take() {
+                Some(v) => std::env::set_var(self.0, v),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+    let _reset = EnvReset("NEURON_HAPTICS_WRITE", std::env::var_os("NEURON_HAPTICS_WRITE"));
+    std::env::remove_var("NEURON_HAPTICS_WRITE");
     let rec = RecordingTransport(Mutex::new(Vec::new()));
+    assert!(
+        ctrl.send_trigger(&rec, HapticsCommand::one_shot(3, 50)).is_err(),
+        "non-stop HUTRR 63 trigger must be gated without NEURON_HAPTICS_WRITE"
+    );
+    std::env::set_var("NEURON_HAPTICS_WRITE", "1");
     ctrl.send_trigger(
         &rec,
         HapticsCommand {
@@ -1446,7 +1462,8 @@ fn hutrr63_simple_haptics_controller_discovers_encodes_and_stops_without_vid_pid
         },
     )
     .expect("send_trigger");
-    ctrl.stop(&rec).expect("stop");
+    std::env::remove_var("NEURON_HAPTICS_WRITE");
+    ctrl.stop(&rec).expect("stop remains allowed when gate is unset");
 
     let frames = rec.0.lock().unwrap().clone();
     assert_eq!(frames.len(), 2);

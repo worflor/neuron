@@ -16,7 +16,6 @@
 
 use anyhow::{ensure, Result};
 
-use crate::ambient_workplace::active_workplace_policy_arc;
 use crate::facet::{CapabilityBackend, HardwareDescriptor};
 use crate::transport::hid_schema::{frame_hid_write_into, prefix_zero_for_unnumbered_platform};
 use crate::transport::Transport;
@@ -208,26 +207,26 @@ impl StreamDockBackend {
 
     /// Wake the deck display (`CRT\x00\x00DIS\x00\x00\x01`).
     pub fn wake(&self) -> Result<()> {
-        active_workplace_policy_arc().enforce_hardware_write(self.vid)?;
+        crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(self.vid))?;
         self.send_crt_cmd(b"CRT\x00\x00DIS\x00\x00\x01")
     }
 
     /// Put the deck display to sleep (`CRT\x00\x00HAN`).
     pub fn sleep(&self) -> Result<()> {
-        active_workplace_policy_arc().enforce_hardware_write(self.vid)?;
+        crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(self.vid))?;
         self.send_crt_cmd(b"CRT\x00\x00HAN")
     }
 
     /// Clear a 1-based key (`0xFF` clears all keys) and commit.
     pub fn clear_key(&self, key_1based: u8) -> Result<()> {
-        active_workplace_policy_arc().enforce_lighting(self.vid)?;
+        crate::safety::gate_write(crate::safety::WriteClass::Lighting, Some(self.vid))?;
         self.send_crt_cmd(&[b'C', b'R', b'T', 0, 0, b'C', b'L', b'E', 0, 0, 0, key_1based])?;
         self.send_crt_cmd(b"CRT\x00\x00STP\x00\x00")
     }
 
     /// Transmit a keepalive heartbeat (`CRT\x00\x00CONNECT\x00\x00\x00`).
     pub fn keepalive(&self) -> Result<()> {
-        active_workplace_policy_arc().enforce_hardware_write(self.vid)?;
+        crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(self.vid))?;
         self.send_crt_cmd(b"CRT\x00\x00CONNECT\x00\x00\x00")
     }
 
@@ -253,7 +252,7 @@ impl CapabilityBackend for StreamDockBackend {
     }
 
     fn write_brightness_percent(&self, percent: u8) -> Result<u8> {
-        active_workplace_policy_arc().enforce_lighting(self.vid)?;
+        crate::safety::gate_write(crate::safety::WriteClass::Lighting, Some(self.vid))?;
         let p = percent.min(100);
         self.send_crt_cmd(&[b'C', b'R', b'T', 0, 0, b'L', b'I', b'G', 0, 0, p])?;
         Ok(p)

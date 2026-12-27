@@ -163,6 +163,9 @@ impl NzxtHue2Backend {
         policy: &crate::ambient_workplace::WorkplacePolicy,
         is_explicit_blackout: bool,
     ) -> Result<()> {
+        if crate::safety::writes_paused() {
+            anyhow::bail!("device writes are paused");
+        }
         let check = if is_explicit_blackout {
             policy.enforce_vid(VID_NZXT)
         } else {

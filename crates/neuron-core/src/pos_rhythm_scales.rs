@@ -125,15 +125,27 @@ pub fn parse_taiko_buttons(button_mask: u16) -> TaikoDrumHit {
 pub struct GhlGuitarBackend {
     transport: Arc<dyn Transport>,
     is_ps4: bool,
+    vid: Option<u16>,
 }
 
 impl GhlGuitarBackend {
     pub fn new(transport: Arc<dyn Transport>, is_ps4: bool) -> Self {
-        Self { transport, is_ps4 }
+        Self {
+            transport,
+            is_ps4,
+            vid: Some(if is_ps4 { VID_GHL_REDOCTANE } else { VID_GHL_PS3_WIIU }),
+        }
+    }
+
+    #[must_use]
+    pub fn with_vid(mut self, vid: u16) -> Self {
+        self.vid = Some(vid);
+        self
     }
 
     /// Send the periodic magic wake/keepalive packet to unlock the strum bar.
     pub fn send_magic_wake(&self) -> Result<()> {
+        crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, self.vid)?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         let payload: &[u8] = if self.is_ps4 {
@@ -325,6 +337,7 @@ pub fn parse_usb_scale_report(report: &[u8]) -> Option<ScaleReading> {
 pub struct UsbScaleBackend {
     transport: Arc<dyn Transport>,
     name: String,
+    vid: Option<u16>,
 }
 
 impl UsbScaleBackend {
@@ -332,7 +345,14 @@ impl UsbScaleBackend {
         Self {
             transport,
             name: name.into(),
+            vid: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_vid(mut self, vid: u16) -> Self {
+        self.vid = Some(vid);
+        self
     }
 
     /// Discard the potentially stale buffered first report and read a fresh weight sample.
@@ -356,6 +376,7 @@ impl UsbScaleBackend {
 
     /// Send USB-IF Scale Control Feature Report (`0x02`) to re-zero/tare the scale.
     pub fn zero_scale(&self) -> Result<()> {
+        crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, self.vid)?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         self.transport.set_feature(&[0x02, 0x02])

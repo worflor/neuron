@@ -80,7 +80,7 @@ For device-write evidence and feature gates, see the [README ledger](../README.m
 ### Device adoption evidence and limits
 
 - **Razer family:** 2026-11-18 checks: BlackWidow Chroma V2 answered all four txs, Naga V2 Pro's receiver reported asleep. Atlas priors cover 128 keyboard PIDs (checked in modelled firmware) and 130 mouse PIDs (checked only on Naga); Basilisk V3 (`0x0099`) auto-synthesis is mock-tested.
-- **Experimental non-Razer dialects (none yet run on real hardware):** Logitech HID++ (`0x11`/`0x12`, battery, DPI, RGB; unit/mock-tested), QMK/VIA/VialRGB (brightness + RGB; unit/mock-tested), and HID LampArray (descriptor field placement checked 2026-12-03 on Windows; fallback lighting when Dynamic Lighting is off).
+- **Experimental non-Razer dialects (none yet run on real hardware):** Logitech HID++ (`0x11`/`0x12`, battery, DPI, RGB; unit/mock-tested), QMK/VIA/VialRGB (brightness + RGB; unit/mock-tested), and HID LampArray (descriptor field placement checked 2026-12-03 on Windows; fallback lighting when Dynamic Lighting is off). Direct-wire experimental modules are tracked in `crates/neuron-core/protocol/ledger.toml` (`[[experimental_module]]`); relays and CH57x flash commits sit behind `NEURON_EXPERIMENTAL_HARDWARE_WRITE=1`, and experimental HID haptics behind `NEURON_HAPTICS_WRITE=1`.
 - **Known limits:** receivers expose only the first paired slot; HID++ indices aren't re-resolved on re-pairing; Logitech lighting enters host mode (onboard DPI/profile paused until release); sleeping/replugged family devices wait for the next stream; non-Razer devices refuse Razer writes (`VIA 0x0B` is a bootloader jump); Tartarus Pro and laptop keyboards refuse mode writes (source-derived).
 
 ## Current engineering checks

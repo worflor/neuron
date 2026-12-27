@@ -1021,15 +1021,54 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Setup", &["profile", "config", "dump", "apply", "reload", "status", "catalog", "import", "report", "update"]),
 ];
 
+fn usage_suggestion(e: &clap::Error, rendered: &str, lines: &[String]) -> Option<String> {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if e.kind() != ErrorKind::InvalidSubcommand || lines.iter().any(|l| l.starts_with("tip:")) {
+        return None;
+    }
+    let bad = match e.get(ContextKind::InvalidSubcommand) {
+        Some(ContextValue::String(s)) => s.as_str(),
+        _ => return None,
+    };
+    let mut cmd = Cli::command();
+    if let Some(usage) = rendered.lines().map(str::trim).find_map(|l| l.strip_prefix("Usage:")) {
+        for tok in usage.split_whitespace().skip(1) {
+            if tok.starts_with('[') || tok.starts_with('<') || tok.starts_with('-') {
+                break;
+            }
+            let Some(next) = cmd.find_subcommand(tok).cloned() else { break };
+            cmd = next;
+        }
+    }
+    let names: Vec<String> = cmd.get_subcommands().map(|s| s.get_name().to_string()).collect();
+    neuron::authoring::nearest(bad, names.iter().map(String::as_str)).map(|n| format!("Did you mean {n}?"))
+}
+
 /// Exit for a command line clap rejected: help and version as clap prints them, anything else as
 /// plain lines (`{"error": ...}` under `--json`) with exit code 2.
 #[allow(clippy::exit)] // Argument parsing finishes before any runtime resources are acquired.
 fn usage_error(e: &clap::Error) -> ! {
-    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    use clap::error::ErrorKind;
     if !e.use_stderr() {
         e.exit();
     }
     let rendered = e.render().to_string();
+    if e.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+        if out::json() {
+            let usage = rendered
+                .lines()
+                .map(str::trim)
+                .find_map(|l| l.strip_prefix("Usage:"))
+                .map(str::trim);
+            let msg = match usage {
+                Some(u) => format!("missing subcommand or argument ({u})"),
+                None => "missing subcommand or argument".to_string(),
+            };
+            eprintln!("{}", serde_json::json!({ "error": msg }));
+            std::process::exit(2);
+        }
+        e.exit();
+    }
     let mut lines: Vec<String> = rendered
         .lines()
         .map(|l| l.trim().trim_start_matches("error: ").to_string())
@@ -1042,14 +1081,8 @@ fn usage_error(e: &clap::Error) -> ! {
         let next = lines.remove(1);
         lines[0] = format!("{} {next}", lines[0]);
     }
-    // Belt and braces for the top level, where every subcommand is hidden (see `grouped_command`).
-    if e.kind() == ErrorKind::InvalidSubcommand && !lines.iter().any(|l| l.starts_with("tip:")) {
-        if let Some(ContextValue::String(bad)) = e.get(ContextKind::InvalidSubcommand) {
-            let names: Vec<String> = Cli::command().get_subcommands().map(|s| s.get_name().to_string()).collect();
-            if let Some(near) = neuron::authoring::nearest(bad, names.iter().map(String::as_str)) {
-                lines.push(format!("Did you mean {near}?"));
-            }
-        }
+    if let Some(hint) = usage_suggestion(e, &rendered, &lines) {
+        lines.push(hint);
     }
     if out::json() {
         eprintln!("{}", serde_json::json!({ "error": lines.join(" ") }));
@@ -2086,6 +2119,32 @@ fn lighting_cells(
 
 fn lighting_show(reg: &Registry) -> Result<()> {
     let devs = lit_devices(reg)?;
+    if out::json() {
+        let rows: Vec<serde_json::Value> = devs
+            .into_iter()
+            .map(|(def, pid, l)| {
+                let native: Vec<&str> = l.effects.keys().map(String::as_str).collect();
+                let avail: Vec<&str> = l.available().iter().map(|e| e.name()).collect();
+                let brightness = Device::open(def.clone(), pid)
+                    .ok()
+                    .and_then(|d| cap::brightness_percent(&d).ok());
+                serde_json::json!({
+                    "name": def.name,
+                    "codename": def.codename,
+                    "pid": format!("{pid:04x}"),
+                    "protocol": format!("{:?}", l.protocol),
+                    "rows": l.rows,
+                    "cols": l.cols,
+                    "leds": l.led_count(),
+                    "native_effects": native,
+                    "available_effects": avail,
+                    "brightness_percent": brightness,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "devices": rows }))?);
+        return Ok(());
+    }
     if devs.is_empty() {
         println!("No lighting-capable Razer devices connected.");
         return Ok(());
@@ -4707,6 +4766,20 @@ mod tests {
         assert_eq!(human_usage_line("invalid value 'abc' for '[VALUE]': invalid digit found in string"), "'abc' is not valid for VALUE: expected a whole number.");
         assert_eq!(human_usage_line("invalid value '99999' for '[VALUE]': 99999 is not in 0..=65535"), "'99999' is not valid for VALUE: must be between 0 and 65535.");
         assert_eq!(human_usage_line("unrecognized subcommand 'x'"), "unrecognized subcommand 'x'");
+    }
+
+    #[test]
+    fn nested_subcommand_typos_do_not_suggest_top_level_commands() {
+        let err_nested = Cli::try_parse_from(["neuron", "lighting", "list"]).err().unwrap();
+        let rendered_nested = err_nested.render().to_string();
+        assert_eq!(usage_suggestion(&err_nested, &rendered_nested, &[]), None);
+
+        let err_top = Cli::try_parse_from(["neuron", "lst"]).err().unwrap();
+        let rendered_top = err_top.render().to_string();
+        assert_eq!(
+            usage_suggestion(&err_top, &rendered_top, &[]),
+            Some("Did you mean list?".to_string())
+        );
     }
 
     #[test]

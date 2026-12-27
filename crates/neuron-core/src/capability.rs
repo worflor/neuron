@@ -311,7 +311,11 @@ pub fn set_brightness(dev: &Device, pct: u8, store: Store) -> Result<()> {
     );
     let prefix = if dev.def.has_command("set_brightness") {
         let prefix = [store.byte(), 0x04];
-        dev.run_args("set_brightness", &[prefix[0], prefix[1], level])?;
+        dev.run_args_classed(
+            "set_brightness",
+            &[prefix[0], prefix[1], level],
+            crate::safety::WriteClass::Lighting,
+        )?;
         prefix.to_vec()
     } else {
         let Some(spec) = dev.def.lighting.as_ref().and_then(|l| l.brightness.as_ref()) else {
@@ -325,12 +329,13 @@ pub fn set_brightness(dev: &Device, pct: u8, store: Store) -> Result<()> {
         // The spec's args are the full dialect prefix; only the level is appended.
         let mut args = spec.args.clone();
         args.push(level);
-        dev.exec_dynamic_tx(
+        dev.exec_classed_tx(
             spec.transaction_id.unwrap_or(dev.def.transaction_id),
             spec.class,
             spec.id,
             spec.size,
             &args,
+            crate::safety::WriteClass::Lighting,
         )?;
         spec.args.clone()
     };

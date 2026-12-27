@@ -743,22 +743,90 @@ pub fn deny_hardware() -> BackendGuard {
 const DENIED: &str = "real hardware is denied in this build — install a phantom with \
                       transport::install_backend(), or opt in with transport::allow_real_hardware()";
 
-/// Enumerate every present HID interface.
-pub fn enumerate() -> Result<Vec<HidDeviceInfo>> {
-    #[cfg(any(test, feature = "mock-transport"))]
-    match policy() {
-        Policy::Fake(b) => return b.enumerate(),
-        // An honest empty bus, not an error: "I looked and found nothing" is a state the
-        // production code already handles on every machine with no Razer gear attached, so
-        // denied tests exercise a REAL branch rather than a synthetic failure.
-        Policy::Denied => return Ok(Vec::new()),
-        Policy::Real => {}
+/// Parse a USB/Bluetooth Vendor ID embedded in a platform HID [`DevicePath`].
+///
+/// Recognizes Windows USB (`vid_XXXX`), Windows BLE (`dev_vid&SSXXXX`), and Linux hidraw sysfs
+/// (`BBBB:VVVV:` / `BBBB:0000VVVV:`) segments case-insensitively.
+#[must_use]
+pub(crate) fn path_vid(path: &DevicePath) -> Option<u16> {
+    let raw = path.as_os_str().to_string_lossy();
+    let upper = raw.to_ascii_uppercase();
+    let is_hex_end = |idx: usize| !upper.as_bytes().get(idx).is_some_and(u8::is_ascii_hexdigit);
+
+    if let Some(pos) = upper.find("VID_") {
+        let hex = upper.get(pos + 4..pos + 8)?;
+        if hex.is_ascii() && is_hex_end(pos + 8) {
+            return u16::from_str_radix(hex, 16).ok();
+        }
     }
-    platform_enumerate()
+    if let Some(pos) = upper.find("DEV_VID&") {
+        let hex = upper.get(pos + 8..pos + 14)?;
+        if hex.is_ascii() && is_hex_end(pos + 14) {
+            return u16::from_str_radix(&hex[2..6], 16).ok();
+        }
+    }
+    for bus in ["0003:", "0005:", "0006:", "0018:"] {
+        let mut start = 0;
+        while let Some(rel) = upper[start..].find(bus) {
+            let after = start + rel + bus.len();
+            if let Some(end_rel) = upper[after..].find(':') {
+                let seg = &upper[after..after + end_rel];
+                if seg.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if seg.len() == 4 {
+                        return u16::from_str_radix(seg, 16).ok();
+                    }
+                    if seg.len() == 8 && seg.starts_with("0000") {
+                        return u16::from_str_radix(&seg[4..8], 16).ok();
+                    }
+                }
+            }
+            start = after;
+        }
+    }
+    None
+}
+
+fn enforce_path_vid_policy(path: &DevicePath) -> Result<()> {
+    let policy = crate::ambient_workplace::active_workplace_policy_arc();
+    if !matches!(policy.vid_policy, crate::ambient_workplace::VidPolicy::AllowList(_)) {
+        return Ok(());
+    }
+    let vid = path_vid(path).ok_or_else(|| {
+        anyhow::anyhow!("workplace policy denied usb-vid: could not determine vendor id from device path")
+    })?;
+    policy.enforce_vid(vid)?;
+    Ok(())
+}
+
+/// Enumerate every present HID interface permitted by the active workplace VID policy.
+pub fn enumerate() -> Result<Vec<HidDeviceInfo>> {
+    let mut infos = {
+        #[cfg(any(test, feature = "mock-transport"))]
+        {
+            match policy() {
+                Policy::Fake(b) => b.enumerate()?,
+                // An honest empty bus, not an error: "I looked and found nothing" is a state the
+                // production code already handles on every machine with no Razer gear attached, so
+                // denied tests exercise a REAL branch rather than a synthetic failure.
+                Policy::Denied => return Ok(Vec::new()),
+                Policy::Real => platform_enumerate()?,
+            }
+        }
+        #[cfg(not(any(test, feature = "mock-transport")))]
+        {
+            platform_enumerate()?
+        }
+    };
+    let wp = crate::ambient_workplace::active_workplace_policy_arc();
+    if matches!(wp.vid_policy, crate::ambient_workplace::VidPolicy::AllowList(_)) {
+        infos.retain(|info| wp.permits_vid(info.vid));
+    }
+    Ok(infos)
 }
 
 /// Open one enumerated interface for feature-report conversations.
 pub fn open_path(path: &DevicePath) -> Result<Box<dyn Transport>> {
+    enforce_path_vid_policy(path)?;
     #[cfg(any(test, feature = "mock-transport"))]
     match policy() {
         Policy::Fake(b) => return b.open_path(path),
@@ -772,6 +840,7 @@ pub fn open_path(path: &DevicePath) -> Result<Box<dyn Transport>> {
 /// collections (the mouse/keyboard top-level collections deny `GENERIC_READ`); succeeds on the
 /// vendor collections where event reports actually ride.
 pub fn open_reader(path: &DevicePath) -> Result<Box<dyn InputReader>> {
+    enforce_path_vid_policy(path)?;
     #[cfg(any(test, feature = "mock-transport"))]
     match policy() {
         Policy::Fake(b) => return b.open_reader(path),
@@ -784,6 +853,7 @@ pub fn open_reader(path: &DevicePath) -> Result<Box<dyn InputReader>> {
 /// Read OS descriptor and topology metadata without opening a command or input channel.
 /// Uses the same deny-by-default hardware policy as enumeration and transport opens.
 pub fn research_metadata(path: &DevicePath) -> Result<research::Metadata> {
+    enforce_path_vid_policy(path)?;
     #[cfg(any(test, feature = "mock-transport"))]
     match policy() {
         Policy::Fake(b) => return b.research_metadata(path),
@@ -1249,5 +1319,62 @@ mod tests {
         let _c = wire_lock_for(&p2);
         let locks = WIRE_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(!locks.contains_key(&p1), "dropped path must be evicted from WIRE_LOCKS");
+    }
+
+    #[test]
+    fn path_vid_parses_windows_usb_ble_and_linux_hidraw() {
+        assert_eq!(
+            path_vid(&DevicePath::from_str_for_tests(
+                r"\\?\hid#vid_1532&pid_00a8&mi_01&col02#8&2f5ca30f&0&0001#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+            )),
+            Some(0x1532)
+        );
+        assert_eq!(
+            path_vid(&DevicePath::from_str_for_tests(
+                r"\\?\hid#{00001812-0000-1000-8000-00805f9b34fb}_dev_vid&02046d_pid&b034#9&1"
+            )),
+            Some(0x046D)
+        );
+        assert_eq!(
+            path_vid(&DevicePath::from_str_for_tests(
+                "/sys/devices/pci0000:00/0003:046D:C548.0001/hidraw/hidraw0"
+            )),
+            Some(0x046D)
+        );
+        assert_eq!(
+            path_vid(&DevicePath::from_str_for_tests(
+                "/sys/devices/virtual/misc/uhid/0005:00001532:000000AB.0002/hidraw/hidraw3"
+            )),
+            Some(0x1532)
+        );
+        assert_eq!(path_vid(&DevicePath::from_str_for_tests("/dev/hidraw0")), None);
+        assert_eq!(path_vid(&DevicePath::from_str_for_tests(r"\\?\hid#vid_15320#bad")), None);
+    }
+
+    #[test]
+    fn open_path_and_enumerate_enforce_vid_allowlist() {
+        use crate::ambient_workplace::{
+            set_session_workplace_policy, VidPolicy, WorkplacePolicy,
+        };
+        let _gate = crate::safety::GATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let allowed_path = DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_00a8#1");
+        let denied_path = DevicePath::from_str_for_tests(r"\\?\hid#vid_046d&pid_c548#2");
+        let unknown_path = DevicePath::from_str_for_tests("/dev/hidraw0");
+
+        let mut wp = WorkplacePolicy::enterprise_restricted();
+        wp.vid_policy = VidPolicy::AllowList(vec![0x1532]);
+        set_session_workplace_policy(wp);
+        let err_denied = open_path(&denied_path).err().expect("disallowed VID must fail");
+        assert!(err_denied.to_string().contains("usb-vid"), "{err_denied}");
+        let err_unknown = open_reader(&unknown_path).err().expect("unknown VID must fail closed");
+        assert!(err_unknown.to_string().contains("usb-vid"), "{err_unknown}");
+        let err_meta = research_metadata(&denied_path).expect_err("disallowed VID metadata must fail");
+        assert!(err_meta.to_string().contains("usb-vid"), "{err_meta}");
+        // Allowed VID passes the policy check (and hits Denied in unit tests, not usb-vid).
+        let err_allowed = open_path(&allowed_path).err().expect("denied hardware policy in tests");
+        assert!(!err_allowed.to_string().contains("usb-vid"), "{err_allowed}");
+        set_session_workplace_policy(WorkplacePolicy::default());
     }
 }
