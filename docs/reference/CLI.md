@@ -308,7 +308,7 @@ device write is verified by read-back.
 
 ### badge
 
-`badge list`, `badge set PID [--emblem mouse|keyboard|keypad|pad|stick|headset|mic|dial|device] [--name N]`,
+`badge list`, `badge set PID [--emblem mouse|keyboard|keypad|pad|stick|headset|mic|dial|fan|device] [--name N]`,
 `badge clear PID`.
 
 ### pocket

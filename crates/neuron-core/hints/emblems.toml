@@ -43,3 +43,7 @@ emblem = "mic"
 [[word]]
 match = "microphone"
 emblem = "mic"
+
+[[word]]
+match = "cooling pad"
+emblem = "fan"

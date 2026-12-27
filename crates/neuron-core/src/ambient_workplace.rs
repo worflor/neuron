@@ -1019,6 +1019,7 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
             pp_sacl: *mut *mut core::ffi::c_void,
             pp_security_descriptor: *mut *mut core::ffi::c_void,
         ) -> u32;
+        fn EqualSid(p_sid1: *mut core::ffi::c_void, p_sid2: *mut core::ffi::c_void) -> i32;
         fn IsWellKnownSid(p_sid: *mut core::ffi::c_void, well_known_sid_type: i32) -> i32;
         fn IsValidSid(p_sid: *mut core::ffi::c_void) -> i32;
         fn GetLengthSid(p_sid: *mut core::ffi::c_void) -> u32;
@@ -1052,17 +1053,52 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
     const ANCESTOR_ROOT_UNTRUSTED_MASK: u32 =
         0x0001_0000 | 0x0004_0000 | 0x0008_0000 | 0x1000_0000 | FILE_DELETE_CHILD;
 
-    let is_trusted_sid = |sid: *mut core::ffi::c_void| -> bool {
+    // NT SERVICE\TrustedInstaller (S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)
+    // owns OS roots such as `C:\` on stock Windows 10/11.
+    const fn sid_s_1_5_80(a: u32, b: u32, c: u32, d: u32, e: u32) -> [u8; 32] {
+        let mut s = [0u8; 32];
+        s[0] = 1; // SID_REVISION
+        s[1] = 6; // sub-authority count
+        s[7] = 5; // SECURITY_NT_AUTHORITY (0,0,0,0,0,5)
+        let subs = [80u32, a, b, c, d, e];
+        let mut i = 0;
+        while i < subs.len() {
+            let le = subs[i].to_le_bytes();
+            let o = 8 + i * 4;
+            s[o] = le[0];
+            s[o + 1] = le[1];
+            s[o + 2] = le[2];
+            s[o + 3] = le[3];
+            i += 1;
+        }
+        s
+    }
+    const TRUSTED_INSTALLER_SID: [u8; 32] = sid_s_1_5_80(
+        956_008_885,
+        3_418_522_649,
+        1_831_038_044,
+        1_853_292_631,
+        2_271_478_464,
+    );
+
+    let is_trusted_sid = |sid: *mut core::ffi::c_void, allow_trusted_installer: bool| -> bool {
+        let mut ti = TRUSTED_INSTALLER_SID;
         !sid.is_null()
             && unsafe {
                 IsValidSid(sid) != 0
                     && (IsWellKnownSid(sid, WIN_LOCAL_SYSTEM_SID) != 0
-                        || IsWellKnownSid(sid, WIN_BUILTIN_ADMINISTRATORS_SID) != 0)
+                        || IsWellKnownSid(sid, WIN_BUILTIN_ADMINISTRATORS_SID) != 0
+                        || (allow_trusted_installer
+                            && EqualSid(sid, ti.as_mut_ptr().cast()) != 0))
             }
     };
 
     let verify_handle_owner_and_dacl =
-        |handle: *mut core::ffi::c_void, label: &str, untrusted_mask: u32| -> anyhow::Result<()> {
+        |handle: *mut core::ffi::c_void,
+         label: &str,
+         untrusted_mask: u32,
+         allow_trusted_installer: bool|
+         -> anyhow::Result<()> {
             let mut owner_sid: *mut core::ffi::c_void = core::ptr::null_mut();
             let mut dacl: *mut core::ffi::c_void = core::ptr::null_mut();
             let mut sd: *mut core::ffi::c_void = core::ptr::null_mut();
@@ -1086,7 +1122,7 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
                     "failed to query Windows owner/DACL security info (or NULL DACL) for {label} (error {sec_err})"
                 );
             }
-            let owner_ok = is_trusted_sid(owner_sid);
+            let owner_ok = is_trusted_sid(owner_sid, allow_trusted_installer);
             let mut dacl_err: Option<&'static str> = None;
             if owner_ok {
                 let mut acl_info: AclSizeInformation = unsafe { core::mem::zeroed() };
@@ -1130,7 +1166,7 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
                                     ));
                                     let sid_valid = unsafe { IsValidSid(sid_ptr) } != 0
                                         && (unsafe { GetLengthSid(sid_ptr) } as usize) <= sid_avail;
-                                    if !sid_valid || !is_trusted_sid(sid_ptr) {
+                                    if !sid_valid || !is_trusted_sid(sid_ptr, allow_trusted_installer) {
                                         dacl_err = Some(
                                             "DACL grants write/delete/ACL permission to invalid or non-admin SID",
                                         );
@@ -1239,7 +1275,7 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
         } else {
             ANCESTOR_ROOT_UNTRUSTED_MASK
         };
-        verify_handle_owner_and_dacl(dir_handle, &label, mask)?;
+        verify_handle_owner_and_dacl(dir_handle, &label, mask, depth > 0)?;
         depth += 1;
         anc = dir.parent();
     }
@@ -1277,7 +1313,7 @@ pub fn verify_windows_policy_file_acl(path: &std::path::Path) -> anyhow::Result<
         anyhow::bail!("policy file exceeds max size ({file_size} > {MAX_POLICY_FILE_BYTES})");
     }
     verify_final_path(raw_handle, path, "policy file")?;
-    verify_handle_owner_and_dacl(raw_handle, "policy file", UNTRUSTED_WRITE_MASK)?;
+    verify_handle_owner_and_dacl(raw_handle, "policy file", UNTRUSTED_WRITE_MASK, false)?;
 
     let mut content = String::new();
     file.take(MAX_POLICY_FILE_BYTES + 1).read_to_string(&mut content)?;

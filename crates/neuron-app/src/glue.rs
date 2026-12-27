@@ -2636,6 +2636,56 @@ pub fn install(app: &AppWindow) -> SharedRt {
     bind(app, &shared, |app, sh| {
         let w = app.as_weak();
         let sh = sh.clone();
+        app.global::<State>().on_set_fan_rpm(move |rpm| {
+            let Some(app) = w.upgrade() else { return };
+            let st = app.global::<State>();
+            let target_rpm = (rpm.round() as i32).clamp(500, 3200) as u16;
+            let target = sh.borrow().rt.target();
+            let w2 = w.clone();
+            if let Err(e) = runtime::submit_device_io(
+                move || runtime::apply_fan_rpm_target(&target, target_rpm),
+                move |res| {
+                    if let Some(app) = w2.upgrade() {
+                        let st = app.global::<State>();
+                        let (msg, applied) = res.unwrap_or_else(|e| (e.into(), None));
+                        if let Some(v) = applied {
+                            st.set_fan_rpm(f32::from(v));
+                        }
+                        st.set_fan_status(msg.clone().into());
+                        st.set_status_line(msg.into());
+                    }
+                },
+            ) {
+                st.set_fan_status(e.into());
+            }
+        });
+    });
+    bind(app, &shared, |app, sh| {
+        let w = app.as_weak();
+        let sh = sh.clone();
+        app.global::<State>().on_set_fan_off(move || {
+            let Some(app) = w.upgrade() else { return };
+            let st = app.global::<State>();
+            let target = sh.borrow().rt.target();
+            let w2 = w.clone();
+            if let Err(e) = runtime::submit_device_io(
+                move || runtime::apply_fan_off_target(&target),
+                move |res| {
+                    if let Some(app) = w2.upgrade() {
+                        let st = app.global::<State>();
+                        let msg = res.unwrap_or_else(Into::into);
+                        st.set_fan_status(msg.clone().into());
+                        st.set_status_line(msg.into());
+                    }
+                },
+            ) {
+                st.set_fan_status(e.into());
+            }
+        });
+    });
+    bind(app, &shared, |app, sh| {
+        let w = app.as_weak();
+        let sh = sh.clone();
         app.global::<State>().on_stop_animation(move || {
             if let Some(app) = w.upgrade() {
                 let (pid, unit) = {
@@ -3962,6 +4012,10 @@ pub fn install(app: &AppWindow) -> SharedRt {
             app.global::<State>().on_push_painted(move || {
                 if let Some(app) = w.upgrade() {
                     let st = app.global::<State>();
+                    if !st.get_sel_can_stream() {
+                        st.set_status_line("native firmware effects only — pick a native effect below".into());
+                        return;
+                    }
                     let model = st.get_grid_px();
                     let mut frame = Vec::with_capacity(model.row_count());
                     for c in model.iter() {
@@ -8515,6 +8569,8 @@ fn audio_rows() -> Vec<DeviceRow> {
                 cap_idle: false,
                 cap_plate: false,
                 cap_game_mode: false, // audio endpoints have no firmware game mode
+                cap_stream: false,
+                cap_fan: false,
                 plate: "".into(), // audio endpoints have no plate
                 adopting: false,  // audio endpoints are never HID-adopted
                 learned: false,
@@ -8621,6 +8677,10 @@ fn select_device_at(app: &AppWindow, sh: &SharedRt, idx: i32) {
         // (the round-8 rule) so a cleared panel can't keep showing the previous keyboard's row.
         st.set_sel_can_game_mode(false);
         st.set_game_mode_on(false);
+        st.set_sel_can_stream(true);
+        st.set_sel_can_fan(false);
+        st.set_fan_write_enabled(false);
+        st.set_fan_status("".into());
         // MECHANICAL ADVANTAGES is per-SELECTED-device: nothing selected → the whole section is gone,
         // never a stray "GATED" card under no device.
         st.set_snap_tap_supported(false);
@@ -8671,6 +8731,10 @@ fn select_device_at(app: &AppWindow, sh: &SharedRt, idx: i32) {
     // the KEY GUARD's firmware sibling — the keyboard's device-side Win-key kill. Its live state
     // (game-mode-on) is seeded from the perf-snapshot sweep's completion (see seed_perf_async).
     st.set_sel_can_game_mode(row.cap_game_mode);
+    st.set_sel_can_stream(row.cap_stream);
+    st.set_sel_can_fan(row.cap_fan);
+    st.set_fan_write_enabled(row.cap_fan && neuron::writes::cooling_pad_fan_write_enabled());
+    st.set_fan_status("".into());
     st.set_selected_plate(if row.cap_plate {
         neuron::confirm::last_plate(pid).unwrap_or_default().into()
     } else {
@@ -9469,6 +9533,8 @@ fn apply_scanned_devices(
             cap_idle: d.cap_idle,
             cap_plate: d.cap_plate,
             cap_game_mode: d.cap_game_mode,
+            cap_stream: d.cap_stream,
+            cap_fan: d.cap_fan,
             // SIDE PLATE (push-only, no getter): seed the row from THIS device's last pushed plate
             // (per-pid). A device-pushed swap patches it in place after this, via
             // `post_observation`. Non-plated devices show nothing.
@@ -13137,7 +13203,7 @@ fn refresh_host_paint_devices(app: &AppWindow) {
         let rows = st.get_devices();
         (0..rows.row_count())
             .filter_map(|i| rows.row_data(i))
-            .filter(|d| d.cap_light && d.kind != "mic" && d.kind != "output")
+            .filter(|d| d.cap_light && d.cap_stream && d.kind != "mic" && d.kind != "output")
             .map(|d| ChromaDeviceRow {
                 id: d.id.clone(),
                 name: d.name.clone(),
@@ -13268,11 +13334,16 @@ pub fn refresh_host_status(app: &AppWindow) {
     } else {
         client_line(&s.chroma_clients).unwrap_or_else(|| {
             if s.chroma_native_serving {
+                let wyvrn_suffix = if s.wyvrn_ready {
+                    ""
+                } else {
+                    " · update broker for wyvrn"
+                };
                 if s.chroma_serving {
-                    "native sdk · rest :54235".to_string()
+                    format!("native sdk · rest :54235{wyvrn_suffix}")
                 } else {
                     // native up, REST port taken (usually real Synapse) — say so, don't imply :54235 is ours.
-                    "native sdk · rest :54235 busy".to_string()
+                    format!("native sdk · rest :54235 busy{wyvrn_suffix}")
                 }
             } else if let Some(reason) = &s.chroma_native_error {
                 // The native (SHM) face declined and we know why — surface the fix (elevation) or

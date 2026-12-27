@@ -1249,8 +1249,16 @@ pub mod server {
                             MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size)
                         };
                         if view.Value.is_null() {
+                            let err = io::Error::last_os_error();
                             unsafe { CloseHandle(mapping) };
-                            return Err(io::Error::last_os_error().into());
+                            if o.guid == crate::adapters::wyvrn::WYVRN_EVENT_RING_GUID {
+                                eprintln!(
+                                    "neuron-host: WYVRN event ring mapping unavailable ({err}); \
+                                     continuing with Chroma SHM (update neuron-chroma-broker to enable WYVRN)"
+                                );
+                                continue;
+                            }
+                            return Err(err.into());
                         }
                         sections.push(Arc::new(MappedSection {
                             guid: o.guid, mapping, view: view.Value.cast::<u8>(), size,

@@ -30,11 +30,12 @@ pub enum Emblem {
     Headset,
     Mic,
     Dial,
+    Fan,
     Device,
 }
 
 impl Emblem {
-    pub const ALL: [Emblem; 9] = [
+    pub const ALL: [Emblem; 10] = [
         Emblem::Mouse,
         Emblem::Keyboard,
         Emblem::Keypad,
@@ -43,6 +44,7 @@ impl Emblem {
         Emblem::Headset,
         Emblem::Mic,
         Emblem::Dial,
+        Emblem::Fan,
         Emblem::Device,
     ];
 
@@ -57,6 +59,7 @@ impl Emblem {
             Emblem::Headset => "headset",
             Emblem::Mic => "mic",
             Emblem::Dial => "dial",
+            Emblem::Fan => "fan",
             Emblem::Device => "device",
         }
     }
@@ -70,7 +73,7 @@ impl Emblem {
     /// collection must not make it a keyboard.
     fn rank(self) -> u8 {
         match self {
-            Emblem::Pad | Emblem::Stick | Emblem::Keypad | Emblem::Headset | Emblem::Mic => 5,
+            Emblem::Pad | Emblem::Stick | Emblem::Keypad | Emblem::Headset | Emblem::Mic | Emblem::Fan => 5,
             Emblem::Mouse => 4,
             Emblem::Keyboard => 3,
             Emblem::Dial => 2,

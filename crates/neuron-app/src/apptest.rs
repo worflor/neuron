@@ -3939,3 +3939,176 @@ fn settings_openrgb_client_fits_at_min_width() {
     snap(&app).expect("OpenRGB client controls fit at 900px width");
 }
 
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
+fn device_cooling_pad_fits_at_min_width() {
+    use crate::ui::DeviceRow;
+    use slint::{ModelRc, VecModel};
+    let _cwd = crate::testsupport::cwd_guard("apptest_cooling_pad_device_min_width");
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let _shared = glue::install(&app);
+    let st = app.global::<State>();
+    st.set_devices(ModelRc::new(VecModel::from(vec![DeviceRow {
+        name: "Razer Laptop Cooling Pad".into(),
+        codename: "Laptop Cooling Pad".into(),
+        pid: "0f43".into(),
+        mode: "wired".into(),
+        connected: true,
+        firmware: "v1.10".into(),
+        dpi: "—".into(),
+        polling: "—".into(),
+        brightness: "80%".into(),
+        battery: "".into(),
+        charging: false,
+        battery_frac: -1.0,
+        storage: "".into(),
+        icon: "fan".into(),
+        kind: "fan".into(),
+        cap_dpi: false,
+        cap_poll: false,
+        cap_light: true,
+        cap_bright: true,
+        cap_bright_set: true,
+        cap_scroll: false,
+        cap_store: false,
+        cap_idle: false,
+        cap_plate: false,
+        cap_game_mode: false,
+        cap_stream: false,
+        cap_fan: true,
+        adopting: false,
+        learned: false,
+        lighting_trust: 0,
+        lights_silent: false,
+        ..Default::default()
+    }])));
+    st.set_selected_device(0);
+    st.set_selected_device_name("Razer Laptop Cooling Pad".into());
+    st.set_selected_device_kind("fan".into());
+    st.set_sel_can_light(true);
+    st.set_sel_can_bright_set(true);
+    st.set_sel_can_stream(false);
+    st.set_sel_can_fan(true);
+    st.set_fan_rpm(1500.0);
+    st.set_fan_write_enabled(false);
+    st.set_page(0);
+    st.set_window_shown(true);
+    app.window().set_size(slint::LogicalSize::new(900.0, 900.0));
+    app.show().expect("show the window");
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        slint::platform::update_timers_and_animations();
+    }
+    snap(&app).expect("Cooling pad device card fits at 900px width");
+}
+
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
+fn lighting_native_only_fits_at_min_width() {
+    use crate::ui::EffectRow;
+    use slint::{ModelRc, VecModel};
+    let _cwd = crate::testsupport::cwd_guard("apptest_native_only_lighting_min_width");
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let _shared = glue::install(&app);
+    let st = app.global::<State>();
+    st.set_selected_device(0);
+    st.set_selected_device_name("Razer Laptop Cooling Pad".into());
+    st.set_selected_device_kind("fan".into());
+    st.set_sel_can_light(true);
+    st.set_sel_can_stream(false);
+    st.set_grid_rows(1);
+    st.set_grid_cols(18);
+    st.set_grid_kind("fan".into());
+    st.set_grid_px(ModelRc::new(VecModel::from(vec![
+        slint::Color::from_rgb_u8(0x4a, 0xf2, 0xb0);
+        18
+    ])));
+    st.set_effects_fw(ModelRc::new(VecModel::from(vec![
+        EffectRow { idx: 0, name: "off".into(), native: true, uses_color: false },
+        EffectRow { idx: 1, name: "static".into(), native: true, uses_color: true },
+        EffectRow { idx: 2, name: "breathing".into(), native: true, uses_color: true },
+        EffectRow { idx: 3, name: "spectrum".into(), native: true, uses_color: false },
+        EffectRow { idx: 4, name: "wave".into(), native: true, uses_color: false },
+    ])));
+    st.set_applied_effect(1);
+    st.set_page(1);
+    st.set_window_shown(true);
+    app.window().set_size(slint::LogicalSize::new(900.0, 900.0));
+    app.show().expect("show the window");
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        slint::platform::update_timers_and_animations();
+    }
+    snap(&app).expect("Native-only lighting card fits at 900px width");
+}
+
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
+fn chromalab_open_drawer_fits_at_min_width() {
+    use crate::ui::ChromaLabTemplate;
+    use slint::{ModelRc, VecModel};
+    let _cwd = crate::testsupport::cwd_guard("apptest_chromalab_min_width");
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let _shared = glue::install(&app);
+    let st = app.global::<State>();
+    st.set_chroma_lab_open(true);
+    st.set_chroma_lab_game("overwatch".into());
+    st.set_chroma_lab_fresh(true);
+    st.set_chroma_lab_fps(30);
+    st.set_chroma_lab_templates(ModelRc::new(VecModel::from(vec![ChromaLabTemplate {
+        id: "#1".into(),
+        num: 1,
+        name: "ult wave".into(),
+        hidden: true,
+        selected: true,
+        replayable: true,
+        bound: "obs: Live".into(),
+        bound_kind: 2,
+        bound_param: "Main Gameplay Scene".into(),
+        swatch: slint::Color::from_rgb_u8(0xff, 0x80, 0x00),
+        count: 14,
+        detail: "0.9s · 64 keys · warm orange sweep".into(),
+        heat: 0.7,
+        bars: ModelRc::default(),
+    }])));
+    st.set_page(1);
+    st.set_window_shown(true);
+    app.window().set_size(slint::LogicalSize::new(900.0, 900.0));
+    app.show().expect("show the window");
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        slint::platform::update_timers_and_animations();
+    }
+    snap(&app).expect("ChromaLab open drawer fits at 900px width");
+}
+
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
+fn settings_connections_wyvrn_hint_fits_at_min_width() {
+    let _cwd = crate::testsupport::cwd_guard("apptest_wyvrn_hint_min_width");
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let _shared = glue::install(&app);
+    let st = app.global::<State>();
+    st.set_host_enabled(true);
+    st.set_host_chroma(true);
+    st.set_host_chroma_live(true);
+    st.set_host_chroma_status("native sdk · rest :54235 · update broker for wyvrn".into());
+    st.set_page(3);
+    st.set_window_shown(true);
+    app.window().set_size(slint::LogicalSize::new(900.0, 900.0));
+    app.show().expect("show the window");
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        slint::platform::update_timers_and_animations();
+    }
+    snap(&app).expect("Connections WYVRN broker update hint fits at 900px width");
+}
+

@@ -560,6 +560,7 @@ pub mod win_bt_pair {
     /// Discover nearby Nintendo Wii/Wii U controllers in Sync/1+2 mode across all local
     /// Bluetooth radios and pair them headlessly using reversed binary MAC PINs.
     pub fn pair_wiimote_headless(mode: WiimotePairMode) -> Result<Vec<WiimotePairOutcome>> {
+        crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(super::VID_NINTENDO))?;
         let _pairing_guard = PAIRING_LOCK
             .lock()
             .map_err(|_| anyhow::anyhow!("Bluetooth pairing lock poisoned"))?;

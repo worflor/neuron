@@ -916,8 +916,7 @@ fn run_pair_ds3(host_mac: &str) -> Result<()> {
         );
     }
     let ds3 = matches[0];
-    neuron::ambient_workplace::active_workplace_policy_arc()
-        .enforce_hardware_write(ds3.vid)?;
+    neuron::safety::gate_write(neuron::safety::WriteClass::HardwareConfig, Some(ds3.vid))?;
     let dev = transport::open_path(&ds3.path)?;
     let backend = neuron::retro_adapters::DualShock3Backend::new(dev.into());
     backend.pair_to_host_bt_mac(mac)?;

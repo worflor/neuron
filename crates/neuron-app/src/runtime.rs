@@ -78,6 +78,8 @@ pub struct DeviceState {
     pub cap_plate: bool, // has a [side_plates] map — surfaces the push-detected side-plate readout
     pub cap_game_mode: bool, // SetGameMode — the keyboard's FIRMWARE FN+F10 Win-key kill (the
     // device-physical sibling of the host KEY GUARD chord swallows). Keyboard-only.
+    pub cap_stream: bool, // false on native-effect-only Razer devices (custom_frame = None)
+    pub cap_fan: bool, // cooling pad fan control (`set_fan_rpm`, env-gated)
     /// PLACEHOLDER row — one WITHOUT a registry def behind it, so it is never auto-picked and is
     /// selectable-but-inert (every capability gate off, the FEEL/perf panels stay blank). Two
     /// kinds ride this one flag, so the glue selection policy needs ZERO cases for them (the point):
@@ -2475,6 +2477,8 @@ fn learning_row(i: &transport::HidDeviceInfo, family: &str, instance: String) ->
         cap_idle: false,
         cap_plate: false,
         cap_game_mode: false,
+        cap_stream: false,
+        cap_fan: false,
         adopting: true,
         learned: false,
         lighting_trust: 0,
@@ -2528,6 +2532,8 @@ fn placeholder_row(
         cap_idle: false,
         cap_plate: false,
         cap_game_mode: false,
+        cap_stream: false,
+        cap_fan: false,
         adopting: true,
         learned: false,
         lighting_trust: 0,
@@ -2974,6 +2980,28 @@ pub fn apply_effect_target(target: &DeviceTarget, name: &str, color: Rgb) -> (St
     }
 }
 
+pub fn apply_fan_rpm_target(target: &DeviceTarget, rpm: u16) -> (String, Option<u16>) {
+    let reg = neuron::registry::shared();
+    match open_target(&reg, target) {
+        Ok(d) => match neuron::writes::set_cooling_pad_fan_rpm(&d, rpm) {
+            Ok(applied) => (format!("fan -> {applied} RPM"), Some(applied)),
+            Err(e) => (format!("fan: {e}"), None),
+        },
+        Err(e) => (format!("no device: {e}"), None),
+    }
+}
+
+pub fn apply_fan_off_target(target: &DeviceTarget) -> String {
+    let reg = neuron::registry::shared();
+    match open_target(&reg, target) {
+        Ok(d) => match neuron::writes::set_cooling_pad_fan_off(&d) {
+            Ok(()) => "fan released (lighting left on)".into(),
+            Err(e) => format!("fan: {e}"),
+        },
+        Err(e) => format!("no device: {e}"),
+    }
+}
+
 /// Snapshot one physical unit's getter space to a timestamped backup JSON (read-only).
 pub fn backup_unit(unit: &str) -> String {
     let reg = neuron::registry::shared();
@@ -3109,6 +3137,11 @@ fn read_device_state(
             && neuron::dialect::speaks_razer_codes(&def.dialect),
         cap_plate: def.has_side_plates(),
         cap_game_mode: def.supports(neuron::registry::Capability::SetGameMode),
+        cap_stream: def
+            .lighting
+            .as_ref()
+            .is_some_and(|l| !l.protocol.is_razer() || l.custom_frame.is_some()),
+        cap_fan: def.commands.contains_key("set_fan_rpm"),
         adopting: false,
         learned: def.origin == neuron::registry::DefOrigin::Auto,
         lighting_trust: neuron::calibrate::lighting_trust(def).map_or(0, neuron::calibrate::LightingTrust::lamp),
@@ -3206,10 +3239,21 @@ fn icon_for(def: &DeviceDef) -> &'static str {
     {
         return "keyboard";
     }
-    if ["headset", "headphone", "microphone", "seiren", "blackshark", "kraken"]
+    if n.contains("cooling pad")
+        || def.modes.iter().any(|m| {
+            def.vendor_id == neuron::dialect::RAZER_VID && m.product_id == neuron::writes::COOLING_PAD_PID
+        })
+    {
+        return "fan";
+    }
+    if ["headset", "headphone", "blackshark", "kraken"]
         .iter()
         .any(|k| n.contains(k))
     {
+        return "headset";
+    }
+    if ["microphone", "seiren"].iter().any(|k| n.contains(k)) {
+        // Keep Razer USB mics off `kind == "mic"` so Device selects the HID card, not Core Audio.
         return "device";
     }
     if [

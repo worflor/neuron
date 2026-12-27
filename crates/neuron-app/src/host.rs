@@ -415,6 +415,8 @@ pub struct Status {
     /// whether it's serving, and (when a game is on the keys) a pure-telemetry readout
     /// of what it's painting.
     pub chroma_native_serving: bool,
+    /// True when the native Chroma broker also exposes the 15th WYVRN event-ring section.
+    pub wyvrn_ready: bool,
     pub chroma_native_game: Option<NativeChroma>,
     /// Why the native (SHM) Chroma face isn't serving, when it isn't and a reason was captured:
     /// distinguishes "needs elevation" from "Razer's server already owns the objects". `None`
@@ -1403,13 +1405,17 @@ fn spawn_chroma_shm(
     let lab = crate::chroma_lab::start(Arc::clone(&server));
     let wyvrn_active = Arc::new(AtomicBool::new(false));
     let wyvrn_owner = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let wyvrn = WyvrnPump::start(
-        Arc::clone(&server),
-        h.clone(),
-        Arc::clone(&policy),
-        Arc::clone(&wyvrn_active),
-        Arc::clone(&wyvrn_owner),
-    );
+    let wyvrn = if server.wyvrn_event_head().is_some() {
+        WyvrnPump::start(
+            Arc::clone(&server),
+            h.clone(),
+            Arc::clone(&policy),
+            Arc::clone(&wyvrn_active),
+            Arc::clone(&wyvrn_owner),
+        )
+    } else {
+        None
+    };
     (
         Some(ChromaShm {
             handle: server,
@@ -1784,6 +1790,16 @@ fn native_chroma_status(
     }
 }
 
+#[cfg(windows)]
+fn wyvrn_ring_ready(chroma_shm: Option<&ChromaShm>) -> bool {
+    chroma_shm.is_some_and(|shm| shm.handle.wyvrn_event_head().is_some())
+}
+
+#[cfg(not(windows))]
+fn wyvrn_ring_ready(_chroma_shm: Option<&ChromaShm>) -> bool {
+    false
+}
+
 #[cfg(not(windows))]
 fn native_chroma_status(
     _chroma_shm: Option<&ChromaShm>,
@@ -1823,12 +1839,14 @@ fn status_of(g: Option<&HostState>) -> Status {
                 .unwrap_or_default();
             let (chroma_native_serving, chroma_native_game) =
                 native_chroma_status(s.chroma_shm.as_ref(), &s.handle, s.base_owner, now);
+            let wyvrn_ready = wyvrn_ring_ready(s.chroma_shm.as_ref());
             Status {
                 active: true,
                 devices: s.bridge.surfaces.len(),
                 game_devices: game_device_scope(&s.bridge),
                 chroma_serving: s.chroma.is_some(),
                 chroma_native_serving,
+                wyvrn_ready,
                 chroma_native_game,
                 // Only meaningful WHILE the native face isn't serving; cleared once it is.
                 chroma_native_error: if chroma_native_serving {

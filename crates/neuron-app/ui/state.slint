@@ -142,6 +142,15 @@ export global State {
     // live state of that firmware game mode (true = the board is eating the Win key in firmware).
     // Seeded from the perf-snapshot sweep; flipped by toggle-game-mode (which re-reads device truth).
     in-out property <bool> game-mode-on: false;
+    // false for native-effect-only Razer devices (custom_frame = None, e.g. 1532:0F43)
+    in-out property <bool> sel-can-stream: true;
+    // cooling pad fan control (1532:0F43); writes remain gated behind NEURON_COOLING_PAD_FAN_WRITE=1
+    in-out property <bool> sel-can-fan: false;
+    in-out property <float> fan-rpm: 1500;
+    in-out property <bool> fan-write-enabled: false;
+    in-out property <string> fan-status: "";
+    callback set-fan-rpm(float);
+    callback set-fan-off();
     // audio-endpoint controls (shown when the selected device is a mic/output): act on the selected
     // endpoint by its id, NOT the system default.
     in-out property <float> device-volume: 50;       // 0..100

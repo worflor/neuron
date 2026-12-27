@@ -1327,7 +1327,7 @@ export component LightingPanel inherits VerticalLayout {
     changed render-active => { State.tile-preview-tick(); }
     callback sample-demand();
     sample-demand => {
-        root.render-hero = root.has-surface && !State.light-brush-on
+        root.render-hero = root.has-surface && !root.native-only && !State.light-brush-on
             && hero_render.absolute-position.y < root.viewport-bottom
             && hero_render.absolute-position.y + hero_render.height > root.viewport-top;
     }
@@ -1343,18 +1343,22 @@ export component LightingPanel inherits VerticalLayout {
 
     property <bool> has-target: State.selected-device >= 0 && State.selected-device-name != "—";
     property <bool> has-surface: root.has-target && State.sel-can-light && State.grid-rows > 0 && State.grid-cols > 0;
+    property <bool> native-only: root.has-surface && !State.sel-can-stream;
     property <Signal> surface-signal: root.has-surface && State.writes-paused ? Signal.provisional
+        : root.native-only ? Signal.idle
         : root.has-surface && State.light-foreign ? Signal.live
         : root.has-surface && (State.light-brush-on || State.light-place-on) ? Signal.listening
         : root.has-surface && State.compositing ? Signal.live : Signal.idle;
     property <string> surface-detail: !root.has-target ? ""
         : !State.sel-can-light ? "no addressable RGB"
         : !root.has-surface ? "layout unavailable"
+        : root.native-only && State.grid-rows == 1 ? State.grid-cols + " LED strip"
         : root.zone-mode ? State.grid-rows * State.grid-cols
             + (State.grid-rows * State.grid-cols == 1 ? " LED zone" : " LED zones")
         : State.grid-rows + " × " + State.grid-cols + " grid";
     property <string> surface-status: !root.has-surface ? ""
         : State.writes-paused ? "writes paused"
+        : root.native-only ? "native effects"
         : State.light-foreign ? "visitor painting"
         : State.light-brush-on ? "paint draft"
         : State.light-place-on ? "placing layer"
@@ -1386,7 +1390,7 @@ export component LightingPanel inherits VerticalLayout {
     // free), and ONLY while the lighting page is actually on screen (same gate as the hero).
     Timer {
         interval: 120ms;
-        running: State.window-shown && State.page == 1 && root.has-surface;
+        running: State.window-shown && State.page == 1 && root.has-surface && !root.native-only;
         triggered => { State.tile-preview-tick(); }
     }
 
@@ -1411,7 +1415,7 @@ export component LightingPanel inherits VerticalLayout {
                 alignment: center;
                 Rectangle {
                     width: min(parent.width, 760px);
-                    height: 306px;
+                    height: root.native-only ? 156px : 306px;
                     // while a visitor paints, the FRAME says so: a soft accent halo around the
                     // subject (earned — someone else genuinely holds the brush right now), so the
                     // preview/board disagreement reads as arbitration, not a glitch. Settles in
@@ -1432,12 +1436,12 @@ export component LightingPanel inherits VerticalLayout {
                         device-detail: root.surface-detail;
                         stream-status: root.surface-status;
                         stream-signal: root.surface-signal;
-                        editable: root.has-surface && State.light-brush-on;
+                        editable: root.has-surface && !root.native-only && State.light-brush-on;
                         paint(i) => { State.paint-cell(i); }
                         erase(i) => { State.erase-cell(i); }
                         // PLACE gesture — a sibling to the brush (mutually exclusive). The committed region
                         // corners drive the persistent placement outline; a drag commits a fresh rect.
-                        placing: root.has-surface && State.light-place-on;
+                        placing: root.has-surface && !root.native-only && State.light-place-on;
                         place-r0: State.light-place-r0;
                         place-c0: State.light-place-c0;
                         place-r1: State.light-place-r1;
@@ -1492,10 +1496,47 @@ export component LightingPanel inherits VerticalLayout {
             }
         }
 
+        // Native-effect-only Razer devices (custom_frame = None, e.g. 1532:0F43) show only the
+        // firmware effects they actually execute, never the streaming catalog or dead FPS slider.
+        if root.native-only : HorizontalLayout {
+            alignment: center;
+            Card {
+                width: min(parent.width, 760px);
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 12px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        SectionTitle { text: "NATIVE EFFECTS"; }
+                        Rectangle { horizontal-stretch: 1; }
+                        Mono { text: "native firmware effects only · no per-LED streaming"; color: Theme.text-faint; font-size: Theme.fs-small; overflow: elide; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        for e in State.effects-fw : Pill {
+                            text: e.name;
+                            live: State.applied-effect == e.idx;
+                            clickable: !State.writes-paused;
+                            clicked => { State.apply-effect(e.idx); }
+                        }
+                    }
+                    Divider {}
+                    ColorPicker {
+                        current: State.brush-color;
+                        value: State.light-color;
+                        swatches: Palette.accent;
+                        pick(h) => { State.color-changed(h); }
+                        preview(h) => { State.color-changed(h); }
+                    }
+                }
+            }
+        }
+
         // ── GALLERY + INSPECTOR — fills the width. The gallery is elastic (it widens its tiles to
         // use the room); the inspector slides in only once a tile is picked, and takes no width at
         // all when nothing is — so the empty page is a full-width gallery, never a stranded third. ──
-        if root.has-surface : HorizontalLayout {
+        if root.has-surface && !root.native-only : HorizontalLayout {
             spacing: State.light-effect == "" ? 0px : Theme.gap-col;
 
             // ── the catalog: THREE SHELVES of live-preview tiles, grouped by what feeds each look.
