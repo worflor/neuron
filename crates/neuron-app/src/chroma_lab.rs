@@ -1159,13 +1159,19 @@ pub fn refresh(app: &AppWindow) {
     use std::borrow::Cow;
     let focused = st.get_focused_app();
     let exe = focused.as_str().trim().trim_end_matches(".exe");
+    let wyvrn_suffix = if lab.serving && !crate::host::wyvrn_ready() {
+        " · update broker for wyvrn"
+    } else {
+        ""
+    };
     let status: Cow<'_, str> = match (&lab.game, lab.serving) {
         (_, false) if !crate::host::active() => Cow::Borrowed("connections are closed · SYSTEM → connections"),
         (_, false) if !crate::prefs::host_chroma() => Cow::Borrowed("chroma games are off · SYSTEM → connections"),
         (_, false) => Cow::Borrowed("the native chroma server isn't up · SYSTEM → connections says why"),
         (None, true) if !exe.is_empty() && exe != "—" && !exe.to_lowercase().starts_with("neuron") => {
-            Cow::Owned(format!("waiting for a chroma game · {exe} isn't painting chroma"))
+            Cow::Owned(format!("waiting for a chroma game · {exe} isn't painting chroma{wyvrn_suffix}"))
         }
+        (None, true) if !wyvrn_suffix.is_empty() => Cow::Owned(format!("waiting for a chroma game{wyvrn_suffix}")),
         (None, true) => Cow::Borrowed("waiting for a chroma game"),
         (Some(_), true) => Cow::Borrowed(""),
     };

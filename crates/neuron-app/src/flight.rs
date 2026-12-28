@@ -178,13 +178,22 @@ pub mod organ {
     pub const KNOCKBACK: usize = 2;
     /// The whiteboard session thread (cleared on exit).
     pub const WHITEBOARD: usize = 3;
+    /// The native WYVRN event-ring pump (cleared on exit — only watched while running).
+    pub const WYVRN: usize = 4;
 }
 
-const ORGANS: usize = 4;
-const ORGAN_NAMES: [&str; ORGANS] = ["live dispatch", "weave service", "knockback", "whiteboard"];
+const ORGANS: usize = 5;
+const ORGAN_NAMES: [&str; ORGANS] = [
+    "live dispatch",
+    "weave service",
+    "knockback",
+    "whiteboard",
+    "wyvrn",
+];
 
 /// `0` = not running (never started or deliberately cleared); else last-beat `awake_ms`+1.
 static PULSES: [AtomicU64; ORGANS] = [
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -193,6 +202,7 @@ static PULSES: [AtomicU64; ORGANS] = [
 
 /// The thread each organ last beat from (0 = never), so a stall probe can find it.
 static TIDS: [AtomicU32; ORGANS] = [
+    AtomicU32::new(0),
     AtomicU32::new(0),
     AtomicU32::new(0),
     AtomicU32::new(0),

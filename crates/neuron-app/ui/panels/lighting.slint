@@ -1343,7 +1343,7 @@ export component LightingPanel inherits VerticalLayout {
 
     property <bool> has-target: State.selected-device >= 0 && State.selected-device-name != "—";
     property <bool> has-surface: root.has-target && State.sel-can-light && State.grid-rows > 0 && State.grid-cols > 0;
-    property <bool> native-only: root.has-surface && !State.sel-can-stream;
+    property <bool> native-only: root.has-surface && State.sel-native-only;
     property <Signal> surface-signal: root.has-surface && State.writes-paused ? Signal.provisional
         : root.native-only ? Signal.idle
         : root.has-surface && State.light-foreign ? Signal.live
@@ -1522,12 +1522,16 @@ export component LightingPanel inherits VerticalLayout {
                         }
                     }
                     Divider {}
-                    ColorPicker {
-                        current: State.brush-color;
-                        value: State.light-color;
-                        swatches: Palette.accent;
-                        pick(h) => { State.color-changed(h); }
-                        preview(h) => { State.color-changed(h); }
+                    VerticalLayout {
+                        spacing: 6px;
+                        SubLabel { text: "color (static / breathing)"; }
+                        ColorPicker {
+                            current: State.brush-color;
+                            value: State.light-color;
+                            swatches: Palette.accent;
+                            pick(h) => { State.color-changed(h); }
+                            preview(h) => { State.color-changed(h); }
+                        }
                     }
                 }
             }

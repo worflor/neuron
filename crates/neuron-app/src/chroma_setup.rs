@@ -12,6 +12,7 @@ mod live {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, PoisonError};
     use std::time::Duration;
     use windows_sys::Win32::System::Com::{
         CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
@@ -25,7 +26,16 @@ mod live {
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
     static REQUESTED: AtomicBool = AtomicBool::new(false);
+    static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
     const INSTALLER: &[u8] = include_bytes!("../../../packaging/windows/install-chroma-broker.ps1");
+
+    fn set_last_error(err: Option<String>) {
+        *LAST_ERROR.lock().unwrap_or_else(PoisonError::into_inner) = err;
+    }
+
+    pub fn last_error() -> Option<String> {
+        LAST_ERROR.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
 
     struct TempScript(PathBuf);
 
@@ -38,16 +48,24 @@ mod live {
     pub fn request() {
         if std::env::args().any(|arg| arg == "--safe") { return; }
         if REQUESTED.swap(true, Ordering::Relaxed) { return; }
+        set_last_error(None);
         if !crate::worker::spawn_detached("chroma-broker-setup", || {
             // A broker started by Task Scheduler may still be creating its sections.
             std::thread::sleep(Duration::from_secs(2));
-            if neuron_host::adapters::chroma_shm::server::seeded_sections_present() { return; }
+            if neuron_host::adapters::chroma_shm::server::seeded_sections_present() {
+                set_last_error(None);
+                return;
+            }
             if let Err(err) = request_elevation() {
                 eprintln!("neuron-host: native Chroma broker setup unavailable: {err}");
+                set_last_error(Some(err));
                 // A declined UAC prompt can be retried by toggling Connections later.
                 REQUESTED.store(false, Ordering::Relaxed);
+            } else {
+                set_last_error(None);
             }
         }) {
+            set_last_error(Some("could not start broker setup worker".into()));
             REQUESTED.store(false, Ordering::Relaxed);
         }
     }
@@ -181,11 +199,16 @@ mod live {
 }
 
 #[cfg(not(test))]
-pub use live::request;
+pub use live::{last_error, request};
 
 // The suite must never launch a privileged helper, even if a host test hits the OS error path.
 #[cfg(test)]
 pub fn request() {}
+
+#[cfg(test)]
+pub fn last_error() -> Option<String> {
+    None
+}
 
 #[cfg(test)]
 mod tests {

@@ -70,7 +70,7 @@ export struct DeviceRow {
     cap-idle: bool,     // idle-off timer (wireless)
     cap-plate: bool,    // swappable side plates (push-detected; surfaces the side-plate readout)
     cap-game-mode: bool, // keyboard FIRMWARE game mode (FN+F10 Win-key kill) — the KEY GUARD's device-side sibling
-    cap-stream: bool,    // per-LED custom-frame streaming (false = native firmware effects only, e.g. 0x0F43)
+    native-only: bool,   // true for native-effect-only Razer devices (custom_frame = None, e.g. 0x0F43)
     cap-fan: bool,       // cooling pad fan control (`set_fan_rpm`, gated behind NEURON_COOLING_PAD_FAN_WRITE=1)
     plate: string,      // last side plate the mouse pushed ("12-button"…); "" if none/non-plated
     // TRANSIENT: an unknown device whose auto-adoption probe is running ("learning device…").

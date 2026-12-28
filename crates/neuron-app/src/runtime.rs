@@ -78,7 +78,7 @@ pub struct DeviceState {
     pub cap_plate: bool, // has a [side_plates] map — surfaces the push-detected side-plate readout
     pub cap_game_mode: bool, // SetGameMode — the keyboard's FIRMWARE FN+F10 Win-key kill (the
     // device-physical sibling of the host KEY GUARD chord swallows). Keyboard-only.
-    pub cap_stream: bool, // false on native-effect-only Razer devices (custom_frame = None)
+    pub native_only: bool, // true on native-effect-only Razer devices (custom_frame = None)
     pub cap_fan: bool, // cooling pad fan control (`set_fan_rpm`, env-gated)
     /// PLACEHOLDER row — one WITHOUT a registry def behind it, so it is never auto-picked and is
     /// selectable-but-inert (every capability gate off, the FEEL/perf panels stay blank). Two
@@ -2477,7 +2477,7 @@ fn learning_row(i: &transport::HidDeviceInfo, family: &str, instance: String) ->
         cap_idle: false,
         cap_plate: false,
         cap_game_mode: false,
-        cap_stream: false,
+        native_only: false,
         cap_fan: false,
         adopting: true,
         learned: false,
@@ -2532,7 +2532,7 @@ fn placeholder_row(
         cap_idle: false,
         cap_plate: false,
         cap_game_mode: false,
-        cap_stream: false,
+        native_only: false,
         cap_fan: false,
         adopting: true,
         learned: false,
@@ -3137,10 +3137,10 @@ fn read_device_state(
             && neuron::dialect::speaks_razer_codes(&def.dialect),
         cap_plate: def.has_side_plates(),
         cap_game_mode: def.supports(neuron::registry::Capability::SetGameMode),
-        cap_stream: def
+        native_only: def
             .lighting
             .as_ref()
-            .is_some_and(|l| !l.protocol.is_razer() || l.custom_frame.is_some()),
+            .is_some_and(|l| l.protocol.is_razer() && l.custom_frame.is_none()),
         cap_fan: def.commands.contains_key("set_fan_rpm"),
         adopting: false,
         learned: def.origin == neuron::registry::DefOrigin::Auto,
@@ -3869,7 +3869,10 @@ mod tests {
         assert_eq!(icon_for(&kbd), "keyboard");
 
         let headset = parse_def(&format!("name = \"Logitech G Pro X Headset\"\n{base}"));
-        assert_eq!(icon_for(&headset), "device");
+        assert_eq!(icon_for(&headset), "headset");
+
+        let usb_mic = parse_def(&format!("name = \"Razer Seiren Mini\"\n{base}"));
+        assert_eq!(icon_for(&usb_mic), "device");
 
         let bare = parse_def(&format!("name = \"Logitech G Pro\"\n{base}"));
         assert_eq!(icon_for(&bare), "device");

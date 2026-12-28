@@ -308,5 +308,65 @@ export global GuideContent {
                 },
             ],
         },
+        {
+            id: "connections",
+            title: "CONNECTIONS \u{00b7} EXTERNAL APPS",
+            tabs: [
+                {
+                    label: "GUIDE",
+                    sections: [
+                        {
+                            head: "Chroma & WYVRN games",
+                            blocks: [
+                                { code: false, text: "Neuron can serve both the native Windows shared-memory Chroma face and the REST endpoint on 127.0.0.1:54235. When a game paints, it sits as a layer above your lighting and releases when the game closes." },
+                                { code: false, text: "If the status line says \"update broker for wyvrn\", the installed Chroma broker still exposes the older 14-slot layout without the 15th WYVRN event ring. Running the installer/update replaces it with the 15-slot broker." },
+                            ],
+                        },
+                        {
+                            head: "OpenRGB server vs client",
+                            blocks: [
+                                { code: false, text: "openrgb · tools opens 127.0.0.1:6742 so external apps can paint your Neuron-managed devices." },
+                                { code: false, text: "openrgb · drive devices connects out to another OpenRGB SDK server. Local lighting edits mirror onto remote devices automatically unless a [lighting.remote] scene overrides them." },
+                            ],
+                        },
+                        {
+                            head: "OBS WebSocket",
+                            blocks: [
+                                { code: false, text: "Connects outbound to 127.0.0.1:4455 (Tools \u{2192} WebSocket Server Settings in OBS). Stream, recording, and scene events feed the On Air layer in LIGHTING." },
+                            ],
+                        },
+                    ],
+                },
+            ],
+        },
+        {
+            id: "safety",
+            title: "STARTUP & SAFETY \u{00b7} GATES",
+            tabs: [
+                {
+                    label: "GUIDE",
+                    sections: [
+                        {
+                            head: "Two independent gates",
+                            blocks: [
+                                { code: false, text: "device writes pauses HID writes for lighting, DPI, and hardware settings. input & macros arms remaps, macros, and casts. A normal launch enables both; --safe starts with both off." },
+                            ],
+                        },
+                        {
+                            head: "Workplace policy",
+                            blocks: [
+                                { code: false, text: "On managed machines, a root/SYSTEM policy file (or HKLM policy key on Windows) can block scripts, hardware writes, lighting, unsigned bundles, or unapproved USB VIDs. User settings can only tighten it further." },
+                            ],
+                        },
+                        {
+                            head: "Experimental write gates",
+                            blocks: [
+                                { code: false, text: "Commands not yet confirmed on real hardware stay locked behind opt-in environment flags such as NEURON_COOLING_PAD_FAN_WRITE, NEURON_HAPTICS_WRITE, NEURON_SENSA_WRITE, NEURON_LOD_WRITE, NEURON_LOD_ASYNC_WRITE, NEURON_HYPERSCROLL_WRITE, NEURON_IDLE_WRITE, NEURON_INGAME_POLL_WRITE, and NEURON_SNAP_TAP_WRITE." },
+                            ],
+                        },
+                    ],
+                },
+            ],
+        },
     ];
 }

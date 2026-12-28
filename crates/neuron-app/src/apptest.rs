@@ -3976,7 +3976,7 @@ fn device_cooling_pad_fits_at_min_width() {
         cap_idle: false,
         cap_plate: false,
         cap_game_mode: false,
-        cap_stream: false,
+        native_only: true,
         cap_fan: true,
         adopting: false,
         learned: false,
@@ -3989,7 +3989,7 @@ fn device_cooling_pad_fits_at_min_width() {
     st.set_selected_device_kind("fan".into());
     st.set_sel_can_light(true);
     st.set_sel_can_bright_set(true);
-    st.set_sel_can_stream(false);
+    st.set_sel_native_only(true);
     st.set_sel_can_fan(true);
     st.set_fan_rpm(1500.0);
     st.set_fan_write_enabled(false);
@@ -4019,7 +4019,7 @@ fn lighting_native_only_fits_at_min_width() {
     st.set_selected_device_name("Razer Laptop Cooling Pad".into());
     st.set_selected_device_kind("fan".into());
     st.set_sel_can_light(true);
-    st.set_sel_can_stream(false);
+    st.set_sel_native_only(true);
     st.set_grid_rows(1);
     st.set_grid_cols(18);
     st.set_grid_kind("fan".into());
@@ -4110,5 +4110,40 @@ fn settings_connections_wyvrn_hint_fits_at_min_width() {
         slint::platform::update_timers_and_animations();
     }
     snap(&app).expect("Connections WYVRN broker update hint fits at 900px width");
+}
+
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
+fn settings_openrgb_drawer_and_safety_notice_fits_at_min_width() {
+    use slint::{ModelRc, SharedString, VecModel};
+    let _cwd = crate::testsupport::cwd_guard("apptest_openrgb_drawer_min_width");
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let _shared = glue::install(&app);
+    let st = app.global::<State>();
+    st.set_safety_notice(
+        "policy: macros blocked, hw writes blocked, signed bundles only, vid allowlist (2) · experimental gates open: cooling pad fan, lod async, sensa".into(),
+    );
+    st.set_host_enabled(true);
+    st.set_host_devices_line("Neuron is sharing 2 devices · driving 2 remote.".into());
+    st.set_host_openrgb_client(true);
+    st.set_host_openrgb_client_live(true);
+    st.set_host_openrgb_client_status("connected · 2 devices".into());
+    st.set_host_openrgb_detail_open(true);
+    st.set_host_openrgb_mirror_note("mirroring local edits · [lighting.remote] overrides".into());
+    st.set_host_openrgb_devices(ModelRc::new(VecModel::from(vec![
+        SharedString::from("Corsair Vengeance RGB Pro DDR4 · 40 leds"),
+        SharedString::from("ASUS ROG Strix Motherboard Aura Addressable Header · 120 leds"),
+    ])));
+    st.set_page(3);
+    st.set_window_shown(true);
+    app.window().set_size(slint::LogicalSize::new(900.0, 900.0));
+    app.show().expect("show the window");
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        slint::platform::update_timers_and_animations();
+    }
+    snap(&app).expect("OpenRGB remote drawer and safety notice fit at 900px width");
 }
 
