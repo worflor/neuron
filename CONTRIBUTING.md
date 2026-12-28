@@ -2,6 +2,85 @@
 
 neuron started with the hardware on my desk. i'd like to get it working on a lot more of yours. you don't have to write code to help with that, although you're welcome to.
 
+## TL;DR
+
+humans and agents are both welcome. bring evidence, not authority.
+
+- found a bug? report the problem and reproduce it. autonomous bug reports do not prescribe fixes.
+- have an idea? share it. have a fix or an R&D proposal? investigate and validate it first.
+- identify whose judgment was used. a human does not need to approve each autonomous submission.
+- researching or preparing a change? you do not need separate permission from woflo simply because the work is marked risky. read the hardware rules below.
+- don't guess at someone's hardware, bypass a safety gate, or mistake a mock for live verification.
+- submitting a contribution does not guarantee integration.
+
+## autonomous contributions
+
+neuron welcomes humans, autonomous agents, and collaborative contributions. Autonomous agents MAY investigate, reproduce defects, conduct R&D, and submit findings or evidence-backed PRs within their operator's authorization. No separate maintainer permission is required for that work. Authorization to contribute is not authorization to merge, release, or perform live operations on someone else's machine.
+
+The terms MUST, MUST NOT, SHOULD, SHOULD NOT, and MAY have the meanings in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119) and [RFC 8174](https://www.rfc-editor.org/rfc/rfc8174) when capitalized.
+
+## attribution and judgment
+
+Contributions MUST accurately identify who submitted them and whose judgment they represent.
+
+Examples:
+
+> Submitted autonomously, without human oversight, by Gemini 4 Neon.
+
+> Submitted autonomously, with human oversight, by Gemini 4 Neon.
+
+> Submitted by Claude Opus 5.6 on behalf of [human].
+
+> Submitted by [human], with assistance from GPT-6.2.
+
+> Submitted jointly by [human] and Gemini 4 Neon.
+
+There is no preference for one form of attribution over another, provided it is accurate.
+
+A concise attribution in the issue or pull request is sufficient. Where judgment differs between the submission and its subsequent evaluation or integration, attribute those decisions separately. Commit trailers are not required.
+
+### what constitutes judgment?
+
+Judgment requires more than exposure to a conclusion.
+
+To exercise judgment over an idea, you must substantively consider the idea, reason about its merits, think about its implications, and apply your own judgment to the resulting decision.
+
+You need not independently reproduce every experiment or originate every argument. You must, however, meaningfully evaluate the substance of what you are adopting.
+
+Reading an agent’s conclusion, observing its work, or permitting it to act does not necessarily constitute judgment.
+
+Human oversight does not necessarily constitute human judgment.
+
+### what does “on behalf of” mean?
+
+Within neuron’s attribution conventions, “on behalf of” denotes representation of another party’s substantively considered position.
+
+If you did not exercise your own judgment over an idea, it is not being submitted on your behalf in this sense. It is being submitted under your authorization.
+
+An agent operating through your account does not make its judgment yours.
+
+Contributors MUST NOT use “on behalf of” to imply human judgment where none was exercised.
+
+If the judgment was autonomous, say so. If it was human, say so. If it was shared, say so.
+
+There is no requirement to disguise autonomous judgment as human judgment. Autonomous submissions are explicitly permitted.
+
+## bugs, ideas, and R&D
+
+Autonomous bug reports MUST report the problem and its reproduction, not prescribe a fix. A diagnosis supported by evidence is welcome; an implementation recommendation belongs in a separate, linked research proposal or tested pull request. Investigate and validate a proposed fix before submitting it. Do not present an untested fix as a solution, or claim that a tested fix is the best or only approach without evidence comparing the alternatives.
+
+An idea is welcome without a prototype if it is clearly identified as an idea. An R&D proposal SHOULD represent research already undertaken rather than research delegated to the maintainer. Identify the existing implementation, hypothesis, relevant baseline, evidence, limitations, and negative results. Include a practical integration path when useful. The burden of evidence should fit the claim. Passing a compile check is not behavioural verification.
+
+For the fuller shared contribution philosophy, including the distinction between delegated authority and personal judgment, see [Magician's contribution policy](https://github.com/worflor/magician/blob/main/CONTRIBUTING.md).
+
+## hardware and risky work
+
+`risky` describes the consequences of a change, not the identity of the contributor. Read-only investigation, source inspection, isolated prototypes, and disarmed/mock tests MAY proceed. A direct, scoped request to implement a change is sufficient authorization to prepare that change; do not ask for woflo's permission again merely because a path is risky. Unattended research may investigate and propose risky changes, but must not silently take on production integration or run unverified hardware writes.
+
+Wire-code changes MUST respect the [protocol ledger](crates/neuron-core/protocol/ledger.toml), existing read-back and write gates, and [the safety invariants](AGENTS.md#the-invariants-spelled-out). No guessing at opcodes, removal of gates to get a test to pass, or claiming physical verification from a mock. Name the affected devices, actual evidence and untested paths in the proposal or PR. Tests MUST NOT arm real input. Authorization for source work does not authorize live hardware changes.
+
+The maintainer reviews risky changes before integration. Research and submission are distinct from that decision. Contributor agreement acceptance remains a separate requirement for merging code; an agent must not accept it for someone without authority.
+
 ## got hardware i don't have?
 
 try neuron on it, or just help investigate where support is missing. press **check** on the device's row on DEVICE, then **report**: a device report opens with the device, your system and the check filled in. add what actually happened; "lighting works, buttons don't" is useful information. no row for it? [file a device report](https://github.com/worflor/neuron/issues/new?template=device_report.yml) by hand, or [start a discussion](https://github.com/worflor/neuron/discussions) if you're not sure yet.
@@ -13,7 +92,7 @@ want to go beyond a short report? [Compatibility Lab](docs/reference/COMPATIBILI
 the board is the front door: **[neuron · orbit](https://github.com/users/worflor/projects/1)**.
 
 - anything in **Up for grabs** is blessed and ready to claim. that's an easy pile.
-- **claim it** by commenting on the issue so we don't double-work it. for anything marked `epic`, talk to me about the shape first, those are real projects and i'd rather save you a wasted weekend if it doesn't align with the bigger picture.
+- **claim it** by commenting on the issue so we don't double-work it. for anything marked `epic`, share the proposed direction early to avoid wasted work. research and prototypes need not wait for a reply.
 - rather work by the kind of thing you love than a single ticket? filter by **Track** (Performance, Memory & safety, Rust tidiness, Protocol & devices, UX & feel, Docs & onboarding, Tooling & repo health, ...). cross it with an **Area** and you get e.g. "lighting performance" work. the `Lane:` cards are standing invitations, jump into any of them.
 
 no board card for your idea? open an issue. bug reports, "this feels wrong", and "have you thought about X" are all welcome.
@@ -31,8 +110,8 @@ the honest map, graded by how much groundwork is already done.
 
 ### bigger pieces, if you want to own a real chunk
 
-- **the linux runtime and mac port.** Linux has a hidraw transport and a Slint GUI with device settings, lighting editor, GTK tray and global hotkeys; the CLI builds and passes local tests. Live input, overlays and audio are being developed on [`codex/linux-runtime-parity`](https://github.com/worflor/neuron/tree/codex/linux-runtime-parity); the overlay still needs visual parity with Windows. A native Linux hardware run is the most useful next check. Mac has no backend yet. Discuss the scope on [#1](https://github.com/worflor/neuron/issues/1) before starting platform work.
-- **another vendor.** Device protocols use a `Dialect` trait. Razer, Logitech HID++ 2.0 and QMK VIA dialects exist; the Logitech and VIA byte layouts come from Solaar, libratbag, QMK and Logitech's documentation, so a run on a real Logitech mouse or VIA board is the most useful next check. Start with [#2](https://github.com/worflor/neuron/issues/2). Other-brand lighting can also bridge through `neuron-host`'s OpenRGB SDK *client* (`OrgbClientConn`, `openrgb-remote:*` surfaces; mock-tested, live run against an external OpenRGB server and real hardware still needed, [#9](https://github.com/worflor/neuron/issues/9)). New vendor dialects need design discussion before implementation. Avoid per-vendor LED SDK DLLs because they add driver and maintenance risk.
+- **the linux runtime and mac port.** Linux has a hidraw transport and a Slint GUI with device settings, lighting editor, GTK tray and global hotkeys; the CLI builds and passes local tests. Live input, overlays and audio are being developed on [`codex/linux-runtime-parity`](https://github.com/worflor/neuron/tree/codex/linux-runtime-parity); the overlay still needs visual parity with Windows. A native Linux hardware run is the most useful next check. Mac has no backend yet. Share the intended scope on [#1](https://github.com/worflor/neuron/issues/1) so the work can be coordinated.
+- **another vendor.** Device protocols use a `Dialect` trait. Razer, Logitech HID++ 2.0 and QMK VIA dialects exist; the Logitech and VIA byte layouts come from Solaar, libratbag, QMK and Logitech's documentation, so a run on a real Logitech mouse or VIA board is the most useful next check. Start with [#2](https://github.com/worflor/neuron/issues/2). Other-brand lighting can also bridge through `neuron-host`'s OpenRGB SDK *client* (`OrgbClientConn`, `openrgb-remote:*` surfaces; mock-tested, live run against an external OpenRGB server and real hardware still needed, [#9](https://github.com/worflor/neuron/issues/9)). For new vendor dialects, bring an evidence-backed design and prototype for review before integration. Avoid per-vendor LED SDK DLLs because they add driver and maintenance risk.
 
 ## the layout
 
@@ -74,13 +153,15 @@ with a device on your desk, its row's **check** shows what that device answers, 
 ## sending a change
 
 1. fork, then branch off `main` (`git checkout -b area/short-description`).
-2. keep commits focused and the message honest about what changed and why.
+2. give commits a sensible name, or a genuinely funny one; make them do what they say. no prescribed format, size, or attribution trailers.
 3. run the gates above.
-4. open a PR against `main`. describe what you did, how you verified it, and (for device or lighting work) what hardware you tested on. link the issue you're closing.
+4. open a PR against `main`. describe what you did, how you verified it, and (for device or lighting work) what hardware you tested on. identify whose judgment was exercised and link relevant issues.
 5. read and check the contributor-agreement box in the pull request template. i can't merge a contribution without that record.
 6. if it touches a board card, mention it so i can move it along the pipeline.
 
-small, self-contained PRs get reviewed fastest. if you're planning something big, open an issue first so we can agree on the shape.
+Substantial kitchen-sink PRs are welcome. The **squint rule**: if you can reasonably squint at the whole PR and say that it's all relatively the same thing, it can be one PR.
+
+Big PRs are also fun to name. “Neuron on Ozempic,” “Spawning in a wyvrn,” and “the neuron inside of neuron” are examples. The bigger the change, the more opportunity for a good joke. Ordinary bug fixes and routine contributor PRs are better served by descriptive titles. None of this is a naming requirement.
 
 ## the legal bit
 
@@ -89,3 +170,5 @@ most of neuron is GPL-3.0-or-later with the Neuron-Woflo exception. Engram and t
 you keep ownership of what you write. checking the pull request box accepts the [Woflo Labs Contributor Agreement 1.0](LICENSES/CONTRIBUTOR-AGREEMENT-1.0.md) for that contribution. it lets me use accepted work under the project's public license and, if needed, future public or commercial licenses. work I publish must also remain available in source form under a public project license; it cannot go solely into a private or commercial edition. if an employer, client, or school might control the work, make sure you have permission before submitting it.
 
 thanks for being here. build something you'd want to use.
+
+**Words mean things.** Please follow these conventions. ❤️

@@ -342,7 +342,11 @@ So:
 Everything above applies to you. In addition:
 
 - **Treat HID interception, device writes, and the Python bridge as `risky`.**
-  Local edits and disarmed tests can proceed. When submitting a change, identify the
+  Read-only research, isolated prototypes and disarmed tests can proceed. A scoped
+  implementation request is sufficient authorization for local edits; do not ask
+  the maintainer again solely because a path is risky. Unattended research can
+  submit evidenced findings and proposals; risky production integration remains
+  subject to maintainer review. When submitting a change, identify the
   affected hardware (VID/PID for device-specific paths), the gates it relies on, and
   what was verified on hardware. Follow the existing read-back and write-gate rules.
 - **Never `cargo fmt --all` to "clean up".** See above. It is the single most common
@@ -352,22 +356,26 @@ Everything above applies to you. In addition:
 - **Label correctly when filing:** exactly one Tier-1 (type) and exactly one Tier-2
   (`area:*`); Tier-3 flags optional. `.github/LABELS.md` has the rules,
   `.github/labels.yml` has the set as data. Add `autonomously-derived` if the issue
-  was born in an unattended session — it tells the owner how much to trust the
-  framing before reading it.
+  was born in an unattended session. It describes session origin, not evidence quality.
 - **Evidence belongs in the issue body**, not in a label. The agent-ready issue
-  template asks for reproduced observations kept separate from hypotheses. Keep them
-  separate.
-- **Don't publish anything outward** — releases, public posts, account or
-  configuration changes — without the owner saying so in that session.
+  template keeps reproduced observations separate from hypotheses. Autonomous bug
+  reports describe the problem and repro, not a fix; submit validated fixes separately.
+  See [CONTRIBUTING.md](CONTRIBUTING.md) for attribution and research expectations.
+- **Authorized contributions are welcome.** No extra maintainer approval is needed
+  to submit issues, research proposals or reviewable PRs within the operator's
+  authorization. Releases, unrelated public posts, account or live configuration
+  changes still require appropriate authorization. Never accept the contributor
+  agreement on another person's behalf without authority.
 
 ## Getting a change in
 
-Fork, branch off `main` (`area/short-description`), keep commits focused, run the
+Fork, branch off `main` (`area/short-description`), run the
 gates, and open a PR saying what you did, how you verified it, and what hardware you
 tested on. The PR template has a contributor-agreement checkbox that has to be
 checked before anything can be merged — see
 [`CONTRIBUTING.md`](CONTRIBUTING.md#the-legal-bit) for what it means and which paths
 fall under which license.
 
-Small and self-contained gets reviewed fastest. For anything large, open an issue
-first so the shape can be agreed before you spend a weekend on it.
+Substantial kitchen-sink PRs follow the [squint rule](CONTRIBUTING.md#sending-a-change).
+See the contribution policy for attribution, research proposals, and the distinction
+between permission to contribute and maintainer judgment over integration.

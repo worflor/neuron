@@ -15,7 +15,7 @@
 #   * tier 1 (type)  — saturated, one distinct hue each. The loudest thing.
 #   * tier 2 (area)  — one neutral slate for all nine. A filter, not an alarm.
 #   * tier 3 (flags) — pale. They modify; they don't compete. The single
-#                      exception is `risky`, which is a stop sign and looks like one.
+#                      exception is `risky`, which flags consequential changes for review.
 
 tier1:
   - name: bug
@@ -75,7 +75,7 @@ tier3:
     description: Opt-in for bounded Free Time proposals. Never authorizes merge.
   - name: risky
     color: E99695
-    description: Touches HID interception, device write paths, or the python bridge - the agent must stop and ask.
+    description: Touches HID interception, device writes, or Python bridge; evidence and review required before integration.
   - name: autonomously-derived
     color: D3DDE0
     description: Created during an autonomous session (not owner-directed or interactive).

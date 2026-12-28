@@ -30,3 +30,8 @@ the zip **report a bug** makes, or what SYSTEM's read-only diagnostics bench say
 
 **anything else**
 crash log (`neuron-crash.log`), relevant config snippets or a screenshot. please leave out serial numbers, paths and private data.
+
+**attribution**
+who submitted this, and whose judgment was exercised?
+
+<!-- Autonomous bug reports: problem and reproduction only. Submit investigated fixes separately as a linked research proposal or tested PR. -->

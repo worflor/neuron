@@ -33,4 +33,4 @@ Name the focused regressions and real user-facing path to exercise. For bug fixe
 Identify genuine choices. Prefer the smallest native solution. Explain consequential tradeoffs; do not add dependencies or broaden permissions merely to match a reference implementation.
 
 ## Handoff
-Return the change summary, verification output, known limitations, and reviewable diff/PR. Preserve unrelated working-tree changes. External publication and consequential account/configuration changes require the owner's approval.
+Return the change summary, verification output, known limitations, and reviewable diff/PR. Preserve unrelated working-tree changes. Submit reviewable contributions within the operator's authorization; consequential live account/configuration changes and releases require appropriate authorization. Identify whose judgment was exercised.

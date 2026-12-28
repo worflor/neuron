@@ -6,6 +6,10 @@
 
 <!-- List tests run. For device or lighting work, name the hardware tested. -->
 
+## Attribution
+
+<!-- Who submitted this, and whose judgment was exercised? -->
+
 ## Before this can merge
 
 - [ ] I have read and accept the [Woflo Labs Contributor Agreement 1.0](https://github.com/worflor/neuron/blob/main/LICENSES/CONTRIBUTOR-AGREEMENT-1.0.md) for this contribution, and I have authority to submit it.
