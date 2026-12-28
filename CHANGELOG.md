@@ -9,6 +9,7 @@ draft notes (not cut as a release yet).
 ### new
 - **more desks, more gadgets.** `neuron universal` brings one shared path for HID, MIDI, and LAN gear: `list [--live]`, `protocols`, `midi`, `watch`, `capture`, `pair-wiimote`, and `pair-ds3`, plus lights across WLED, Art-Net, Elgato Key Light, LIFX, Govee, NZXT Hue 2, status beacons, DualSense, and Launchpad X. (#46)
 - **broad peripheral support (experimental).** codecs and experimental backends for Logitech HID++, QMK/VIA/VialRGB, LampArray, Hall-effect boards (Wooting/Keychron/Lemokey), Stream Deck / Stream Dock, Corsair/SteelSeries/HyperX/ASUS ROG/Compx gear, DualSense/DualShock 3, Wii/Switch/GameCube, SpaceMouse/PowerMate/Shuttle/Steam Controller, X-keys/flight panels/foot pedals, UPS/telephony/braille/POS scanners, monitors (DDC/CI), OSC/MQTT/Home Assistant, standing desks, desk audio/cooling hubs, cameras, and MIDI. non-Razer hardware hasn't run on real devices yet. (#46)
+- **Razer Laptop Cooling Pad (`1532:0F43`, experimental).** adds a built-in definition with native effects and brightness on LED `0x00`, plus `neuron fan [--rpm 500..=3200 | --off] [--pid PID]` gated behind `NEURON_COOLING_PAD_FAN_WRITE=1` (no tachometer; not yet run on real hardware). (#53, #54)
 - **workplace policy and safety gates.** IT-managed policy files (Windows registry + `%ProgramData%`, Linux `/etc/neuron/policy.toml`), USB VID allowlists, signed-bundle checks, flash-rate caps, LAN/SSRF guards, and blackout when lighting is turned off. experimental actuators and flash commits (USB HID relays, CH57x pads) stay behind `NEURON_EXPERIMENTAL_HARDWARE_WRITE=1`, and experimental HID haptics stay behind `NEURON_HAPTICS_WRITE=1`. (#46)
 
 ### better
@@ -17,7 +18,8 @@ draft notes (not cut as a release yet).
 
 ### fixed
 - **Windows headsets and button maps.** fixed a flag Windows rejected when reading HID buttons and split multi-report telephony LEDs (verified read-only on `0x1532:0x0529`). (#46)
-- **CLI polish.** `neuron lighting --json` actually prints JSON now, `neuron lighting list` stopped asking "Did you mean list?", and missing subcommands under `--json` give a short error instead of stuffing the whole help screen into one line.
+- **CLI polish.** `neuron lighting --json` actually prints JSON now, `neuron lighting list` stopped asking "Did you mean list?", missing subcommands under `--json` give a short error instead of stuffing the whole help screen into one line, and `brightness` / `feel brightness` accept `--pid`.
+- **non-mouse Razer peripherals.** auto-synthesis now falls back to LED `0x00` / `0x05` when logo `0x04` doesn't answer, native-effect-only devices skip custom-frame writes cleanly, and `read_perf_snapshot` / profile capture stop poking mouse-only registers on non-mice. (#53, #54)
 - **updater cache & whiteboard repaint.** manifest cache writes are atomic so a disk hiccup won't wipe a good copy or look like a bad signature, and whiteboard full repaints ignore non-finite stroke lengths.
 
 ## 0.2.5 · 2026-12-21

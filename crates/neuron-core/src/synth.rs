@@ -796,6 +796,26 @@ pub fn synthesize_explained(t: &dyn Transport, ctx: &SynthCtx) -> Result<Synthes
                     commands.remove("brightness");
                 }
             }
+        } else if !brightness_proven && !has_dpi {
+            // Non-keyboard, non-mouse matrix peripheral (cooling pad, stand, dock, light strip):
+            // logo region 0x04 went unanswered, so probe whole-device 0x00 first and then
+            // backlight 0x05 (read-only 0x0F/0x84). Only adopt a candidate that actually answers
+            // with an echoed [0x00, c] reply.
+            let answered = [0x00_u8, 0x05_u8].into_iter().find(|&c| {
+                timed_exec(t, probe_tx, 0x0F, 0x84, 0x03, &[0x00, c], PROBE_POLLS)
+                    .is_some_and(|(reply, _)| reply[..2] == [0x00, c])
+            });
+            if let Some(c) = answered {
+                led = c;
+                brightness_proven = true;
+                commands.insert("brightness".to_string(), cmd(0x0F, 0x84, 0x03, &[0x00, c]));
+                // Top-level set_brightness writes region 0x04 (capability::set_brightness);
+                // brightness writes route through the lighting block on LED `c` instead.
+                commands.remove("set_brightness");
+                provenance.push(format!(
+                    "#   - [lighting] led 0x{c:02X}: the logo-region read went unanswered; 0F/84 [00, {c:02X}] answered (non-mouse peripheral LED)."
+                ));
+            }
         }
         // Multi-zone mice (Basilisk V3 1x11, Basilisk V3 Pro 1x13, etc.) may answer brightness
         // only on the logo region 0x04 while whole-device effects and custom frames address 0x00
@@ -3219,6 +3239,12 @@ mod tests {
                                 && mouse_atlas.and_then(|m| m.led().preferred()) == Some(0x00)
                             {
                                 prop_assert_eq!(l.led_id, 0x00);
+                            } else if !mouse && !d.commands.contains_key("set_brightness") {
+                                if l.brightness.is_some() {
+                                    prop_assert!(matches!(l.led_id, 0x00 | 0x05));
+                                } else {
+                                    prop_assert_eq!(l.led_id, 0x04);
+                                }
                             } else {
                                 prop_assert_eq!(l.led_id, 0x04);
                             }

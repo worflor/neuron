@@ -1,0 +1,104 @@
+# SPDX-FileCopyrightText: 2026 Woflo Labs
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+# Device definition — Razer Laptop Cooling Pad (RC21-0230, PID 0x0F43).
+#
+# USB HID topology (verified via lsusb / usbhid-dump in openrazer#2382):
+#   - IF0 (Control): UsagePage 0x000C / Usage 0x0001, 91-byte Feature Report (0x00 + 90B razer_report).
+#   - IF1 (Input):   Keyboard + Consumer + System Control + vendor input reports.
+#
+# Transaction ID:
+#   - `0x02` is reported hardware-verified upstream for fan control (`0x0D/0x01`, `0x0D/0x10`) and
+#     extended-matrix lighting (`0x0F/0x02`, `0x0F/0x04`) across Benson5650, ehog/razerpad-mac, and
+#     openrazer#2382; not yet run by neuron on a physical 0x0F43.
+#   - Standard getters (`0x00/0x81`, `0x00/0x82`, `0x00/0x84`) also answer on 0x1F/0x3F/0x9F/0xFF.
+#   - Breathing nuance: `Framing::Fixed` sends `args[3] = 0x01` (OpenRazer single-color) while
+#     ehog/razerpad-mac sends `0x00`; verify on owner hardware.
+#
+# Lighting:
+#   - 1x18 LED underglow strip using extended-matrix `0x0F/0x02` with `framing = "fixed"`,
+#     `varstore = 0x01` (VARSTORE), `led_id = 0x00` (ZERO_LED).
+#   - `custom_frame` (`0x0F/0x03`) is intentionally omitted until a Windows Synapse capture confirms
+#     per-LED streaming on 0x0F43 (Issue #53 probe saw custom-frame display not landing at any tx).
+
+name = "Razer Laptop Cooling Pad"
+codename = "Laptop Cooling Pad"
+vendor_id = 0x1532
+transaction_id = 0x02
+# Keep in normal/firmware mode: 0x0D fan writes and 0x0F/0x02 VARSTORE lighting do not require
+# driver mode (0x00/0x04 = 0x03), and keeping firmware custody preserves the pad's hardware buttons
+# while preventing macro-key keyboard classification.
+custody = "firmware"
+
+[[modes]]
+name = "wired"
+product_id = 0x0F43
+
+[control_interface]
+usage_page = 0x000C
+usage = 0x0001
+feature_report_len = 91
+
+[commands.firmware_version]
+class = 0x00
+id = 0x81
+size = 0x02
+
+[commands.serial]
+class = 0x00
+id = 0x82
+size = 0x16
+
+[commands.device_mode]
+class = 0x00
+id = 0x84
+size = 0x02
+
+[commands.brightness]
+class = 0x0F
+id = 0x84
+size = 0x03
+args = [0x01, 0x00]
+
+# Fan control (class 0x0D, tx 0x02) — gated behind NEURON_COOLING_PAD_FAN_WRITE=1 in writes.rs
+# until verified on owner hardware. No physical tachometer or onboard thermal sensor exists on
+# RC21-0230; GET_FEATURE merely echoes the last commanded setpoint.
+[commands.set_fan_rpm]
+class = 0x0D
+id = 0x01
+size = 0x03
+
+[commands.fan_off]
+class = 0x0D
+id = 0x10
+size = 0x03
+args = [0x00, 0x06, 0x00, 0x00]
+
+[lighting]
+protocol = "matrix"
+framing = "fixed"
+rows = 1
+cols = 18
+varstore = 0x01
+led_id = 0x00
+custom_id = 0x08
+
+[lighting.effects]
+off = 0x00
+static = 0x01
+breathing = 0x02
+spectrum = 0x03
+wave = 0x04
+
+[lighting.effect]
+class = 0x0F
+id = 0x02
+size = 0x0C
+args = [0x01, 0x00]
+
+[lighting.brightness]
+class = 0x0F
+id = 0x04
+size = 0x03
+args = [0x01, 0x00]

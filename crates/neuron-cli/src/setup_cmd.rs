@@ -355,7 +355,12 @@ pub enum FeelCmd {
         sym: Option<u8>,
     },
     /// Lighting brightness 0-100
-    Brightness { pct: Option<u8> },
+    Brightness {
+        pct: Option<u8>,
+        /// Target a specific device by hex PID (e.g. 0f43)
+        #[arg(long)]
+        pid: Option<String>,
+    },
     /// Keyboard firmware game mode: on | off
     GameMode { state: Option<String> },
     /// LED idle-off / sleep timeout in seconds (0 = never)
@@ -458,7 +463,7 @@ pub fn feel(cmd: FeelCmd, reg: &Registry) -> Result<()> {
         FeelCmd::Stages { stages, active, persist } => crate::dpi_stages_cmd(reg, &stages, active, persist),
         FeelCmd::Scroll { stage, volatile } => crate::scroll_cmd(reg, stage, volatile),
         FeelCmd::Lod { lift, landing, sym } => crate::lod_cmd(reg, lift, landing, sym),
-        FeelCmd::Brightness { pct } => crate::brightness_cmd(reg, pct),
+        FeelCmd::Brightness { pct, pid } => crate::brightness_cmd(reg, pct, pid.as_deref()),
         FeelCmd::GameMode { state } => crate::gamemode_cmd(reg, state.as_deref()),
         FeelCmd::Idle { secs } => crate::device_cmds::idle(reg, secs),
     }

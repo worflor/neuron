@@ -43,6 +43,25 @@
 # Sources
 # ------------------------------------------------------------------------------------------------
 
+[sources.benson-cooling-pad]
+url = "https://github.com/Benson5650/FanControl.RazerCoolingPadPlugin"
+license = "MIT"
+sha = "f5caa5d20d71e09e425e028495fa196b499dd674"
+note = "Windows HID plugin for Razer Laptop Cooling Pad (1532:0F43, RC21-0230, fw 1.10.00_r1); verified 0x0D/0x01 RPM and 0x0D/0x10 fan-off packets."
+
+[sources.hbmartin-cooling-pad]
+url = "https://github.com/hbmartin/razer-cooling-pad-mac"
+license = "MIT"
+sha = "79fe6e773cfd95cbfa3a2defacb02b5b9d3acf48"
+derived_from = "benson-cooling-pad"
+note = "macOS controller for Razer Laptop Cooling Pad (1532:0F43); replicates fan packets from benson-cooling-pad and lighting packets from openrazer."
+
+[sources.ehog-razerpad]
+url = "https://github.com/ehog/razerpad-mac"
+license = "MIT"
+sha = "edf49fc91741e7812dc53dba24951edf08dfd1e3"
+note = "Independent 0x0F lighting probe on RC21-0230 (1532:0F43); credits benson-cooling-pad (and Nox1con/razer-coolingpad-linux) for the 0x0D fan packet RE and verifies those bytes on hardware."
+
 [sources.openrazer]
 url = "https://github.com/openrazer/openrazer"
 license = "GPL-2.0-or-later"
@@ -2704,7 +2723,7 @@ conflicts = [
 key = "razer/enum/synth-lighting-blocks"
 dialect = "razer"
 kind = "enum"
-layout = "matrix mouse (DPI answered): effect 0F/02 [0,led] + custom 0F/03 [0,led] + brightness 0F/04 [0,led], compact sizes; if the mouse atlas drives whole-device LED 0x00 and rows*cols > 2 (or 0F/84 [0,4] goes unanswered), effects/frames target led 0x00 with spectrum 0x03 / wave 0x04 while keeping proven 0x04 brightness; else led 0x04 (wave 0x03 / spectrum 0x04); matrix keyboard (no DPI, backlight read answered at some tx cohort, or atlas-extended with a matrix read): effect 0F/02 [0, led] at openrazer's fixed sizes (framing = fixed: off/spectrum/wave 6, static/breathing/reactive 9, wave [dir 1, speed 0x28], breathing type 1, reactive speed 1), rows 0F/03 [0,0], display [0,0,08] size 0x0C, brightness 0F/04 [0, led] read at 0F/84 [0, led] (no top-level set_brightness), lighting_state 0F/82 at the lighting tx, spectrum 0x03 / wave 0x04; led = 0x05 or the atlas LED that answered; custom_id 0x08 both; legacy: effect 03/0A size 8 + custom 03/0B size 0x46 [0xFF] at the atlas's lighting tx (0x3F on the Chroma family), custom_id 0x05. Matrix size from the keyboard atlas when it has one. The keyboard block is taken only by an atlas keyboard or a unit with a boot-keyboard collection. Emitted files carry '# synth-version: 8' and '# synth-digest:'; stale unedited auto defs stay loaded while offline/asleep and are backed up (.toml.v<N>.bak) and atomically replaced only after a live probe succeeds."
+layout = "matrix mouse (DPI answered): effect 0F/02 [0,led] + custom 0F/03 [0,led] + brightness 0F/04 [0,led], compact sizes; if the mouse atlas drives whole-device LED 0x00 and rows*cols > 2 (or 0F/84 [0,4] goes unanswered), effects/frames target led 0x00 with spectrum 0x03 / wave 0x04 while keeping proven 0x04 brightness; else led 0x04 (wave 0x03 / spectrum 0x04); non-mouse, non-keyboard matrix peripheral whose logo read 0F/84 [0,4] goes unanswered: probe 0F/84 [0,0] then [0,5], adopting the first echoed LED and dropping top-level set_brightness; matrix keyboard (no DPI, backlight read answered at some tx cohort, or atlas-extended with a matrix read): effect 0F/02 [0, led] at openrazer's fixed sizes (framing = fixed: off/spectrum/wave 6, static/breathing/reactive 9, wave [dir 1, speed 0x28], breathing type 1, reactive speed 1), rows 0F/03 [0,0], display [0,0,08] size 0x0C, brightness 0F/04 [0, led] read at 0F/84 [0, led] (no top-level set_brightness), lighting_state 0F/82 at the lighting tx, spectrum 0x03 / wave 0x04; led = 0x05 or the atlas LED that answered; custom_id 0x08 both; legacy: effect 03/0A size 8 + custom 03/0B size 0x46 [0xFF] at the atlas's lighting tx (0x3F on the Chroma family), custom_id 0x05. Matrix size from the keyboard atlas when it has one. The keyboard block is taken only by an atlas keyboard or a unit with a boot-keyboard collection. Emitted files carry '# synth-version: 8' and '# synth-digest:'; stale unedited auto defs stay loaded while offline/asleep and are backed up (.toml.v<N>.bak) and atomically replaced only after a live probe succeeds."
 meaning = "Lighting setters baked into auto defs from curated ones; only getter presence is probed."
 grade = "derived"
 evidence = [
@@ -2721,6 +2740,7 @@ conflicts = [
   "Effect sizes: the Naga takes compact data_size (live); keyboards get openrazer's fixed sizes, never observed by neuron on a keyboard.",
   "DeathStalker V2 Pro: OpenRGB addresses LED 0x00, openrazer 0x05; synthesis asks the board about each and keeps the one that answers.",
   "Mouse LED: the Naga V2 Pro takes effects and frames at 0x04 (live); OpenRGB addresses every extended mouse at 0x00 or 0x05, the Naga included. A mouse that answers 0F/84 [0,4] keeps 0x04; the atlas LED for one that does not is UNVERIFIED on hardware (Basilisk V3 X HyperSpeed 00B9, #35).",
+  "Cooling Pad breathing (1532:0F43): ehog/razerpad-mac sends args[3]=0x00 while OpenRazer Framing::Fixed sends args[3]=0x01 (single-color breathing type); unverified by neuron on owner hardware.",
 ]
 
 # ------------------------------------------------------------------------------------------------
@@ -3513,6 +3533,56 @@ grade = "single"
 gate = "NEURON_SENSA_WRITE"
 evidence = [
   { kind = "source", src = "razer-kraken-v4-pro-linux", at = "docs/PROTOCOL.md", what = "Kraken V4 Pro class 0x0F id 0x03 8-LED custom RGB frame layout and XOR checksum" },
+]
+
+# ------------------------------------------------------------------------------------------------
+# Razer Laptop Cooling Pad (1532:0F43, RC21-0230) — Issue #53
+# ------------------------------------------------------------------------------------------------
+
+[[fact]]
+key = "razer/tx/cooling-pad-0f43"
+dialect = "razer"
+kind = "tx"
+layout = "transaction_id = 0x02 (fan 0x0D and lighting 0x0F); standard getters also answer on 0x1F/0x3F/0x9F/0xFF"
+meaning = "Razer Laptop Cooling Pad (RC21-0230, 1532:0F43) control transaction_id."
+devices = ["0f43"]
+grade = "agreed"
+evidence = [
+  { kind = "source", src = "benson-cooling-pad", at = "Program.cs", what = "Uses tx=0x02 for 0x0D/0x01 fan RPM and 0x0D/0x10 fan off on fw 1.10.00_r1" },
+  { kind = "source", src = "ehog-razerpad", at = "README.md", what = "Hardware-verified tx=0x02 on RC21-0230 for fan and 0x0F/0x02 extended-matrix lighting" },
+]
+
+[[fact]]
+key = "razer/0d/01"
+dialect = "razer"
+kind = "set"
+class = 0x0d
+id = 0x01
+layout = "tx=0x02, size=0x03, args=[0x01, 0x05, (rpm/50) lo, (rpm/50) hi]; 500..=3200 RPM in 50 RPM steps (raw 10..=64)"
+meaning = "Set Razer Laptop Cooling Pad (1532:0F43) fan speed in 50 RPM increments. Device has no physical tachometer; GET_FEATURE echoes the last commanded setpoint."
+devices = ["0f43"]
+grade = "single"
+gate = "NEURON_COOLING_PAD_FAN_WRITE"
+evidence = [
+  { kind = "source", src = "benson-cooling-pad", at = "Program.cs", what = "91B HID Feature report 0x0D/0x01 size=0x03 args=[0x01, 0x05, raw_lo, raw_hi], CRC = raw ^ 0x0B" },
+  { kind = "source", src = "hbmartin-cooling-pad", at = "README.md", what = "Corroborates 0x0D/0x01 500-3200 RPM in 50 RPM steps on 1532:0F43 (derived from benson-cooling-pad)" },
+  { kind = "source", src = "ehog-razerpad", at = "razerpad.c#L505-L521", what = "Tests 0x0D/0x01 tx=0x02 size=0x03 on RC21-0230 hardware (credits benson-cooling-pad for packet RE)" },
+]
+
+[[fact]]
+key = "razer/0d/10"
+dialect = "razer"
+kind = "set"
+class = 0x0d
+id = 0x10
+layout = "tx=0x02, size=0x03, args=[0x00, 0x06, 0x00, 0x00], CRC=0x18"
+meaning = "Turn off / release the Razer Laptop Cooling Pad (1532:0F43) fan while leaving 18-LED Chroma underglow active."
+devices = ["0f43"]
+grade = "single"
+gate = "NEURON_COOLING_PAD_FAN_WRITE"
+evidence = [
+  { kind = "source", src = "benson-cooling-pad", at = "Program.cs", what = "0x0D/0x10 size=0x03 [0x00, 0x06, 0x00, 0x00] stops fan without turning off LEDs" },
+  { kind = "source", src = "ehog-razerpad", at = "razerpad.c#L523-L534", what = "Tests 0x0D/0x10 tx=0x02 size=0x03 on RC21-0230 hardware (credits benson-cooling-pad for packet RE)" },
 ]
 
 # ------------------------------------------------------------------------------------------------

@@ -1596,7 +1596,7 @@ impl<'a> Lights<'a> {
         }
         if let Some(rep) = self.def.native_effect_report(e, color, persist) {
             self.dev.apply_lighting(&rep)?;
-        } else if e.is_emulatable() {
+        } else if e.is_emulatable() && self.def.custom_frame.is_some() {
             let frame = render_frame(
                 e,
                 self.def.rows,
@@ -1636,6 +1636,9 @@ impl<'a> Lights<'a> {
         px: &[Rgb],
         controlled: &mut bool,
     ) -> anyhow::Result<()> {
+        if def.protocol.is_razer() && def.custom_frame.is_none() {
+            return Ok(());
+        }
         if !*controlled {
             if dev.def.custody() == crate::registry::Custody::Firmware
                 || crate::writes::refuses_mode_writes(&dev.def)
@@ -1652,8 +1655,12 @@ impl<'a> Lights<'a> {
             }
             *controlled = true;
         }
+        let reports = def.frame_reports(px);
+        if reports.is_empty() {
+            return Ok(());
+        }
         let send = (|| -> anyhow::Result<()> {
-            for r in def.frame_reports(px) {
+            for r in reports {
                 dev.apply_lighting(&r)?;
             }
             dev.apply_lighting(&def.custom_display_report())?;
@@ -1678,6 +1685,9 @@ impl<'a> Lights<'a> {
     }
 
     fn paint_px(&self, px: &[Rgb]) -> anyhow::Result<()> {
+        if self.def.protocol.is_razer() && self.def.custom_frame.is_none() {
+            return Ok(());
+        }
         // Driver mode is a render-path guarantee, not caller homework (memoized — free after the
         // first call on this handle). Without it the firmware ACKs every row and paints nothing.
         self.ensure_control()?;
@@ -1687,7 +1697,11 @@ impl<'a> Lights<'a> {
                 _ => Ok(()),
             };
         }
-        for r in self.def.frame_reports(px) {
+        let reports = self.def.frame_reports(px);
+        if reports.is_empty() {
+            return Ok(());
+        }
+        for r in reports {
             self.dev.apply_lighting(&r)?;
         }
         self.dev.apply_lighting(&self.def.custom_display_report())?;
@@ -1740,6 +1754,11 @@ impl<'a> Lights<'a> {
         mut stop: impl FnMut() -> bool,
     ) -> anyhow::Result<()> {
         use std::time::{Duration, Instant};
+        if self.def.protocol.is_razer() && self.def.custom_frame.is_none() {
+            // Native-effect-only Razer device (no per-zone custom-frame protocol): do not force
+            // driver-mode custody or emit unverified 0x0F/0x03 custom-frame writes.
+            return Ok(());
+        }
         self.ensure_control()?;
         if !self.def.protocol.is_razer() {
             return self.animate_family(fps, produce, secs, stop);
@@ -2625,5 +2644,45 @@ mod tests {
         assert_ne!(razer_key_cell("ISO_HASH"), razer_key_cell("BACKSLASH"));
         assert_ne!(razer_key_cell("ISO_BACKSLASH"), razer_key_cell("BACKSLASH"));
         assert_ne!(razer_key_cell("RWIN"), razer_key_cell("WIN"));
+    }
+
+    #[test]
+    fn custom_frame_none_device_never_sends_stray_custom_display_report() {
+        let def: crate::registry::DeviceDef =
+            toml::from_str(include_str!("../devices/razer-laptop-cooling-pad.toml")).unwrap();
+        let mock = std::sync::Arc::new(crate::transport::mock::MockDevice::razer(
+            0x0F43,
+            "Razer Laptop Cooling Pad",
+        ));
+        let ldef = def.lighting.clone().unwrap();
+        let dev = crate::device::Device::with_transport(def, 0x0F43, Box::new(mock.handle()));
+        let lights = Lights::new(&dev, ldef);
+        let px = vec![Rgb::new(255, 0, 0); 18];
+        lights.paint_px(&px).unwrap();
+        assert!(
+            mock.log().is_empty(),
+            "a Razer device without custom_frame must send zero packets on paint_px"
+        );
+    }
+
+    #[test]
+    fn native_only_device_refuses_missing_emulatable_effect() {
+        let mut def: crate::registry::DeviceDef =
+            toml::from_str(include_str!("../devices/razer-laptop-cooling-pad.toml")).unwrap();
+        let ldef = def.lighting.as_mut().unwrap();
+        ldef.effects.remove("wave");
+        let ldef = ldef.clone();
+        assert!(!ldef.available().contains(&Effect::Wave));
+        let mock = std::sync::Arc::new(crate::transport::mock::MockDevice::razer(
+            0x0F43,
+            "Razer Laptop Cooling Pad",
+        ));
+        let dev = crate::device::Device::with_transport(def, 0x0F43, Box::new(mock.handle()));
+        let lights = Lights::new(&dev, ldef);
+        assert!(lights.set_effect(Effect::Wave, None, true).is_err());
+        assert!(
+            mock.log().iter().all(|p| (p[7], p[8]) == (0x00, 0x84)),
+            "refused missing effect must not emit any lighting write"
+        );
     }
 }

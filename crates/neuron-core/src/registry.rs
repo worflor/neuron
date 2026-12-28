@@ -812,6 +812,7 @@ fn subsumed(existing: &[DeviceDef], def: &DeviceDef) -> bool {
 pub(crate) const BUILTINS: &[&str] = &[
     include_str!("../devices/razer-naga-v2-pro.toml"),
     include_str!("../devices/razer-blackwidow-chroma-v2.toml"),
+    include_str!("../devices/razer-laptop-cooling-pad.toml"),
 ];
 
 /// Return the compiled built-in device definition matching `(vid, pid)`, if any.

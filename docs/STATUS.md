@@ -79,7 +79,7 @@ For device-write evidence and feature gates, see the [README ledger](../README.m
 
 ### Device adoption evidence and limits
 
-- **Razer family:** 2026-11-18 checks: BlackWidow Chroma V2 answered all four txs, Naga V2 Pro's receiver reported asleep. Atlas priors cover 128 keyboard PIDs (checked in modelled firmware) and 130 mouse PIDs (checked only on Naga); Basilisk V3 (`0x0099`) auto-synthesis is mock-tested.
+- **Razer family:** 2026-11-18 checks: BlackWidow Chroma V2 answered all four txs, Naga V2 Pro's receiver reported asleep. Atlas priors cover 128 keyboard PIDs (checked in modelled firmware) and 130 mouse PIDs (checked only on Naga); Basilisk V3 (`0x0099`) auto-synthesis is mock-tested. Laptop Cooling Pad (`1532:0F43`, RC21-0230) is **experimental** (mock-tested, source-derived; not yet run on real hardware): native effects/brightness on LED `0x00` (`tx=0x02`, `custody = "firmware"`), `0x0D` fan writes gated behind `NEURON_COOLING_PAD_FAN_WRITE=1`.
 - **Experimental non-Razer dialects (none yet run on real hardware):** Logitech HID++ (`0x11`/`0x12`, battery, DPI, RGB; unit/mock-tested), QMK/VIA/VialRGB (brightness + RGB; unit/mock-tested), and HID LampArray (descriptor field placement checked 2026-12-03 on Windows; fallback lighting when Dynamic Lighting is off). Direct-wire experimental modules are tracked in `crates/neuron-core/protocol/ledger.toml` (`[[experimental_module]]`); relays and CH57x flash commits sit behind `NEURON_EXPERIMENTAL_HARDWARE_WRITE=1`, and experimental HID haptics behind `NEURON_HAPTICS_WRITE=1`.
 - **Known limits:** receivers expose only the first paired slot; HID++ indices aren't re-resolved on re-pairing; Logitech lighting enters host mode (onboard DPI/profile paused until release); sleeping/replugged family devices wait for the next stream; non-Razer devices refuse Razer writes (`VIA 0x0B` is a bootloader jump); Tartarus Pro and laptop keyboards refuse mode writes (source-derived).
 
@@ -103,5 +103,6 @@ Feature history lives in [`CHANGELOG.md`](../CHANGELOG.md); prior release verifi
 - native Chroma games after a broker update
 - OpenRGB client mode against a live external OpenRGB server
 - Basilisk V3 (#40) and #38 follow-up fixes on real hardware
+- Razer Laptop Cooling Pad (`1532:0F43`, #53) lighting (`breathing` `args[3]` `0x01` vs `0x00`, `varstore=0x01` brightness read-back) and gated `0x0D` fan writes on real hardware
 - Logitech HID++, QMK/VIA/VialRGB (#2), and LampArray on real hardware
 - Linux on real hardware

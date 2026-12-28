@@ -1695,6 +1695,9 @@ pub fn ensure_custody_at(d: &Device, tx: u8) -> Option<u8> {
 #[must_use]
 pub fn first_light_heal(d: &Device, def: &DeviceDef) -> Option<u8> {
     let l = def.lighting.as_ref()?;
+    if l.protocol.is_razer() && l.custom_frame.is_none() {
+        return None;
+    }
     def.command("lighting_state")?;
     let display = l.custom_display_report();
     let display_size = display.size.unwrap_or_else(|| display.args.len().min(80) as u8);
@@ -1917,6 +1920,113 @@ pub fn hypershift_write(layer: &str, remaps: &[ButtonRemap]) -> Result<Vec<Rule>
         rules.push(Rule::new(r.from.clone(), r.action.clone()));
     }
     Ok(rules)
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2h. RAZER LAPTOP COOLING PAD (1532:0F43, RC21-0230) FAN CONTROL (Issue #53).
+//     Class 0x0D at tx=0x02, data_size=0x03:
+//       - 0x0D/0x01: set fan speed 500..=3200 RPM in 50 RPM steps (`raw = rpm / 50`, LE16).
+//       - 0x0D/0x10: fan off / release (`[0x00, 0x06, 0x00, 0x00]`), leaving 18-LED lighting on.
+//     Env-gated behind `NEURON_COOLING_PAD_FAN_WRITE=1` until live-verified on owner hardware.
+//     No physical tachometer or onboard thermal sensor exists on RC21-0230; GET_FEATURE echoes
+//     the last commanded setpoint.
+// ---------------------------------------------------------------------------------------------
+
+pub const COOLING_PAD_PID: u16 = 0x0F43;
+pub const COOLING_PAD_TX: u8 = 0x02;
+pub const COOLING_PAD_RPM_MIN: u16 = 500;
+pub const COOLING_PAD_RPM_MAX: u16 = 3200;
+pub const COOLING_PAD_RPM_STEP: u16 = 50;
+const CLASS_COOLING: u8 = 0x0D;
+const ID_COOLING_FAN_RPM_SET: u8 = 0x01;
+const ID_COOLING_FAN_OFF: u8 = 0x10;
+const COOLING_PAD_DATA_SIZE: u8 = 0x03;
+
+/// Runtime opt-in gate for Razer Laptop Cooling Pad (`1532:0F43`) fan writes.
+#[must_use]
+pub fn cooling_pad_fan_write_enabled() -> bool {
+    env_flag_set("NEURON_COOLING_PAD_FAN_WRITE")
+}
+
+/// Build the 4-byte `0x0D/0x01` argument payload for the Razer Laptop Cooling Pad (`1532:0F43`).
+/// Rejects values outside `500..=3200 RPM` and snaps to the nearest 50 RPM hardware step,
+/// returning `(payload, applied_rpm)`.
+pub fn build_cooling_pad_fan_rpm_payload(rpm: u16) -> Result<([u8; 4], u16)> {
+    if rpm == 0 {
+        bail!(
+            "cooling pad fan RPM must be {COOLING_PAD_RPM_MIN}..={COOLING_PAD_RPM_MAX} (50 RPM steps); got 0 (use --off to stop the fan)"
+        );
+    }
+    if !(COOLING_PAD_RPM_MIN..=COOLING_PAD_RPM_MAX).contains(&rpm) {
+        bail!(
+            "cooling pad fan RPM must be {COOLING_PAD_RPM_MIN}..={COOLING_PAD_RPM_MAX} (50 RPM steps); got {rpm}"
+        );
+    }
+    let raw = (rpm + COOLING_PAD_RPM_STEP / 2) / COOLING_PAD_RPM_STEP;
+    let applied = raw * COOLING_PAD_RPM_STEP;
+    let [lo, hi] = raw.to_le_bytes();
+    Ok(([0x01, 0x05, lo, hi], applied))
+}
+
+fn ensure_cooling_pad_target(d: &Device) -> Result<()> {
+    if d.def.vendor_id != crate::dialect::RAZER_VID || d.pid != COOLING_PAD_PID {
+        bail!(
+            "cooling pad fan control is scoped to Razer Laptop Cooling Pad ({:#06x}:{COOLING_PAD_PID:#06x}); refusing {:#06x}:{:#06x}",
+            crate::dialect::RAZER_VID,
+            d.def.vendor_id,
+            d.pid
+        );
+    }
+    Ok(())
+}
+
+/// Set the Razer Laptop Cooling Pad (`1532:0F43`) fan speed (`500..=3200 RPM`, 50 RPM steps).
+/// Gated by `safety::gate_write(HardwareConfig)`, VID/PID `1532:0F43`, and `NEURON_COOLING_PAD_FAN_WRITE=1`.
+/// Returns the quantized RPM written to the device.
+pub fn set_cooling_pad_fan_rpm(d: &Device, rpm: u16) -> Result<u16> {
+    crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(d.def.vendor_id))?;
+    ensure_cooling_pad_target(d)?;
+    let (payload, applied_rpm) = build_cooling_pad_fan_rpm_payload(rpm)?;
+    if !cooling_pad_fan_write_enabled() {
+        bail!(
+            "cooling pad fan write (0x0D/0x01) is gated until confirmed on owner hardware — set NEURON_COOLING_PAD_FAN_WRITE=1 to enable"
+        );
+    }
+    d.exec_classed_tx(
+        COOLING_PAD_TX,
+        CLASS_COOLING,
+        ID_COOLING_FAN_RPM_SET,
+        COOLING_PAD_DATA_SIZE,
+        &payload,
+        crate::safety::WriteClass::HardwareConfig,
+    )
+    .map_err(|e| anyhow::anyhow!("cooling pad fan RPM write (0x0D/0x01) was not accepted: {e}"))?;
+    Ok(applied_rpm)
+}
+
+/// Turn off / release the Razer Laptop Cooling Pad (`1532:0F43`) fan while leaving LEDs on.
+/// Gated by `safety::gate_write(BlackoutOrRelease)`, VID/PID `1532:0F43`, and `NEURON_COOLING_PAD_FAN_WRITE=1`.
+pub fn set_cooling_pad_fan_off(d: &Device) -> Result<()> {
+    crate::safety::gate_write(
+        crate::safety::WriteClass::BlackoutOrRelease,
+        Some(d.def.vendor_id),
+    )?;
+    ensure_cooling_pad_target(d)?;
+    if !cooling_pad_fan_write_enabled() {
+        bail!(
+            "cooling pad fan-off write (0x0D/0x10) is gated until confirmed on owner hardware — set NEURON_COOLING_PAD_FAN_WRITE=1 to enable"
+        );
+    }
+    d.exec_classed_tx(
+        COOLING_PAD_TX,
+        CLASS_COOLING,
+        ID_COOLING_FAN_OFF,
+        COOLING_PAD_DATA_SIZE,
+        &[0x00, 0x06, 0x00, 0x00],
+        crate::safety::WriteClass::BlackoutOrRelease,
+    )
+    .map_err(|e| anyhow::anyhow!("cooling pad fan-off write (0x0D/0x10) was not accepted: {e}"))?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2770,5 +2880,118 @@ mod tests {
 
         let _ = crate::feel_intent::clear(ASLEEP_PID);
         let _ = crate::feel_intent::clear(YANKED_PID);
+    }
+
+    #[test]
+    fn cooling_pad_fan_payload_validates_bounds_and_snaps_50rpm_steps() {
+        let zero_err = build_cooling_pad_fan_rpm_payload(0).unwrap_err().to_string();
+        assert!(zero_err.contains("--off"), "expected --off hint for rpm=0, got: {zero_err}");
+        assert!(build_cooling_pad_fan_rpm_payload(499).is_err());
+        assert!(build_cooling_pad_fan_rpm_payload(3201).is_err());
+
+        assert_eq!(build_cooling_pad_fan_rpm_payload(500).unwrap(), ([0x01, 0x05, 10, 0], 500));
+        assert_eq!(build_cooling_pad_fan_rpm_payload(1500).unwrap(), ([0x01, 0x05, 30, 0], 1500));
+        assert_eq!(build_cooling_pad_fan_rpm_payload(1525).unwrap(), ([0x01, 0x05, 31, 0], 1550));
+        assert_eq!(build_cooling_pad_fan_rpm_payload(3200).unwrap(), ([0x01, 0x05, 64, 0], 3200));
+    }
+
+    #[test]
+    fn cooling_pad_fan_wire_bytes_crc_and_gates_match_verified_spec() {
+        let _lock = crate::safety::GATE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct ResetGate;
+        impl Drop for ResetGate {
+            fn drop(&mut self) {
+                set_writes_paused(false);
+                std::env::remove_var("NEURON_COOLING_PAD_FAN_WRITE");
+            }
+        }
+        let _reset = ResetGate;
+        let def: crate::registry::DeviceDef =
+            toml::from_str(include_str!("../devices/razer-laptop-cooling-pad.toml")).unwrap();
+        let mock = Arc::new(
+            MockDevice::razer(COOLING_PAD_PID, "Razer Laptop Cooling Pad")
+                .answering(CLASS_COOLING, ID_COOLING_FAN_RPM_SET, &[0x01, 0x05, 30, 0x00])
+                .answering(CLASS_COOLING, ID_COOLING_FAN_OFF, &[0x00, 0x06, 0x00, 0x00]),
+        );
+        let dev = Device::with_transport(def.clone(), COOLING_PAD_PID, Box::new(mock.handle()));
+
+        // Refused when writes are paused, even with NEURON_COOLING_PAD_FAN_WRITE=1
+        std::env::set_var("NEURON_COOLING_PAD_FAN_WRITE", "1");
+        set_writes_paused(true);
+        assert!(set_cooling_pad_fan_rpm(&dev, 1500).is_err());
+        assert!(set_cooling_pad_fan_off(&dev).is_err());
+        set_writes_paused(false);
+        assert!(mock.log().is_empty());
+
+        // Refused without NEURON_COOLING_PAD_FAN_WRITE=1
+        std::env::remove_var("NEURON_COOLING_PAD_FAN_WRITE");
+        assert!(set_cooling_pad_fan_rpm(&dev, 1500).is_err());
+        assert!(set_cooling_pad_fan_off(&dev).is_err());
+        assert!(mock.log().is_empty());
+
+        // Refused on wrong PID even when gate is enabled
+        std::env::set_var("NEURON_COOLING_PAD_FAN_WRITE", "1");
+        let wrong_dev = Device::with_transport(def, 0x00A8, Box::new(mock.handle()));
+        assert!(set_cooling_pad_fan_rpm(&wrong_dev, 1500).is_err());
+        assert!(set_cooling_pad_fan_off(&wrong_dev).is_err());
+
+        // Exact wire bytes + CRC on PID 0x0F43
+        let applied = set_cooling_pad_fan_rpm(&dev, 1500).unwrap();
+        assert_eq!(applied, 1500);
+        set_cooling_pad_fan_off(&dev).unwrap();
+
+        let sent = mock.log();
+        assert_eq!(sent.len(), 2);
+        // 0x0D/0x01 1500 RPM: report[2]=tx=0x02, report[6]=size=0x03, report[7..9]=0D 01,
+        // report[9..13]=01 05 1E 00, report[89]=CRC=30 ^ 0x0B = 0x15
+        assert_eq!(sent[0][2], 0x02);
+        assert_eq!(sent[0][6], 0x03);
+        assert_eq!(&sent[0][7..13], &[0x0D, 0x01, 0x01, 0x05, 30, 0x00]);
+        assert_eq!(sent[0][89], 30 ^ 0x0B);
+
+        // 0x0D/0x10 fan off: report[2]=tx=0x02, report[6]=size=0x03, report[7..13]=0D 10 00 06 00 00,
+        // report[89]=CRC=0x18
+        assert_eq!(sent[1][2], 0x02);
+        assert_eq!(sent[1][6], 0x03);
+        assert_eq!(&sent[1][7..13], &[0x0D, 0x10, 0x00, 0x06, 0x00, 0x00]);
+        assert_eq!(sent[1][89], 0x18);
+
+        // Refused on wrong VID even when PID matches 0x0F43
+        let mut wrong_vid_def: crate::registry::DeviceDef =
+            toml::from_str(include_str!("../devices/razer-laptop-cooling-pad.toml")).unwrap();
+        wrong_vid_def.vendor_id = 0x046D;
+        let wrong_vid_dev = Device::with_transport(wrong_vid_def, COOLING_PAD_PID, Box::new(mock.handle()));
+        assert!(set_cooling_pad_fan_rpm(&wrong_vid_dev, 1500).is_err());
+        assert!(set_cooling_pad_fan_off(&wrong_vid_dev).is_err());
+
+        std::env::remove_var("NEURON_COOLING_PAD_FAN_WRITE");
+    }
+
+    #[test]
+    fn cooling_pad_custody_is_firmware_and_brightness_targets_led_zero() {
+        let def: crate::registry::DeviceDef =
+            toml::from_str(include_str!("../devices/razer-laptop-cooling-pad.toml")).unwrap();
+        assert_eq!(def.custody(), crate::registry::Custody::Firmware);
+        assert!(
+            !crate::registry::Registry::load().unwrap().razer_macro_key_pids().contains(&COOLING_PAD_PID),
+            "cooling pad must never be classified as a driver-custody Razer macro-key keyboard"
+        );
+
+        // Verify capability::set_brightness uses [0x01, 0x00, level] (NOT Naga's hardcoded 0x04)
+        // and reads back [0x01, 0x00, level] without flipping device_mode.
+        let mock = Arc::new(
+            MockDevice::razer(COOLING_PAD_PID, "Razer Laptop Cooling Pad")
+                .answering(0x0F, 0x04, &[0x01, 0x00, 127])
+                .answering(0x0F, 0x84, &[0x01, 0x00, 127]),
+        );
+        let dev = Device::with_transport(def, COOLING_PAD_PID, Box::new(mock.handle()));
+        crate::capability::set_brightness(&dev, 50, Store::Persist).unwrap();
+        let sent = mock.log();
+        assert_eq!(sent.len(), 2);
+        // Set brightness: tx=0x02, 0x0F/0x04, args=[0x01, 0x00, 127]
+        assert_eq!(sent[0][2], 0x02);
+        assert_eq!(&sent[0][7..12], &[0x0F, 0x04, 0x01, 0x00, 127]);
+        // Read-back brightness: 0x0F/0x84, args=[0x01, 0x00]
+        assert_eq!(&sent[1][7..11], &[0x0F, 0x84, 0x01, 0x00]);
     }
 }
