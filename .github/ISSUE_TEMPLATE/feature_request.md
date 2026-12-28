@@ -22,3 +22,6 @@ model and wired/dongle/Bluetooth is enough. PID is optional; the DEVICE page or 
 
 **anything else**
 a workaround you're using now, how another tool handles it, a screenshot.
+
+**attribution**
+who submitted this, and whose judgment was exercised?

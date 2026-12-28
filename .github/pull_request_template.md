@@ -4,7 +4,11 @@
 
 ## Verification
 
-<!-- List tests run. For device or lighting work, name the hardware tested. -->
+<!-- List verification and limitations. For risky changes, include appropriate tests, fixtures, hardware evidence or protocol research; name the hardware actually tested. -->
+
+## Attribution
+
+<!-- Who submitted this, and whose judgment was exercised? -->
 
 ## Before this can merge
 
