@@ -937,33 +937,6 @@ fn resample_zones<const N: usize>(pixels: &[[u8; 3]], blackout: bool) -> [[u8; 3
     out
 }
 
-/// Environment variable gating experimental OEM RGB families not yet verified on physical hardware.
-pub const OEM_EXPERIMENTAL_WRITE_GATE_ENV: &str = "NEURON_EXPERIMENTAL_OEM_WRITE";
-
-/// True when `NEURON_EXPERIMENTAL_OEM_WRITE` is explicitly enabled (`"1"` or `"true"`).
-#[must_use]
-pub fn oem_experimental_writes_enabled() -> bool {
-    std::env::var(OEM_EXPERIMENTAL_WRITE_GATE_ENV).is_ok_and(|v| {
-        let t = v.trim();
-        t == "1" || t.eq_ignore_ascii_case("true")
-    })
-}
-
-fn family_requires_experimental_gate(family: OemRgbFamily) -> bool {
-    matches!(
-        family,
-        OemRgbFamily::LenovoLegion24Zone
-            | OemRgbFamily::LenovoSpectrumGen10
-            | OemRgbFamily::Ite8291PerKey
-            | OemRgbFamily::EneK5130I2cHid
-            | OemRgbFamily::MsiSteelSeriesPerKey
-            | OemRgbFamily::Ite8910Clevo
-            | OemRgbFamily::LgUltraGear48
-            | OemRgbFamily::AsusRogMonitor
-            | OemRgbFamily::LianLiSlInf
-    )
-}
-
 /// Unified policy-gated [`crate::facet::CapabilityBackend`] for OEM & budget Amazon keyboard RGB.
 pub struct OemKeyboardRgbBackend {
     pub name: Option<String>,
@@ -1052,15 +1025,6 @@ impl OemKeyboardRgbBackend {
         };
         if let Err(denial) = check {
             anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
-        }
-        if !is_explicit_blackout
-            && family_requires_experimental_gate(self.family)
-            && !oem_experimental_writes_enabled()
-        {
-            anyhow::bail!(
-                "experimental OEM RGB family {:?} is gated until verified on hardware — set {OEM_EXPERIMENTAL_WRITE_GATE_ENV}=1 to enable",
-                self.family
-            );
         }
         let result: anyhow::Result<()> = (|| {
             match self.family {
@@ -1253,28 +1217,126 @@ impl OemKeyboardRgbBackend {
     }
 }
 
+/// Physical zone geometry for an OEM RGB family.
+#[must_use]
+pub const fn family_zone_geometry(family: OemRgbFamily) -> crate::facet::ZoneGeometry {
+    match family {
+        OemRgbFamily::LenovoLegion4Zone | OemRgbFamily::EneK5130I2cHid => {
+            crate::facet::ZoneGeometry::Linear { count: 4 }
+        }
+        OemRgbFamily::LenovoLegion24Zone => crate::facet::ZoneGeometry::Linear { count: 24 },
+        OemRgbFamily::LgUltraGear48 => crate::facet::ZoneGeometry::Linear { count: 48 },
+        OemRgbFamily::AsusRogMonitor | OemRgbFamily::LianLiSlInf => {
+            crate::facet::ZoneGeometry::Linear { count: 20 }
+        }
+        OemRgbFamily::AlienFxElc | OemRgbFamily::AsusAura | OemRgbFamily::Ite8910Clevo => {
+            crate::facet::ZoneGeometry::Single
+        }
+        OemRgbFamily::Ite8291PerKey => crate::facet::ZoneGeometry::Matrix { rows: 6, cols: 21 },
+        OemRgbFamily::LenovoSpectrumGen10 => {
+            crate::facet::ZoneGeometry::Matrix { rows: 9, cols: 22 }
+        }
+        _ => crate::facet::ZoneGeometry::Matrix { rows: 6, cols: 18 },
+    }
+}
+
+/// Stable slug used in surface keys for an OEM RGB family.
+#[must_use]
+pub const fn family_slug(family: OemRgbFamily) -> &'static str {
+    match family {
+        OemRgbFamily::AlienFxElc => "alienfx-elc",
+        OemRgbFamily::LenovoLegion4Zone => "legion-4zone",
+        OemRgbFamily::LenovoLegion24Zone => "legion-24zone",
+        OemRgbFamily::LenovoLegion7 => "legion-7",
+        OemRgbFamily::LenovoSpectrumGen10 => "legion-gen10",
+        OemRgbFamily::Ite8291PerKey => "ite8291",
+        OemRgbFamily::Ite8910Clevo => "ite8910",
+        OemRgbFamily::LgUltraGear48 => "lg-ultragear",
+        OemRgbFamily::AsusRogMonitor => "asus-rog-monitor",
+        OemRgbFamily::LianLiSlInf => "lianli-slinf",
+        OemRgbFamily::EneK5130I2cHid => "ene-k5130",
+        OemRgbFamily::MsiSteelSeriesPerKey => "msi-steelseries",
+        OemRgbFamily::EvisionPerKey => "evision",
+        OemRgbFamily::HyperXAlloy => "hyperx-alloy",
+        OemRgbFamily::AsusAura => "asus-aura",
+        OemRgbFamily::RoyalKludge => "royal-kludge",
+    }
+}
+
+/// Fallback human-readable name when an OEM RGB device reports no USB product string.
+#[must_use]
+pub const fn family_name(family: OemRgbFamily) -> &'static str {
+    match family {
+        OemRgbFamily::AlienFxElc => "AlienFX ELC RGB",
+        OemRgbFamily::LenovoLegion4Zone => "Lenovo Legion 4-Zone RGB",
+        OemRgbFamily::LenovoLegion24Zone => "Lenovo Legion 24-Zone RGB",
+        OemRgbFamily::LenovoLegion7 => "Lenovo Legion 7 RGB",
+        OemRgbFamily::LenovoSpectrumGen10 => "Lenovo Spectrum Gen-10 RGB",
+        OemRgbFamily::Ite8291PerKey => "Tongfang ITE 8291E RGB",
+        OemRgbFamily::Ite8910Clevo => "Clevo ITE 8910 RGB",
+        OemRgbFamily::LgUltraGear48 => "LG UltraGear Sphere Lighting",
+        OemRgbFamily::AsusRogMonitor => "ASUS ROG Monitor RGB",
+        OemRgbFamily::LianLiSlInf => "Lian Li SL-Infinity RGB",
+        OemRgbFamily::EneK5130I2cHid => "Acer ENE KB5130 RGB",
+        OemRgbFamily::MsiSteelSeriesPerKey => "MSI SteelSeries Per-Key RGB",
+        OemRgbFamily::EvisionPerKey => "EVision Per-Key RGB",
+        OemRgbFamily::HyperXAlloy => "HyperX Alloy RGB",
+        OemRgbFamily::AsusAura => "ASUS Aura RGB",
+        OemRgbFamily::RoyalKludge => "Royal Kludge RGB",
+    }
+}
+
+/// Whether `family` represents a keyboard surface rather than a monitor, hub, or chassis strip.
+#[must_use]
+pub const fn family_is_keyboard(family: OemRgbFamily) -> bool {
+    !matches!(
+        family,
+        OemRgbFamily::LgUltraGear48
+            | OemRgbFamily::AsusRogMonitor
+            | OemRgbFamily::LianLiSlInf
+            | OemRgbFamily::AlienFxElc
+    )
+}
+
+/// Match an enumerated vendor HID collection capable of carrying the family's RAM-only RGB frames.
+#[must_use]
+pub fn match_oem_rgb_collection(hid: &crate::transport::HidDeviceInfo) -> Option<OemRgbFamily> {
+    if hid.usage_page < 0xFF00 {
+        return None;
+    }
+    let family = classify_oem_rgb_descriptor(
+        hid.vid,
+        hid.pid,
+        hid.usage_page,
+        usize::from(hid.feature_len),
+    )?;
+    let feat = usize::from(hid.feature_len);
+    let out = usize::from(hid.output_len);
+    let ok = match family {
+        OemRgbFamily::AlienFxElc => out >= 33,
+        OemRgbFamily::LenovoLegion4Zone => feat >= 33,
+        OemRgbFamily::LenovoLegion24Zone => feat >= 51,
+        OemRgbFamily::LenovoLegion7 => feat >= 192,
+        OemRgbFamily::LenovoSpectrumGen10 => feat >= 960,
+        OemRgbFamily::Ite8291PerKey => feat >= 9 && out >= 65,
+        OemRgbFamily::Ite8910Clevo => feat >= 6,
+        OemRgbFamily::LgUltraGear48
+        | OemRgbFamily::AsusRogMonitor
+        | OemRgbFamily::LianLiSlInf
+        | OemRgbFamily::EvisionPerKey
+        | OemRgbFamily::HyperXAlloy => out >= 64,
+        OemRgbFamily::EneK5130I2cHid => feat >= 11,
+        OemRgbFamily::MsiSteelSeriesPerKey | OemRgbFamily::AsusAura => feat >= 64,
+        OemRgbFamily::RoyalKludge => feat >= 65,
+    };
+    ok.then_some(family)
+}
+
 impl OemKeyboardRgbBackend {
     /// Physical zone geometry for spatial canvas resampling.
     #[must_use]
     pub const fn zone_geometry(&self) -> crate::facet::ZoneGeometry {
-        match self.family {
-            OemRgbFamily::LenovoLegion4Zone | OemRgbFamily::EneK5130I2cHid => {
-                crate::facet::ZoneGeometry::Linear { count: 4 }
-            }
-            OemRgbFamily::LenovoLegion24Zone => crate::facet::ZoneGeometry::Linear { count: 24 },
-            OemRgbFamily::LgUltraGear48 => crate::facet::ZoneGeometry::Linear { count: 48 },
-            OemRgbFamily::AsusRogMonitor | OemRgbFamily::LianLiSlInf => {
-                crate::facet::ZoneGeometry::Linear { count: 20 }
-            }
-            OemRgbFamily::AlienFxElc | OemRgbFamily::AsusAura | OemRgbFamily::Ite8910Clevo => {
-                crate::facet::ZoneGeometry::Single
-            }
-            OemRgbFamily::Ite8291PerKey => crate::facet::ZoneGeometry::Matrix { rows: 6, cols: 21 },
-            OemRgbFamily::LenovoSpectrumGen10 => {
-                crate::facet::ZoneGeometry::Matrix { rows: 9, cols: 22 }
-            }
-            _ => crate::facet::ZoneGeometry::Matrix { rows: 6, cols: 18 },
-        }
+        family_zone_geometry(self.family)
     }
 }
 
@@ -1454,27 +1516,19 @@ mod tests {
 
         let policy = crate::ambient_workplace::WorkplacePolicy::default();
 
-        // Experimental OEM families refuse non-blackout writes unless NEURON_EXPERIMENTAL_OEM_WRITE=1.
-        struct EnvGuard;
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                std::env::remove_var(OEM_EXPERIMENTAL_WRITE_GATE_ENV);
-            }
-        }
-        std::env::remove_var(OEM_EXPERIMENTAL_WRITE_GATE_ENV);
-        let feats_gated = Arc::new(Mutex::new(Vec::new()));
-        let outs_gated = Arc::new(Mutex::new(Vec::new()));
-        let mon_gated = OemKeyboardRgbBackend::new(
+        // Volatile OEM RGB works without an env opt-in, while still honoring workplace policy.
+        let mut blocked_policy = policy.clone();
+        blocked_policy.allow_lighting = false;
+        let feats_blocked = Arc::new(Mutex::new(Vec::new()));
+        let outs_blocked = Arc::new(Mutex::new(Vec::new()));
+        let mon_blocked = OemKeyboardRgbBackend::new(
             Some("PG32UCDM".into()),
             VID_ASUS_AURA,
             OemRgbFamily::AsusRogMonitor,
-            Box::new(WireRecorder { features: Arc::clone(&feats_gated), outputs: Arc::clone(&outs_gated) }),
+            Box::new(WireRecorder { features: Arc::clone(&feats_blocked), outputs: Arc::clone(&outs_blocked) }),
         );
-        assert!(mon_gated.push_rgb_frame_with_policy(&[[255, 0, 0]], &policy).is_err());
-        assert!(outs_gated.lock().unwrap().is_empty());
-
-        std::env::set_var(OEM_EXPERIMENTAL_WRITE_GATE_ENV, "1");
-        let _env_guard = EnvGuard;
+        assert!(mon_blocked.push_rgb_frame_with_policy(&[[255, 0, 0]], &blocked_policy).is_err());
+        assert!(outs_blocked.lock().unwrap().is_empty());
 
         // 1. ASUS ROG Monitor: init (0xEC 0x35) emitted ONCE across 3 frames
         let feats = Arc::new(Mutex::new(Vec::new()));

@@ -251,6 +251,13 @@ fn is_bluetooth_hid_path(lower: &str) -> bool {
     lower.contains("{00001124-") || lower.contains("{00001812-")
 }
 
+/// True when `path` identifies a Bluetooth Classic or BLE HID collection on Windows or Linux.
+#[must_use]
+pub fn is_bluetooth_path(path: &DevicePath) -> bool {
+    let s = path.as_os_str().to_string_lossy();
+    linux_bluetooth_unit(&s).is_some() || crate::ble_hid::is_windows_bluetooth_hid_path(&s)
+}
+
 /// Regex-free by design (no new dependency): lowercase + segment filtering only.
 #[must_use]
 pub fn path_instance(path: &str) -> String {

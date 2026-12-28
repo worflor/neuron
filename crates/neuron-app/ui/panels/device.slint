@@ -1643,7 +1643,7 @@ export component DevicePanel inherits VerticalLayout {
                                 Mono {
                                     text: State.fan-status != "" ? State.fan-status
                                         : State.fan-write-enabled ? "no tachometer · last commanded setpoint only"
-                                        : "gated · set NEURON_COOLING_PAD_FAN_WRITE=1 to enable writes";
+                                        : "fan control locked (no tachometer, unverified on hardware) · opt in via NEURON_COOLING_PAD_FAN_WRITE=1";
                                     color: Theme.text-faint;
                                     font-size: Theme.fs-small;
                                     wrap: word-wrap;
@@ -1902,7 +1902,7 @@ export component DevicePanel inherits VerticalLayout {
                 // global (State.feel-adv-open). These stay OUT of the global apply: each keeps its own
                 // deliberate per-control apply.
                 if root.adv-any : Disclosure {
-                    label: "advanced · gated hardware writes";
+                    label: "advanced · sensor & power";
                     open: State.feel-adv-open;
                     toggled => {
                         State.feel-adv-open = !State.feel-adv-open;
@@ -1942,65 +1942,31 @@ export component DevicePanel inherits VerticalLayout {
                         padding: 12px;
                         spacing: 16px;
                         HorizontalLayout {
-                            SectionTitle { text: "HARDWARE WRITES"; }
+                            SectionTitle { text: "SENSOR & POWER"; }
                             Rectangle {}
-                            Pill { text: "VERIFY-GATED"; signal: Signal.provisional; tint: Theme.warn; }
+                            Pill { text: "READ-BACK VERIFIED"; signal: Signal.idle; tint: Theme.text-faint; }
                         }
-                        GateNote { text: "held until each command is confirmed on your hardware"; }
+                        GateNote { text: "each change reads back from the device before reporting success"; }
                         if State.perf-status != "" : Mono { text: State.perf-status; color: Theme.text-mid; wrap: word-wrap; }
 
-                        // WHEEL MODE — HyperScroll stages (class 0x0B — hardware-verify pending).
-                        // Only a device whose descriptor declares stage-scroll (cap-scroll) shows it.
+                        // WHEEL MODE — wire-confirmed active scroll-stage selector (0x15/0x00).
                         if root.adv-wheel : VerticalLayout {
                             spacing: 9px;
-                            CapHead { term: "WHEEL MODE"; gated: true; }
-                            // SAME two-row shape as SLEEP TIMER below: [ field · note · apply ] over
-                            // [ presets · rail ]. The note used to share the second row with the
-                            // preset rail, which left it a sliver — once the rail started taking the
-                            // width its labels actually need (see SplitToggle's content-aware floor)
-                            // the note elided to "no scroll-stage source…" and the part that tells
-                            // you what to DO was the part that got cut. Giving it the wide row is
-                            // also just consistency: the two gated writes now read identically.
-                            HorizontalLayout {
-                                spacing: 8px;
-                                Field {
-                                    field-width: 160px;
-                                    placeholder: "tactile/free";
-                                    text <=> State.scroll-stages;
-                                    invalid: State.scroll-stages-error;
-                                    edited(t) => { State.scroll-stages-edited(t); }
-                                    accepted(t) => { State.apply-scroll-stages(t); }
-                                }
-                                // ERROR-tinted, not merely un-appliable: an unread table and an empty
-                                // field are both blocked-but-blameless, and red would accuse the user
-                                // of a typo they never made.
-                                Mono {
-                                    text: State.scroll-stages-note;
-                                    color: State.scroll-stages-error ? Theme.danger : Theme.text-faint;
-                                    overflow: elide;
-                                    min-width: 0px;
-                                }
-                                Button {
-                                    text: "apply";
-                                    enabled: !State.writes-paused && State.scroll-stages-valid;
-                                    clicked => { State.apply-scroll-stages(State.scroll-stages); }
-                                }
+                            CapHead {
+                                term: "WHEEL MODE";
+                                readout: State.scroll-stage-active > 0 ? "stage " + State.scroll-stage-active : "—";
+                                gated: false;
                             }
-                            // A custom typed value matches no preset (index -1) so nothing lights.
-                            HorizontalLayout {
+                            if State.scroll-stage-count <= 0 : GateNote {
+                                text: "scroll stage count not read from the mouse yet";
+                            }
+                            if State.scroll-stage-count > 0 : HorizontalLayout {
                                 spacing: 6px;
-                                Mono { text: "presets"; color: Theme.text-faint; }
-                                SplitToggle {
-                                    options: ["tactile/free", "tactile", "free"];
-                                    min-cell: 52px;
-                                    index: State.scroll-stages == "tactile/free" ? 0
-                                        : State.scroll-stages == "tactile" ? 1
-                                        : State.scroll-stages == "free" ? 2
-                                        : -1;
-                                    picked(i) => {
-                                        State.scroll-stages = i == 0 ? "tactile/free" : i == 1 ? "tactile" : "free";
-                                        State.scroll-stages-edited(State.scroll-stages);
-                                    }
+                                for i in State.scroll-stage-count : Button {
+                                    text: "stage " + (i + 1);
+                                    primary: State.scroll-stage-active == (i + 1);
+                                    enabled: !State.writes-paused;
+                                    clicked => { State.apply-scroll-stage(i + 1); }
                                 }
                                 Rectangle { horizontal-stretch: 1; }
                             }
@@ -2014,7 +1980,7 @@ export component DevicePanel inherits VerticalLayout {
                             CapHead {
                                 term: "SLEEP TIMER";
                                 readout: "now " + State.idle-readout;
-                                gated: true;
+                                gated: false;
                             }
                             // field + live status on one line; the apply key drops to its OWN line so its
                             // verb is never clipped by the field/status in the narrow fixed panel.
@@ -2080,7 +2046,7 @@ export component DevicePanel inherits VerticalLayout {
                                 term: "HYPERPOLLING";
                                 readout: !State.sel-can-hyperpoll ? "1000 Hz max"
                                     : State.ingame-wired-hz > 0 ? round(State.ingame-wired-hz) + " Hz" : "—";
-                                gated: State.sel-can-hyperpoll;
+                                gated: false;
                             }
                             if !State.sel-can-hyperpoll : GateNote {
                                 text: "2000–8000 Hz requires a high-rate polling dongle or wired mode";
@@ -2110,10 +2076,10 @@ export component DevicePanel inherits VerticalLayout {
                         // HYPERPOLLING, so the divider above pairs with it unconditionally.
                         if root.adv-sensor : VerticalLayout {
                             spacing: 9px;
-                            CapHead { term: "SENSOR TIMING"; gated: true; }
+                            CapHead { term: "SENSOR TIMING"; gated: false; }
                             // LIFT-OFF DISTANCE — even (symmetric low/med/high) OR split (separate LIFT vs
                             // LANDING, shown only on Focus Pro / verified 0x0B/0x85 hardware).
-                            CapHead { term: "LIFT-OFF DISTANCE"; readout: State.lod-readout; gated: true; }
+                            CapHead { term: "LIFT-OFF DISTANCE"; readout: State.lod-readout; gated: false; }
                             // even / split mode picker — flipping it doesn't write; the controls below do.
                             if State.sel-can-lod-async : SplitToggle {
                                 options: ["even", "split"];

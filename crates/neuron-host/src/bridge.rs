@@ -43,7 +43,12 @@ use crate::shell::HostHandle;
 use crate::writer::{FrameSink, Writer, WriterPauser};
 
 use neuron::device::Device;
+use neuron::facet::ZoneGeometry;
 use neuron::lighting::{changed_rows_into, LightingDef, Lights, Protocol, Rgb as CoreRgb};
+use neuron::oem_rgb::{
+    family_is_keyboard, family_name, family_slug, family_zone_geometry, match_oem_rgb_collection,
+    OemKeyboardRgbBackend, OemRgbFamily,
+};
 use neuron::pattern::{quantized_time, render_epoch, BaseFrame, LiveComposite, LiveSceneHandle, SurfaceIdentity, TransitionHint, LayerDef};
 use neuron::registry::{Capability, DeviceDef, Registry};
 use neuron::transport::{self, DevicePath, HidDeviceInfo};
@@ -197,13 +202,52 @@ pub fn surface_info(def: &DeviceDef, pid: u16) -> Option<SurfaceInfo> {
 /// present, not yet opened).
 pub struct Discovered {
     pub info: SurfaceInfo,
-    def: DeviceDef,
-    light: LightingDef,
+    kind: DiscoveredKind,
     pid: u16,
     path: DevicePath,
     /// The physical unit this surface belongs to ([`path_instance`]) — what
     /// lets the app address ONE unit of a duplicate pair precisely.
     instance: String,
+}
+
+enum DiscoveredKind {
+    Registry {
+        def: Box<DeviceDef>,
+        light: LightingDef,
+    },
+    Oem {
+        name: String,
+        vid: u16,
+        family: OemRgbFamily,
+        rows: u8,
+        cols: u8,
+    },
+}
+
+fn oem_surface_key(family: OemRgbFamily, vid: u16, pid: u16) -> String {
+    format!("oem-{}-{vid:04x}-{pid:04x}", family_slug(family))
+}
+
+fn oem_surface_key_dup(family: OemRgbFamily, vid: u16, pid: u16, instance: &str) -> String {
+    format!(
+        "oem-{}-{vid:04x}-{pid:04x}-{:08x}",
+        family_slug(family),
+        fnv1a(instance) as u32
+    )
+}
+
+fn oem_grid(family: OemRgbFamily) -> (u8, u8) {
+    match family_zone_geometry(family) {
+        ZoneGeometry::Single => (1, 1),
+        ZoneGeometry::Linear { count } => (1, count.clamp(1, u16::from(u8::MAX)) as u8),
+        ZoneGeometry::Matrix { rows, cols } => (
+            rows.clamp(1, u16::from(u8::MAX)) as u8,
+            cols.clamp(1, u16::from(u8::MAX)) as u8,
+        ),
+        ZoneGeometry::Spatial3D { positions_um, .. } => {
+            (1, positions_um.len().clamp(1, usize::from(u8::MAX)) as u8)
+        }
+    }
 }
 
 /// Enumerate HID and match against the registry — the only I/O in discovery, split out so
@@ -216,18 +260,27 @@ pub fn discover(reg: &Registry) -> Vec<Discovered> {
     discover_from(&hids, reg)
 }
 
-/// The pure core of discovery: match against the registry, collapse one physical device's several
-/// HID collections to one entry, and assign every surface a key that's honest about duplicates —
-/// two identical devices never share a bare key (see [`surface_key_dup`]). No I/O, so this is
-/// exhaustively covered by the tests below with synthetic [`HidDeviceInfo`] lists.
+/// The pure core of discovery: match against the registry (plus unmatched vendor OEM RGB pipes),
+/// collapse one physical device's several HID collections to one entry, and assign every surface a
+/// key that's honest about duplicates — two identical devices never share a bare key (see
+/// [`surface_key_dup`]). No I/O, so this is exhaustively covered by the tests below with synthetic
+/// [`HidDeviceInfo`] lists.
 fn discover_from(hids: &[HidDeviceInfo], reg: &Registry) -> Vec<Discovered> {
-    struct Matched {
+    struct MatchedReg {
         def: DeviceDef,
         pid: u16,
         path: DevicePath,
         instance: String,
     }
-    let mut matched: Vec<Matched> = Vec::new();
+    struct MatchedOem {
+        name: String,
+        vid: u16,
+        pid: u16,
+        family: OemRgbFamily,
+        path: DevicePath,
+        instance: String,
+    }
+    let mut matched: Vec<MatchedReg> = Vec::new();
     for hid in hids {
         // find_for_pipe: resolve the def that DRIVES this exact collection as its control pipe
         // (family-aware). Discovery matches per-pipe then collapses collections to one physical
@@ -246,9 +299,37 @@ fn discover_from(hids: &[HidDeviceInfo], reg: &Registry) -> Vec<Discovered> {
         if matched.iter().any(|m| m.instance == instance) {
             continue; // another collection of the SAME physical device already matched
         }
-        matched.push(Matched {
+        matched.push(MatchedReg {
             def: def.clone(),
             pid: hid.pid,
+            path: hid.path.clone(),
+            instance,
+        });
+    }
+
+    // Second pass: pick up vendor OEM RAM-only RGB collections not already claimed by a curated
+    // or auto-synthesized registry definition.
+    let mut matched_oem: Vec<MatchedOem> = Vec::new();
+    for hid in hids {
+        let Some(family) = match_oem_rgb_collection(hid) else {
+            continue;
+        };
+        let instance = path_instance(&hid.path.as_os_str().to_string_lossy());
+        if matched.iter().any(|m| m.instance == instance)
+            || matched_oem.iter().any(|m| m.instance == instance)
+        {
+            continue;
+        }
+        let name = if hid.product.trim().is_empty() {
+            family_name(family).to_string()
+        } else {
+            hid.product.trim().to_string()
+        };
+        matched_oem.push(MatchedOem {
+            name,
+            vid: hid.vid,
+            pid: hid.pid,
+            family,
             path: hid.path.clone(),
             instance,
         });
@@ -261,8 +342,14 @@ fn discover_from(hids: &[HidDeviceInfo], reg: &Registry) -> Vec<Discovered> {
     for m in &matched {
         *counts.entry((m.def.codename.clone(), m.pid)).or_insert(0) += 1;
     }
+    let mut oem_counts: HashMap<(&'static str, u16, u16), usize> = HashMap::new();
+    for m in &matched_oem {
+        *oem_counts
+            .entry((family_slug(m.family), m.vid, m.pid))
+            .or_insert(0) += 1;
+    }
 
-    matched
+    let mut out: Vec<Discovered> = matched
         .into_iter()
         .filter_map(|m| {
             let light = m.def.lighting.clone()?;
@@ -275,14 +362,45 @@ fn discover_from(hids: &[HidDeviceInfo], reg: &Registry) -> Vec<Discovered> {
             let info = surface_info_with_key(&m.def, key)?;
             Some(Discovered {
                 info,
-                def: m.def,
-                light,
+                kind: DiscoveredKind::Registry {
+                    def: Box::new(m.def),
+                    light,
+                },
                 pid: m.pid,
                 path: m.path,
                 instance: m.instance,
             })
         })
-        .collect()
+        .collect();
+
+    for m in matched_oem {
+        let dup = oem_counts[&(family_slug(m.family), m.vid, m.pid)] > 1;
+        let key = if dup {
+            oem_surface_key_dup(m.family, m.vid, m.pid, &m.instance)
+        } else {
+            oem_surface_key(m.family, m.vid, m.pid)
+        };
+        let (rows, cols) = oem_grid(m.family);
+        let kind = if family_is_keyboard(m.family) {
+            SurfaceKind::Keyboard
+        } else {
+            SurfaceKind::Generic
+        };
+        out.push(Discovered {
+            info: SurfaceInfo::grid(&key, &m.name, kind, usize::from(rows), usize::from(cols)),
+            kind: DiscoveredKind::Oem {
+                name: m.name,
+                vid: m.vid,
+                family: m.family,
+                rows,
+                cols,
+            },
+            pid: m.pid,
+            path: m.path,
+            instance: m.instance,
+        });
+    }
+    out
 }
 
 /// The HID frame sink: the one place bytes reach this device. Mirrors the
@@ -564,6 +682,114 @@ impl FrameSink for HidSink {
     }
 }
 
+/// Volatile RAM-only frame sink for OEM laptop, monitor, hub, and keyboard RGB controllers.
+/// Shares the exact same [`Writer`] pacing, pause valve, dedup, and retry contract as [`HidSink`].
+pub struct OemSink {
+    name: String,
+    vid: u16,
+    family: OemRgbFamily,
+    path: DevicePath,
+    backend: Option<OemKeyboardRgbBackend>,
+    last: Option<Vec<[u8; 3]>>,
+    px_buf: Vec<[u8; 3]>,
+    skips: u32,
+    heal_pending: bool,
+    owed: bool,
+    wrote_frame: bool,
+}
+
+impl OemSink {
+    #[must_use]
+    pub fn new(name: String, vid: u16, family: OemRgbFamily, path: DevicePath) -> Self {
+        Self {
+            name,
+            vid,
+            family,
+            path,
+            backend: None,
+            last: None,
+            px_buf: Vec::new(),
+            skips: 0,
+            heal_pending: false,
+            owed: false,
+            wrote_frame: false,
+        }
+    }
+}
+
+impl Drop for OemSink {
+    fn drop(&mut self) {
+        if self.wrote_frame {
+            if let Some(backend) = self.backend.take() {
+                let _ = backend.blackout();
+            }
+        }
+    }
+}
+
+impl FrameSink for OemSink {
+    fn owes_frame(&self) -> bool {
+        self.owed
+    }
+
+    fn write(&mut self, frame: &[Option<Rgb>]) {
+        self.owed = true;
+        if neuron::writes::writes_paused() {
+            return;
+        }
+        if frame.iter().all(std::option::Option::is_none) {
+            self.owed = false;
+            return;
+        }
+        if self.skips > 0 {
+            self.skips -= 1;
+            return;
+        }
+        if self.backend.is_none() {
+            if let Ok(t) = transport::open_path(&self.path) {
+                self.backend = Some(OemKeyboardRgbBackend::new(
+                    Some(self.name.clone()),
+                    self.vid,
+                    self.family,
+                    t,
+                ));
+                self.last = None;
+            } else {
+                self.skips = 32;
+                return;
+            }
+        }
+        let Some(backend) = self.backend.as_ref() else {
+            return;
+        };
+        self.px_buf.clear();
+        self.px_buf.extend(frame.iter().map(|c| match c {
+            Some(Rgb(r, g, b)) => [*r, *g, *b],
+            None => [0, 0, 0],
+        }));
+        let heal = std::mem::take(&mut self.heal_pending);
+        if !heal && self.last.as_deref() == Some(self.px_buf.as_slice()) {
+            self.owed = false;
+            return;
+        }
+        if backend.push_rgb_frame(&self.px_buf).is_ok() {
+            let buf = self.last.get_or_insert_with(Vec::new);
+            buf.clear();
+            buf.extend_from_slice(&self.px_buf);
+            self.owed = false;
+            self.wrote_frame = true;
+        } else {
+            self.backend = None;
+            self.last = None;
+            self.skips = 32;
+        }
+    }
+
+    fn refresh(&mut self) {
+        self.heal_pending = true;
+    }
+}
+
 /// The running bridge: declared surfaces, their writers, and the app-facing
 /// maps (pid → surface key, key → shared fps pace). Dropping it stops and
 /// joins every writer (each holding the only handle to its device).
@@ -703,7 +929,10 @@ pub fn attach(reg: &Registry, host: &HostHandle, fps: u32) -> std::io::Result<Br
     let mut pausers = HashMap::new();
     let mut by_unit = HashMap::new();
     for d in discover(reg) {
-        let rate = fps.min(max_fps_for(&d.def));
+        let rate = match &d.kind {
+            DiscoveredKind::Registry { def, .. } => fps.min(max_fps_for(def)),
+            DiscoveredKind::Oem { .. } => fps.min(neuron::lighting::MAX_STREAM_FPS),
+        };
         let pace = Arc::new(AtomicU32::new(rate));
         let mut h = host.clone();
         h.declare(d.info.clone());
@@ -714,13 +943,28 @@ pub fn attach(reg: &Registry, host: &HostHandle, fps: u32) -> std::io::Result<Br
             .push(key.clone());
         by_unit.insert(d.instance.clone(), key.clone());
         paces.insert(key.clone(), pace.clone());
-        grids.insert(key.clone(), (d.light.rows, d.light.cols));
+        let grid = match &d.kind {
+            DiscoveredKind::Registry { light, .. } => (light.rows, light.cols),
+            DiscoveredKind::Oem { rows, cols, .. } => (*rows, *cols),
+        };
+        grids.insert(key.clone(), grid);
         surfaces.push(d.info);
-        let (def, pid, path, light) = (d.def, d.pid, d.path, d.light);
-        let writer = Writer::spawn_paced(host.clone(), key.clone(), pace, move || {
-            writer_thread_qos();
-            HidSink::new(def, pid, path, light)
-        })?;
+        let writer = match d.kind {
+            DiscoveredKind::Registry { def, light } => {
+                let (pid, path) = (d.pid, d.path);
+                Writer::spawn_paced(host.clone(), key.clone(), pace, move || {
+                    writer_thread_qos();
+                    HidSink::new(*def, pid, path, light)
+                })?
+            }
+            DiscoveredKind::Oem { name, vid, family, .. } => {
+                let path = d.path;
+                Writer::spawn_paced(host.clone(), key.clone(), pace, move || {
+                    writer_thread_qos();
+                    OemSink::new(name, vid, family, path)
+                })?
+            }
+        };
         pausers.insert(key, writer.pauser());
         writers.push(writer);
     }
@@ -1235,5 +1479,119 @@ mod tests {
         }
         assert!(sink.dev.is_some(), "Razer sink stays open past fire-and-forget backstop");
         assert!(!sink.owed, "backstop settles after 3 retries");
+    }
+
+    #[test]
+    fn discover_from_adds_oem_rgb_vendor_collection_and_skips_typing_interface() {
+        let reg = Registry::load().unwrap();
+        let mut typing = hid(
+            0x0B05,
+            0x19B6,
+            0x0001,
+            0x0006,
+            0,
+            r"\\?\hid#vid_0b05&pid_19b6&mi_00&col01#8&1111aaaa&0&0000#{guid}",
+        );
+        typing.product = "ROG Keyboard".into();
+        let mut aura = hid(
+            0x0B05,
+            0x19B6,
+            0xFF31,
+            0x0079,
+            64,
+            r"\\?\hid#vid_0b05&pid_19b6&mi_02&col01#8&1111aaaa&0&0001#{guid}",
+        );
+        aura.product = "ROG Keyboard".into();
+        let out = discover_from(&[typing, aura], &reg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].info.key, "oem-asus-aura-0b05-19b6");
+        assert_eq!(out[0].info.name, "ROG Keyboard");
+        assert_eq!(out[0].info.kind, SurfaceKind::Keyboard);
+        assert_eq!(out[0].info.leds, 1);
+
+        // Two physically distinct units get disambiguated keys.
+        let aura_b = hid(
+            0x0B05,
+            0x19B6,
+            0xFF31,
+            0x0079,
+            64,
+            r"\\?\hid#vid_0b05&pid_19b6&mi_02&col01#8&2222bbbb&0&0001#{guid}",
+        );
+        let aura_a = hid(
+            0x0B05,
+            0x19B6,
+            0xFF31,
+            0x0079,
+            64,
+            r"\\?\hid#vid_0b05&pid_19b6&mi_02&col01#8&1111aaaa&0&0001#{guid}",
+        );
+        let dup_out = discover_from(&[aura_a, aura_b], &reg);
+        assert_eq!(dup_out.len(), 2);
+        assert_ne!(dup_out[0].info.key, dup_out[1].info.key);
+        assert_ne!(dup_out[0].info.key, "oem-asus-aura-0b05-19b6");
+    }
+
+    #[test]
+    fn oem_sink_dedups_frames_and_blackouts_on_drop_only_after_writing() {
+        use neuron::transport::Transport;
+
+        struct RecordingTransport {
+            features: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+        impl Transport for RecordingTransport {
+            fn set_feature(&self, buf: &[u8]) -> anyhow::Result<()> {
+                self.features.lock().unwrap().push(buf.to_vec());
+                Ok(())
+            }
+            fn get_feature(&self, _buf: &mut [u8]) -> anyhow::Result<usize> {
+                Ok(0)
+            }
+        }
+
+        // Unwritten sink emits nothing on drop.
+        let features_idle = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut sink = OemSink::new(
+                "ASUS Aura".into(),
+                0x0B05,
+                OemRgbFamily::AsusAura,
+                DevicePath::from_str_for_tests(r"\\?\hid#vid_0b05&pid_19b6#idle"),
+            );
+            sink.backend = Some(OemKeyboardRgbBackend::new(
+                Some("ASUS Aura".into()),
+                0x0B05,
+                OemRgbFamily::AsusAura,
+                Box::new(RecordingTransport { features: Arc::clone(&features_idle) }),
+            ));
+        }
+        assert!(features_idle.lock().unwrap().is_empty());
+
+        // Active sink dedups identical frames and restores/blackouts on drop.
+        let features = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut sink = OemSink::new(
+                "ASUS Aura".into(),
+                0x0B05,
+                OemRgbFamily::AsusAura,
+                DevicePath::from_str_for_tests(r"\\?\hid#vid_0b05&pid_19b6#active"),
+            );
+            sink.backend = Some(OemKeyboardRgbBackend::new(
+                Some("ASUS Aura".into()),
+                0x0B05,
+                OemRgbFamily::AsusAura,
+                Box::new(RecordingTransport { features: Arc::clone(&features) }),
+            ));
+            sink.write(&[Some(Rgb(10, 20, 30))]);
+            let after_first = features.lock().unwrap().len();
+            assert!(after_first > 0);
+            assert!(!sink.owed);
+            sink.write(&[Some(Rgb(10, 20, 30))]);
+            assert_eq!(features.lock().unwrap().len(), after_first, "static frame must dedup");
+        }
+        assert!(
+            features.lock().unwrap().len() >= 4,
+            "dropping an active OEM sink must emit blackout/commit reports"
+        );
     }
 }

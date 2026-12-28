@@ -69,7 +69,7 @@ pub fn game_mode(dev: &Device) -> Result<bool> {
 /// the reliable one while neuron holds the board in driver mode.
 pub fn set_game_mode(dev: &Device, on: bool) -> Result<()> {
     let state = u8::from(on);
-    dev.run_args("set_game_mode", &[0x00, 0x08, state])?;
+    dev.run_args_classed("set_game_mode", &[0x00, 0x08, state], crate::safety::WriteClass::HardwareConfig)?;
     // Read-back verify: a lighting/LED write can ACK yet not land, so we never trust the write —
     // the getter must echo the state we asked for, or this is a failure (not a silent success).
     let got = game_mode(dev)?;
@@ -158,7 +158,7 @@ pub fn set_dpi(dev: &Device, x: u16, y: u16, store: Store, cause: crate::dpi_ori
         0x00,
     ];
     let landed = (|| -> Result<()> {
-        dev.run_args("set_dpi", &args)?;
+        dev.run_args_classed("set_dpi", &args, crate::safety::WriteClass::HardwareConfig)?;
         // `dpi` is store-aware; select the same plane this SET addressed. This is the same
         // varstore argument used by the existing DPI reconcile read-back path.
         let reply = dev.run_args("dpi", &[store.byte()])?;
@@ -210,7 +210,7 @@ pub fn set_polling_hz(dev: &Device, hz: u32) -> Result<u32> {
         h if h >= 250 => 4,
         _ => 8,
     };
-    dev.run_args("set_polling", &[div])?;
+    dev.run_args_classed("set_polling", &[div], crate::safety::WriteClass::HardwareConfig)?;
     let expected = 1000 / u32::from(div);
     let got = polling_rate_hz(dev)?;
     if got != expected {

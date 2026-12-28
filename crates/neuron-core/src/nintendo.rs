@@ -1419,6 +1419,7 @@ impl SwitchControllerBackend {
 
     /// Run the 4-step USB `0x80` init handshake (for USB-connected Switch Pro / NSO controllers).
     pub fn usb_handshake(&self) -> Result<()> {
+        crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(VID_NINTENDO))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         for pkt in SWITCH_USB_HANDSHAKE_SEQ {
@@ -1428,6 +1429,7 @@ impl SwitchControllerBackend {
     }
 
     pub fn set_input_mode_full(&self) -> Result<()> {
+        crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(VID_NINTENDO))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         let pkt = build_switch_subcommand(
@@ -1440,6 +1442,12 @@ impl SwitchControllerBackend {
     }
 
     pub fn set_imu_enabled(&self, enabled: bool) -> Result<()> {
+        let class = if enabled {
+            crate::safety::WriteClass::HardwareConfig
+        } else {
+            crate::safety::WriteClass::BlackoutOrRelease
+        };
+        crate::safety::gate_write(class, Some(VID_NINTENDO))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         let pkt = build_switch_subcommand(
@@ -1452,6 +1460,12 @@ impl SwitchControllerBackend {
     }
 
     pub fn set_vibration_enabled(&self, enabled: bool) -> Result<()> {
+        let class = if enabled {
+            crate::safety::WriteClass::HardwareConfig
+        } else {
+            crate::safety::WriteClass::BlackoutOrRelease
+        };
+        crate::safety::gate_write(class, Some(VID_NINTENDO))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         let pkt = build_switch_subcommand(

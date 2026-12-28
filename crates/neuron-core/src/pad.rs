@@ -126,6 +126,7 @@ impl StandardPad {
 pub fn start_platform_sources() {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     STARTED.get_or_init(|| {
+        crate::sensa::register_wideband();
         #[cfg(windows)]
         {
             crate::hid_haptics::register();

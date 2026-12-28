@@ -2329,16 +2329,19 @@ export component LightingPanel inherits VerticalLayout {
                         }
                     }
                 }
-                if State.host-haptics-wideband : HorizontalLayout {
+                if State.host-haptics-available : HorizontalLayout {
                     spacing: 6px;
                     padding-left: 18px;
-                    for p[i] in ["balanced", "controlled", "dynamic"] : Button {
-                        text: p;
-                        primary: State.host-haptics-profile == i;
-                        enabled: !State.writes-paused && State.host-haptics-wideband;
-                        clicked => {
-                            State.host-haptics-profile = i;
-                            State.set-host-haptics-profile(i);
+                    if State.host-haptics-wideband : HorizontalLayout {
+                        spacing: 6px;
+                        for p[i] in ["balanced", "controlled", "dynamic"] : Button {
+                            text: p;
+                            primary: State.host-haptics-profile == i;
+                            enabled: !State.writes-paused && State.host-haptics-wideband;
+                            clicked => {
+                                State.host-haptics-profile = i;
+                                State.set-host-haptics-profile(i);
+                            }
                         }
                     }
                     Rectangle { horizontal-stretch: 1; }
@@ -2356,7 +2359,7 @@ export component LightingPanel inherits VerticalLayout {
                         step: 5;
                         wheel: false;
                         value: Math.round(State.host-haptics-intensity * 100);
-                        enabled: !State.writes-paused && State.host-haptics-wideband;
+                        enabled: !State.writes-paused && State.host-haptics-available;
                         changed(v) => {
                             State.host-haptics-intensity = v / 100.0;
                             State.set-host-haptics-intensity(v / 100.0);

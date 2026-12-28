@@ -7466,6 +7466,9 @@ fn reset_perf_sweep_state(st: &State, pending: bool) {
     st.set_lod_level(-1);
     st.set_lod_readout(placeholder.into());
     st.set_game_mode_on(false);
+    st.set_scroll_stage_active(-1);
+    st.set_scroll_stage_count(0);
+    st.set_snap_tap_enabled(false);
 }
 
 fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
@@ -7567,6 +7570,15 @@ fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
                 // FIRMWARE GAME MODE (the KEY GUARD's device-side sibling) — seed the toggle from the
                 // same sweep's device truth. `None` (a mouse / unreadable board) explicitly clears it.
                 st.set_game_mode_on(snap.game_mode.unwrap_or(false));
+                st.set_sel_can_hyperpoll(snap.hyperpoll_capable || pid_supports_hyperpoll(pid));
+                st.set_scroll_stage_count(i32::from(snap.scroll_stage_count.unwrap_or(0)));
+                st.set_scroll_stage_active(snap.scroll_stage.map_or(-1, i32::from));
+                if snap.snap_tap_capable {
+                    st.set_snap_tap_supported(true);
+                    st.set_snap_tap_enabled(snap.snap_tap_enabled.unwrap_or(false));
+                } else {
+                    st.set_snap_tap_enabled(false);
+                }
                 if resume_lighting && LIGHTING_READY.load(std::sync::atomic::Ordering::Acquire) {
                     load_lighting_into_state(&app, sh);
                     let _ = apply_current_lighting(&app, sh);
@@ -7933,6 +7945,24 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
     bind(app, shared, |app, sh| {
         let w = app.as_weak();
         let sh = sh.clone();
+        app.global::<State>().on_apply_scroll_stage(move |stage| {
+            let stage = stage.clamp(1, i32::from(u8::MAX)) as u8;
+            submit_perf_io(
+                &w,
+                &sh,
+                move |t| runtime::apply_scroll_stage_target(&t, stage),
+                |app, _sh, _t, (got, msg)| {
+                    if let Some(s) = got {
+                        app.global::<State>().set_scroll_stage_active(i32::from(s));
+                    }
+                    msg
+                },
+            );
+        });
+    });
+    bind(app, shared, |app, sh| {
+        let w = app.as_weak();
+        let sh = sh.clone();
         app.global::<State>().on_apply_scroll_stages(move |list| {
             if let Some(app) = w.upgrade() {
                 let st = app.global::<State>();
@@ -8048,9 +8078,8 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
                 );
             });
     });
-    // SNAP TAP (MECHANICAL ADVANTAGES) — perf-gated like the device writes. The UI passes the
-    // post-toggle state; the runtime fires the verify-gated + env-gated `set_snap_tap` (honest
-    // [gated] on a board that can't do it). Re-seed `snap-tap-enabled` from the device truth after.
+    // SNAP TAP (MECHANICAL ADVANTAGES) — verified via 0x02/0xA7 read-back and updated straight
+    // from hardware truth so toggling on and back off both reflect the real board state.
     bind(app, shared, |app, sh| {
         let w = app.as_weak();
         let sh = sh.clone();
@@ -8059,7 +8088,10 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
                 &w,
                 &sh,
                 move |t| runtime::apply_snap_tap_target(&t, enable),
-                |app, sh, _t, msg| {
+                |app, sh, _t, (verified, msg)| {
+                    if let Some(v) = verified {
+                        app.global::<State>().set_snap_tap_enabled(v);
+                    }
                     refresh_snap_tap(app, sh);
                     msg
                 },
@@ -13455,7 +13487,7 @@ pub fn refresh_host_status(app: &AppWindow) {
     st.set_host_chroma_setup_busy(s.chroma_setup_busy);
     st.set_host_chroma_roster(s.chroma_shm_roster.join(" · ").into());
 
-    st.set_host_wyvrn_live(chroma_on && s.chroma_native_serving && (s.wyvrn.active || (total_sec > 0 && present_sec == total_sec)));
+    st.set_host_wyvrn_live(chroma_on && s.chroma_native_serving && s.wyvrn_ready);
     st.set_host_wyvrn_label(if s.wyvrn.active {
         format!("WYVRN · {}", s.wyvrn.active_game).into()
     } else if broker_upgrade {
@@ -13474,11 +13506,13 @@ pub fn refresh_host_status(app: &AppWindow) {
             parts.push(format!("last: {}", s.wyvrn.last_event));
         }
         parts.join(" · ")
+    } else if broker_upgrade {
+        format!("broker has {present_sec}/{total_sec} sections — upgrade broker to enable the WYVRN event ring")
     } else if s.wyvrn.catalog_games > 0 {
         let overlay = if s.wyvrn.overlay_present { " · user overlay" } else { "" };
         format!("{} games indexed{overlay} · waiting for game events", s.wyvrn.catalog_games)
-    } else if broker_upgrade {
-        format!("broker has {present_sec}/{total_sec} sections — upgrade broker to enable the WYVRN event ring")
+    } else if s.wyvrn_ready {
+        "no WYVRN game catalogues found · add overlays in %APPDATA%\\neuron\\wyvrn".into()
     } else {
         String::new()
     };
@@ -13486,7 +13520,11 @@ pub fn refresh_host_status(app: &AppWindow) {
 
     let mut haptic_parts: Vec<String> = Vec::new();
     if !s.wyvrn.wideband_sinks.is_empty() {
-        let gate_note = if s.wyvrn.sensa_write_gated { " (gated: NEURON_SENSA_WRITE=1)" } else { "" };
+        let gate_note = if s.wyvrn.sensa_write_gated {
+            " (locked: unverified on hardware · opt in via NEURON_SENSA_WRITE=1)"
+        } else {
+            ""
+        };
         haptic_parts.push(format!("wideband: {}{gate_note}", s.wyvrn.wideband_sinks.join(", ")));
     }
     if !s.wyvrn.gamepad_sinks.is_empty() {
@@ -13627,43 +13665,15 @@ fn safety_notice_line() -> String {
     if !restrictions.is_empty() {
         parts.push(format!("policy: {}", restrictions.join(", ")));
     }
-    let env_on = |name: &str| {
-        std::env::var_os(name)
-            .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
-    };
     let mut gates: Vec<&'static str> = Vec::new();
     if neuron::writes::cooling_pad_fan_write_enabled() {
         gates.push("cooling pad fan");
     }
-    if env_on("NEURON_IDLE_WRITE") {
-        gates.push("idle");
-    }
-    if env_on("NEURON_INGAME_POLL_WRITE") {
-        gates.push("ingame poll");
-    }
-    if env_on("NEURON_SNAP_TAP_WRITE") {
-        gates.push("snap tap");
-    }
-    if std::env::var_os("NEURON_HYPERSCROLL_WRITE").is_some() {
-        gates.push("hyperscroll");
-    }
-    if env_on("NEURON_LOD_WRITE") {
-        gates.push("lod");
-    }
-    if env_on("NEURON_LOD_ASYNC_WRITE") {
-        gates.push("lod async");
-    }
-    if std::env::var("NEURON_HAPTICS_WRITE")
-        .ok()
-        .is_some_and(|v| matches!(v.trim(), "1") || v.trim().eq_ignore_ascii_case("true"))
-    {
-        gates.push("haptics");
-    }
     if neuron::sensa::sensa_writes_enabled() {
         gates.push("sensa");
     }
-    if neuron::oem_rgb::oem_experimental_writes_enabled() {
-        gates.push("oem rgb");
+    if neuron::safety::experimental_hardware_write_enabled() {
+        gates.push("hardware");
     }
     if !gates.is_empty() {
         parts.push(format!("experimental gates open: {}", gates.join(", ")));
@@ -14643,5 +14653,25 @@ mod param_visibility_tests {
         assert!(!is_visible("peaks", Some(3), None));
         assert!(!is_visible("focus", Some(2), Some(0)));
         assert!(is_visible("focus", Some(0), Some(4)));
+    }
+
+    #[test]
+    fn safety_notice_surfaces_experimental_hardware_write_gate() {
+        const KEY: &str = neuron::safety::EXPERIMENTAL_HARDWARE_WRITE_ENV;
+        let saved = std::env::var_os(KEY);
+        struct Reset(Option<std::ffi::OsString>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var(KEY, v),
+                    None => std::env::remove_var(KEY),
+                }
+            }
+        }
+        let _reset = Reset(saved);
+        std::env::remove_var(KEY);
+        assert!(!safety_notice_line().contains("hardware"));
+        std::env::set_var(KEY, "1");
+        assert!(safety_notice_line().contains("hardware"));
     }
 }

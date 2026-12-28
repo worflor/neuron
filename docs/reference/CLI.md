@@ -304,7 +304,7 @@ device write is verified by read-back.
 
 ### fan
 
-`fan [--rpm 500..=3200 | --off] [--pid PID]`: Razer Laptop Cooling Pad (`1532:0F43`) fan speed in 50 RPM steps, or release back to firmware with lighting left on. No flag prints range and gate state. Writes require `NEURON_COOLING_PAD_FAN_WRITE=1` until verified on hardware; the pad has no tachometer.
+`fan [--rpm 500..=3200 | --off] [--pid PID]`: Razer Laptop Cooling Pad (`1532:0F43`) requested fan speed in 50 RPM steps, or off/release command with lighting left on (unverified on hardware whether firmware stops the blades or resumes auto control). No flag prints range and gate state. Writes require `NEURON_COOLING_PAD_FAN_WRITE=1` until verified on hardware; the pad has no tachometer.
 
 ### badge
 
@@ -352,6 +352,8 @@ neuron universal protocols [--json]
 neuron universal midi [--json]
 neuron universal watch [--opentrack-port 4242] [--duration-secs 0]
 neuron universal capture [--vid HEX] [--pid HEX] [--json]
+neuron universal forensics [--json]
+neuron universal light [--vid HEX] [--pid HEX] (--hex RRGGBB | --off) [--json]
 neuron universal pair-wiimote [--guest]
 neuron universal pair-ds3 <HOST_MAC>
 ```
@@ -363,7 +365,10 @@ Bolt/Unifying/Lightspeed receiver slots. `protocols` prints all 79 built-in prot
 maturity labels. `midi` enumerates OS-native MIDI ports (ALSA rawmidi on Linux, WinMM on Windows).
 `watch` listens for loopback OpenTrack UDP and OS-native MIDI input. `capture` emits a zero-PII
 read-only JSON hardware fixture (hashed serial/MAC, report lengths, descriptor/`HidP_*` map
-summary, hints). `pair-wiimote` and `pair-ds3` are explicit pairing writes.
+summary, hints). `forensics` reads SMBIOS Type 0/1/2 board identity and cross-bus USB/I2C HID RGB
+classifications without writing. `light` pushes a volatile RAM-only RGB colour (or `--off`
+blackout/restore) to matching OEM RGB controllers under `writes_paused()` and `WorkplacePolicy`.
+`pair-wiimote` and `pair-ds3` are explicit pairing writes.
 
 ### update
 
@@ -452,7 +457,7 @@ Not reachable from the CLI, and why:
 
 | GUI | why |
 |---|---|
-| Scroll stage table, in-game polling split, Snap Tap | the writes are behind `hyperscroll-write`, `ingame-poll-write`, `snap-tap-write` until confirmed on hardware; the CLI does not enable them. Profile fields for them can still be authored |
+| Scroll stage table, in-game polling split, Snap Tap | active scroll-stage selection uses `scroll` (`0x15/0x00`); the old `0x0B/0x02` stage table is unsupported. in-game polling and Snap Tap profile fields can be authored and applied automatically when the device supports them |
 | Live lighting preview, brush painting, stroke previews | interactive by nature (`cast run`, `radial pick`, `lighting run` are the terminal equivalents) |
 | Teleport/whiteboard "try now", overlay instruments | drawn by the resident app; bind them (`--action teleport`) |
 | Chroma lab names, hides, scenes | persisted by the app in `chroma/<exe>.toml` and edited from the live Chroma lab; binds to lab effects still work from the CLI (`--trigger game-light:APP/EFFECT`) |

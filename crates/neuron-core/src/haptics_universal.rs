@@ -74,6 +74,7 @@ impl HapticsCommand {
 #[derive(Debug, Clone)]
 pub struct SimpleHapticsController {
     pub name: Option<String>,
+    pub vid: Option<u16>,
     pub report_id: u8,
     pub has_intensity: bool,
     pub has_repeat_group: bool,
@@ -130,6 +131,7 @@ impl SimpleHapticsController {
             };
             return Some(Self {
                 name,
+                vid: None,
                 report_id,
                 has_intensity: intensity.is_some(),
                 has_repeat_group: repeat.is_some(),
@@ -140,6 +142,13 @@ impl SimpleHapticsController {
             });
         }
         None
+    }
+
+    /// Attach the USB/BLE vendor ID so [`crate::safety::gate_write`] honors enterprise VID allowlists.
+    #[must_use]
+    pub const fn with_vid(mut self, vid: Option<u16>) -> Self {
+        self.vid = vid;
+        self
     }
 
     /// Encode a [`HapticsCommand`] into its exact wire Output report bytes using the pre-resolved
@@ -184,8 +193,8 @@ impl SimpleHapticsController {
 
     /// Send a manual haptic feedback trigger over `t`.
     ///
-    /// Triggering waveforms (`waveform_ordinal != ORDINAL_STOP`) requires `NEURON_HAPTICS_WRITE=1`
-    /// and passes [`crate::safety::gate_write`]; `stop` uses `WriteClass::BlackoutOrRelease`.
+    /// Triggering waveforms uses `WriteClass::HardwareConfig` and `stop` uses
+    /// `WriteClass::BlackoutOrRelease`, both checked against `safety::gate_write` with `self.vid`.
     pub fn send_trigger(&self, t: &dyn Transport, cmd: HapticsCommand) -> Result<()> {
         let is_stop = cmd.waveform_ordinal == ORDINAL_STOP;
         let class = if is_stop {
@@ -193,14 +202,7 @@ impl SimpleHapticsController {
         } else {
             crate::safety::WriteClass::HardwareConfig
         };
-        crate::safety::gate_write(class, None)?;
-        if !is_stop {
-            let enabled = std::env::var_os("NEURON_HAPTICS_WRITE")
-                .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
-            if !enabled {
-                bail!("experimental HID haptics trigger is gated: set NEURON_HAPTICS_WRITE=1 to opt in");
-            }
-        }
+        crate::safety::gate_write(class, self.vid)?;
         let Some(report) = self.encode_trigger(cmd) else {
             bail!("failed to encode HUTRR 63 ManualTrigger output report");
         };

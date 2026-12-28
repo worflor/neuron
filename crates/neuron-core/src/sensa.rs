@@ -430,6 +430,243 @@ where
             allow_unchecked_for_test: true,
         }
     }
+
+    /// Emit `OFF` only if this sink previously drove the actuator or owes a disable.
+    fn disable_if_active(&self) {
+        let needs_off = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.active || guard.needs_disable
+        };
+        if needs_off {
+            let _ = crate::haptics::WidebandSink::set_wideband(
+                self,
+                &self.device_key,
+                crate::haptics::WidebandHaptic::OFF,
+            );
+        }
+    }
+}
+
+/// Match an enumerated HID collection for the Kraken V4 Pro wideband haptics pipe.
+#[must_use]
+pub fn match_kraken_link(info: &crate::transport::HidDeviceInfo) -> Option<KrakenLink> {
+    if info.vid != RAZER_VID || usize::from(info.output_len) < KRAKEN_REPORT_LEN {
+        return None;
+    }
+    let iface = info.interface();
+    match info.pid {
+        KRAKEN_V4_PRO_HUB_PID
+            if iface == Some(4) || (iface.is_none() && info.usage_page >= 0xFF00) =>
+        {
+            Some(KrakenLink::WirelessHub)
+        }
+        KRAKEN_V4_PRO_WIRED_PID
+            if iface == Some(5) || (iface.is_none() && info.usage_page >= 0xFF00) =>
+        {
+            Some(KrakenLink::WiredUsb)
+        }
+        _ => None,
+    }
+}
+
+type KrakenTargetEntry = (crate::transport::DevicePath, String, KrakenLink);
+type KrakenTargetCache = (Vec<KrakenTargetEntry>, std::time::Instant, u64);
+type KrakenWriterFn = Box<dyn Fn(&[u8; KRAKEN_REPORT_LEN]) -> bool + Send + Sync>;
+
+struct KrakenLiveHandle {
+    sink: KrakenV4ProSink<KrakenWriterFn>,
+}
+
+impl Drop for KrakenLiveHandle {
+    fn drop(&mut self) {
+        self.sink.disable_if_active();
+    }
+}
+
+type KrakenOpenMap =
+    std::collections::HashMap<String, (u64, std::sync::Arc<KrakenLiveHandle>)>;
+type KrakenThreadTxMap =
+    std::collections::HashMap<String, (u64, Box<dyn crate::transport::Transport>)>;
+
+static KRAKEN_DEVICE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static KRAKEN_TARGETS: std::sync::Mutex<Option<KrakenTargetCache>> = std::sync::Mutex::new(None);
+static KRAKEN_OPEN: std::sync::Mutex<Option<KrakenOpenMap>> = std::sync::Mutex::new(None);
+const KRAKEN_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+thread_local! {
+    /// Per-thread open `Transport` handles (`dyn Transport` is `!Send`), keyed by lowercased path.
+    static KRAKEN_TX: std::cell::RefCell<KrakenThreadTxMap> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn write_kraken_report(
+    norm: &str,
+    epoch: u64,
+    path: &crate::transport::DevicePath,
+    pkt: &[u8; KRAKEN_REPORT_LEN],
+) -> bool {
+    KRAKEN_TX.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if map.get(norm).is_some_and(|(opened_epoch, _)| *opened_epoch != epoch) {
+            map.remove(norm);
+        }
+        if KRAKEN_DEVICE_EPOCH.load(std::sync::atomic::Ordering::Acquire) != epoch {
+            return false;
+        }
+        if !map.contains_key(norm) {
+            let Ok(tx) = crate::transport::open_path(path) else {
+                return false;
+            };
+            map.insert(norm.to_string(), (epoch, tx));
+        }
+        let ok = map
+            .get(norm)
+            .is_some_and(|(_, tx)| tx.write_output(pkt).is_ok());
+        if !ok {
+            map.remove(norm);
+        }
+        ok
+    })
+}
+
+/// Invalidate cached Kraken V4 Pro targets and drop open handles after a HID topology change.
+pub fn hid_topology_changed() {
+    KRAKEN_DEVICE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    *KRAKEN_TARGETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    let drained: Vec<_> = KRAKEN_OPEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+        .map(|m| m.drain().map(|(_, (_, h))| h).collect())
+        .unwrap_or_default();
+    drop(drained);
+    KRAKEN_TX.with(|cell| cell.borrow_mut().clear());
+}
+
+fn kraken_targets() -> Vec<KrakenTargetEntry> {
+    let epoch = KRAKEN_DEVICE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    if let Some((entries, at, cached_epoch)) = KRAKEN_TARGETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        if *cached_epoch == epoch && (!entries.is_empty() || at.elapsed() < KRAKEN_CACHE_TTL) {
+            return entries.clone();
+        }
+    }
+    let found = crate::transport::enumerate()
+        .map(|infos| {
+            infos
+                .into_iter()
+                .filter_map(|info| {
+                    let link = match_kraken_link(&info)?;
+                    let key = info.path.as_os_str().to_string_lossy().into_owned();
+                    Some((info.path, key, link))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if KRAKEN_DEVICE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch {
+        *KRAKEN_TARGETS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((found.clone(), std::time::Instant::now(), epoch));
+    }
+    found
+}
+
+fn kraken_handle_for(device: &str) -> Option<std::sync::Arc<KrakenLiveHandle>> {
+    let norm = device.to_ascii_lowercase();
+    let epoch = KRAKEN_DEVICE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let mut stale = None;
+    {
+        let mut open = KRAKEN_OPEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let map = open.get_or_insert_with(std::collections::HashMap::new);
+        if let Some((opened_epoch, handle)) = map.get(&norm) {
+            if *opened_epoch == epoch {
+                return Some(std::sync::Arc::clone(handle));
+            }
+            stale = map.remove(&norm).map(|(_, h)| h);
+        }
+    }
+    drop(stale);
+
+    let (path, key, link) = kraken_targets()
+        .into_iter()
+        .find(|(_, k, _)| k.eq_ignore_ascii_case(device))?;
+    if KRAKEN_DEVICE_EPOCH.load(std::sync::atomic::Ordering::Acquire) != epoch {
+        return None;
+    }
+    let norm_for_writer = norm.clone();
+    let writer: KrakenWriterFn =
+        Box::new(move |pkt| write_kraken_report(&norm_for_writer, epoch, &path, pkt));
+    let handle = std::sync::Arc::new(KrakenLiveHandle {
+        sink: KrakenV4ProSink::new(key, link, writer),
+    });
+    if KRAKEN_DEVICE_EPOCH.load(std::sync::atomic::Ordering::Acquire) != epoch {
+        return None;
+    }
+    let mut open = KRAKEN_OPEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let map = open.get_or_insert_with(std::collections::HashMap::new);
+    Some(
+        map.entry(norm)
+            .or_insert_with(|| (epoch, handle))
+            .1
+            .clone(),
+    )
+}
+
+struct KrakenV4ProWideband;
+
+impl crate::haptics::WidebandSink for KrakenV4ProWideband {
+    fn owns_wideband(&self, device: &str) -> bool {
+        kraken_targets()
+            .iter()
+            .any(|(_, k, _)| k.eq_ignore_ascii_case(device))
+    }
+
+    fn set_wideband(&self, device: &str, sample: crate::haptics::WidebandHaptic) -> bool {
+        if !sensa_writes_enabled() {
+            // Only consult an already-open handle so a mid-session gate flip can still emit OFF,
+            // without opening the headset HID pipe while the gate is closed.
+            let norm = device.to_ascii_lowercase();
+            let existing = KRAKEN_OPEN
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .and_then(|m| m.get(&norm))
+                .map(|(_, h)| std::sync::Arc::clone(h));
+            return existing.is_some_and(|h| h.sink.set_wideband(device, sample));
+        }
+        let Some(handle) = kraken_handle_for(device) else {
+            return false;
+        };
+        handle.sink.set_wideband(device, sample)
+    }
+
+    fn wideband_devices(&self) -> Vec<String> {
+        kraken_targets().into_iter().map(|(_, k, _)| k).collect()
+    }
+}
+
+/// Register the live Kraken V4 Pro wideband Sensa backend with [`crate::haptics`] (idempotent).
+///
+/// Writes remain gated by `NEURON_SENSA_WRITE=1` and `safety::gate_write` inside
+/// [`KrakenV4ProSink::set_wideband`] until verified on physical hardware.
+pub fn register_wideband() {
+    static REGISTERED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    REGISTERED.get_or_init(|| {
+        crate::haptics::register_wideband(Box::new(KrakenV4ProWideband));
+    });
 }
 
 impl<W> crate::haptics::WidebandSink for KrakenV4ProSink<W>
@@ -806,6 +1043,46 @@ mod tests {
             calls.load(Ordering::Relaxed) - before,
             2,
             "partial ON write failure must schedule disable retry on next OFF"
+        );
+    }
+
+    #[test]
+    fn match_kraken_link_filters_pid_interface_and_report_len() {
+        let mk = |vid, pid, usage_page, output_len, path: &str| crate::transport::HidDeviceInfo {
+            vid,
+            pid,
+            usage_page,
+            usage: 0x01,
+            feature_len: 0,
+            input_len: 0,
+            output_len,
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
+            path: crate::transport::DevicePath::from_str_for_tests(path),
+            product: String::new(),
+        };
+        assert_eq!(
+            match_kraken_link(&mk(0x1532, 0x0568, 0xFF00, 64, r"\\?\hid#vid_1532&pid_0568&mi_04#a#{g}")),
+            Some(KrakenLink::WirelessHub)
+        );
+        assert_eq!(
+            match_kraken_link(&mk(0x1532, 0x0568, 0xFF00, 64, r"\\?\hid#vid_1532&pid_0568&mi_03#a#{g}")),
+            None,
+            "wrong interface must not match hub haptics"
+        );
+        assert_eq!(
+            match_kraken_link(&mk(0x1532, 0x0567, 0xFF00, 64, "/sys/devices/pci/1-2/1-2:1.5/0003:1532:0567.0001/hidraw/hidraw0")),
+            Some(KrakenLink::WiredUsb)
+        );
+        assert_eq!(
+            match_kraken_link(&mk(0x1532, 0x0567, 0xFF00, 32, r"\\?\hid#vid_1532&pid_0567&mi_05#a#{g}")),
+            None,
+            "short output report must not match"
+        );
+        assert_eq!(
+            match_kraken_link(&mk(0x1532, 0x0568, 0x000C, 64, r"\\?\hid#vid_1532&pid_0568#a#{g}")),
+            None,
+            "consumer page without interface must not match"
         );
     }
 }

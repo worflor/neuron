@@ -28,28 +28,21 @@ name = "neuron"
 path = "src/lib.rs"
 
 [features]
-# Compile-time gate for the HyperScroll (class 0x0B) stage write in writes.rs. Byte layout is
-# a structural reconstruction, not yet confirmed on hardware, so off by default. Enable with
-# `--features hyperscroll-write` once verified on the Naga (or `NEURON_HYPERSCROLL_WRITE` at
-# runtime, to probe without a rebuild).
+# Legacy no-op feature retained for backwards compatibility with older build commands.
+# The superseded class 0x0B/0x02 scroll-stage table write now returns unsupported (0x15/0x00 is active).
 hyperscroll-write = []
 # Enables the failpoint registry (src/failpoint.rs) in non-test builds, e.g. a chaos/soak
 # binary that wants fault injection against release-shaped code. `cargo test` gets the registry
 # via cfg(test) without this; release builds without it compile every failpoint to nothing.
 failpoints = []
-# Compile-time gate for the LED idle/power-timeout write (0x07/0x03, writes.rs::set_idle_secs).
-# Both directions are hardware-confirmed on the Naga V2 Pro, so the app + CLI enable this
-# feature. Stays a feature (not unconditional) so a bare library build defaults to no device
-# writes; `NEURON_IDLE_WRITE` is the runtime escape hatch.
+# Legacy no-op feature retained for backwards compatibility. LED idle/power-timeout writes
+# (0x07/0x03) are hardware-confirmed and always run under safety::gate_write + 0x07/0x83 verify.
 idle-power-write = []
-# Compile-time gate for the in-game (wired/dongle) polling-rate write (0x00/0x06,
-# writes.rs::set_in_game_polling). Derived from the proven single-rate setter; off until the
-# dual-rate round-trip is hardware-verified (or `NEURON_INGAME_POLL_WRITE` at runtime).
+# Legacy no-op feature retained for backwards compatibility. Extended HyperPolling (0x00/0x40)
+# runs automatically when 0x00/0xC0 confirms support, under safety::gate_write + read-back verify.
 ingame-poll-write = []
-# Compile-time gate for the Snap Tap (SOCD) write (0x02/0x27, writes.rs::set_snap_tap). A
-# Synapse-4-era keyboard feature; layout from OpenRazer #2754, has a getter (0xA7) for verify,
-# off by default (this BlackWidow Chroma V2 can't do it). Enable once confirmed on a supporting
-# board (or `NEURON_SNAP_TAP_WRITE` at runtime).
+# Legacy no-op feature retained for backwards compatibility. Snap Tap (0x02/0x27) runs
+# automatically under safety::gate_write + 0x02/0xA7 read-back verification.
 snap-tap-write = []
 # Exposes the phantom-device harness (src/transport/mock.rs) and the `Backend` install hook to
 # other crates' tests; neuron-core's own unit tests get both via cfg(test) without this. Without

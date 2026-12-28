@@ -1434,23 +1434,7 @@ fn hutrr63_simple_haptics_controller_discovers_encodes_and_stops_without_vid_pid
     assert_eq!(desc.dialect, "hid-haptics");
     assert!(desc.capabilities.contains(&"haptics-repeat"));
 
-    struct EnvReset(&'static str, Option<std::ffi::OsString>);
-    impl Drop for EnvReset {
-        fn drop(&mut self) {
-            match self.1.take() {
-                Some(v) => std::env::set_var(self.0, v),
-                None => std::env::remove_var(self.0),
-            }
-        }
-    }
-    let _reset = EnvReset("NEURON_HAPTICS_WRITE", std::env::var_os("NEURON_HAPTICS_WRITE"));
-    std::env::remove_var("NEURON_HAPTICS_WRITE");
     let rec = RecordingTransport(Mutex::new(Vec::new()));
-    assert!(
-        ctrl.send_trigger(&rec, HapticsCommand::one_shot(3, 50)).is_err(),
-        "non-stop HUTRR 63 trigger must be gated without NEURON_HAPTICS_WRITE"
-    );
-    std::env::set_var("NEURON_HAPTICS_WRITE", "1");
     ctrl.send_trigger(
         &rec,
         HapticsCommand {
@@ -1461,14 +1445,37 @@ fn hutrr63_simple_haptics_controller_discovers_encodes_and_stops_without_vid_pid
             cutoff_ms: 500,
         },
     )
-    .expect("send_trigger");
-    std::env::remove_var("NEURON_HAPTICS_WRITE");
-    ctrl.stop(&rec).expect("stop remains allowed when gate is unset");
+    .expect("descriptor-bounded HUTRR 63 trigger runs automatically");
+    ctrl.stop(&rec).expect("stop remains allowed");
+
+    // Enterprise VID allowlist still blocks unallowlisted controllers when vid is attached.
+    static POLICY_LOCK: Mutex<()> = Mutex::new(());
+    let _gate = POLICY_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    struct PolicyReset(neuron::ambient_workplace::WorkplacePolicy);
+    impl Drop for PolicyReset {
+        fn drop(&mut self) {
+            neuron::ambient_workplace::set_active_workplace_policy(self.0.clone());
+        }
+    }
+    let prev = neuron::ambient_workplace::active_workplace_policy_arc();
+    let mut allow_only = (*prev).clone();
+    allow_only.vid_policy = neuron::ambient_workplace::VidPolicy::AllowList(vec![0x1532]);
+    let _pol = PolicyReset((*prev).clone());
+    neuron::ambient_workplace::set_active_workplace_policy(allow_only);
+    let tagged = ctrl.clone().with_vid(Some(0x1234));
+    assert!(tagged.send_trigger(&rec, HapticsCommand::one_shot(3, 50)).is_err());
+    let allowed = ctrl.with_vid(Some(0x1532));
+    allowed
+        .send_trigger(&rec, HapticsCommand::one_shot(3, 50))
+        .expect("allowlisted VID passes gate_write");
 
     let frames = rec.0.lock().unwrap().clone();
-    assert_eq!(frames.len(), 2);
+    assert_eq!(frames.len(), 3);
     assert_eq!(frames[0], vec![0x04, 0x03, 0x00, 100, 1, 40, 0, 0xF4, 0x01]);
     assert_eq!(frames[1], vec![0x04, 0x02, 0x00, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(frames[2], vec![0x04, 0x03, 0x00, 50, 0, 0, 0, 0, 0]);
 }
 
 #[test]

@@ -883,11 +883,15 @@ pub fn reconnect_openrgb_client() {
 
 fn connect_orgb_client(s: &mut HostState) {
     let addr = crate::prefs::host_openrgb_client_addr();
+    let blocked = Arc::new(|| {
+        neuron::writes::writes_paused()
+            || !neuron::ambient_workplace::active_workplace_policy_arc().allow_lighting
+    });
     match OrgbClientConn::start_with_options(
         &addr,
         s.orgb_self_slot.clone(),
         s.handle.clone(),
-        Arc::new(neuron::writes::writes_paused),
+        blocked,
     ) {
         Ok(conn) => s.orgb_client = Some(conn),
         Err(err) => eprintln!("neuron-host: OpenRGB client failed to start: {err}"),
@@ -1352,10 +1356,17 @@ impl WyvrnPump {
                             stiffness_r: body.right.stiffness,
                         };
                         let mapped = pad_gamut.map(intent, neuron::haptics::TactileProfile::QuadTriggerGamepad, now_secs);
-                        let silent = mapped.rumble.low <= 0.005
-                            && mapped.rumble.high <= 0.005
-                            && mapped.rumble.left_trigger <= 0.005
-                            && mapped.rumble.right_trigger <= 0.005;
+                        let gain = haptics_intensity();
+                        let scaled = neuron::haptics::Rumble {
+                            low: (mapped.rumble.low * gain).clamp(0.0, 1.0),
+                            high: (mapped.rumble.high * gain).clamp(0.0, 1.0),
+                            left_trigger: (mapped.rumble.left_trigger * gain).clamp(0.0, 1.0),
+                            right_trigger: (mapped.rumble.right_trigger * gain).clamp(0.0, 1.0),
+                        };
+                        let silent = scaled.low <= 0.005
+                            && scaled.high <= 0.005
+                            && scaled.left_trigger <= 0.005
+                            && scaled.right_trigger <= 0.005;
                         if !silent || !active_pads.is_empty() {
                             if silent {
                                 pad_gamut.reset();
@@ -1364,7 +1375,7 @@ impl WyvrnPump {
                                 }
                             } else {
                                 for pad in &pads {
-                                    let _ = neuron::haptics::set(pad, mapped.rumble);
+                                    let _ = neuron::haptics::set(pad, scaled);
                                     active_pads.insert(pad.clone());
                                 }
                             }
@@ -2124,11 +2135,11 @@ pub fn test_haptics_pulse() -> String {
         }
     }
     if !fired.is_empty() && sensa_gated {
-        format!("pulsed {} · Sensa headset gated (set NEURON_SENSA_WRITE=1)", fired.join(" + "))
+        format!("pulsed {} · Sensa headset actuators locked (unverified on hardware; opt in via NEURON_SENSA_WRITE=1)", fired.join(" + "))
     } else if !fired.is_empty() {
         format!("pulsed {}", fired.join(" + "))
     } else {
-        "Sensa headset detected · set NEURON_SENSA_WRITE=1 to enable writes".into()
+        "Sensa headset actuators locked (unverified on hardware) · opt in via NEURON_SENSA_WRITE=1".into()
     }
 }
 
@@ -2908,11 +2919,16 @@ pub fn heartbeat() {
     #[cfg(windows)]
     if shm_lifecycle.is_some()
         && crate::prefs::host_chroma()
-        && s.chroma_shm.is_none()
+        && (s.chroma_shm.is_none()
+            || s.chroma_shm.as_ref().is_some_and(|shm| shm.wyvrn.is_none()))
         && now >= s.chroma_native_retry_at
     {
         s.chroma_native_retry_at = now + Duration::from_secs(5);
         if neuron_host::adapters::chroma_shm::server::seeded_sections_present() {
+            // Drop any older 14-slot server before re-creating with all 15 WYVRN sections mapped.
+            if let Some(old) = s.chroma_shm.take() {
+                drop(old);
+            }
             let mut h = s.handle.clone();
             let (shm, err) = spawn_chroma_shm(
                 &s.bridge, &mut h, Arc::clone(&s.chroma_policy), false,

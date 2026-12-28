@@ -221,7 +221,7 @@ const CAPABILITY_MATRIX: &[CapabilityEvidenceRow] = &[
     CapabilityEvidenceRow { protocol: "ddcci", tier: EvidenceTier::BackendRouted, router_hint: false, live_backend: true, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "semantic_display", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "ambient_lan_rgb", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
-    CapabilityEvidenceRow { protocol: "oem_rgb", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: false, input_bridge: false, cli_wired: false },
+    CapabilityEvidenceRow { protocol: "oem_rgb", tier: EvidenceTier::BackendRouted, router_hint: true, live_backend: true, lighting_sink: true, input_bridge: false, cli_wired: true },
     CapabilityEvidenceRow { protocol: "fringe_corp_input", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "sim_telemetry", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },
     CapabilityEvidenceRow { protocol: "visca", tier: EvidenceTier::CodecLibrary, router_hint: false, live_backend: false, lighting_sink: false, input_bridge: false, cli_wired: false },

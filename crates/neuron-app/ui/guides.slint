@@ -319,7 +319,8 @@ export global GuideContent {
                             head: "Chroma & WYVRN games",
                             blocks: [
                                 { code: false, text: "Neuron can serve both the native Windows shared-memory Chroma face and the REST endpoint on 127.0.0.1:54235. When a game paints, it sits as a layer above your lighting and releases when the game closes." },
-                                { code: false, text: "If the status line says \"update broker for wyvrn\", the installed Chroma broker still exposes the older 14-slot layout without the 15th WYVRN event ring. Running the installer/update replaces it with the 15-slot broker." },
+                                { code: false, text: "If the status line says \"update broker for wyvrn\", the installed Chroma broker still exposes the older 14-slot layout without the 15th WYVRN event ring. Running the installer/update (or clicking upgrade broker) replaces it with the 15-slot broker, and Neuron switches over automatically." },
+                                { code: false, text: "WYVRN reads locally installed Razer haptic catalogues when present. Without Razer software, place game catalogues under %APPDATA%\\neuron\\wyvrn." },
                             ],
                         },
                         {
@@ -361,7 +362,7 @@ export global GuideContent {
                         {
                             head: "Experimental write gates",
                             blocks: [
-                                { code: false, text: "Commands not yet confirmed on real hardware stay locked behind opt-in environment flags such as NEURON_COOLING_PAD_FAN_WRITE, NEURON_EXPERIMENTAL_OEM_WRITE, NEURON_HAPTICS_WRITE, NEURON_SENSA_WRITE, NEURON_LOD_WRITE, NEURON_LOD_ASYNC_WRITE, NEURON_HYPERSCROLL_WRITE, NEURON_IDLE_WRITE, NEURON_INGAME_POLL_WRITE, and NEURON_SNAP_TAP_WRITE." },
+                                { code: false, text: "Writes that can switch external loads, commit persistent flash, control unverified cooling fans without tachometer feedback, or drive unverified in-headset actuators stay locked behind opt-in environment flags: NEURON_EXPERIMENTAL_HARDWARE_WRITE, NEURON_COOLING_PAD_FAN_WRITE, and NEURON_SENSA_WRITE." },
                             ],
                         },
                     ],

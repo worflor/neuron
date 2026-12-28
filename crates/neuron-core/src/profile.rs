@@ -661,22 +661,25 @@ impl Profile {
         // --- Polling: in-game (wired/dongle) split first if present, else plain single rate. ---
         if !keep_going() { return r; }
         if let Some((wired, dongle)) = self.in_game_polling {
-            if writes::ingame_poll_write_enabled() {
-                match devices.with_command("set_polling", |d| {
-                    writes::set_in_game_polling(d, wired, dongle)
-                }) {
-                    Ok(()) => r
-                        .applied
-                        .push(format!("in-game polling {wired}/{dongle} Hz")),
-                    Err(e) => r
-                        .gated
-                        .push(format!("in-game polling {wired}/{dongle} Hz: {e}")),
-                }
+            let res = if wired <= 1000 {
+                devices.with_command("set_polling", |d| {
+                    crate::capability::set_polling_hz(d, wired).map(|_| ())
+                })
             } else {
-                r.gated.push(format!(
-                    "in-game polling {wired}/{dongle} Hz: {}",
-                    writes::ingame_poll_write_disabled_message()
-                ));
+                devices.with_command("set_polling", |d| {
+                    if crate::capability::polling_rate_hz_hires(d).is_none() {
+                        anyhow::bail!("device does not report extended HyperPolling (>1000 Hz) support");
+                    }
+                    writes::set_in_game_polling(d, wired, dongle)
+                })
+            };
+            match res {
+                Ok(()) => r
+                    .applied
+                    .push(format!("in-game polling {wired}/{dongle} Hz")),
+                Err(e) => r
+                    .gated
+                    .push(format!("in-game polling {wired}/{dongle} Hz: {e}")),
             }
         } else if let Some(hz) = self.polling_hz {
             match devices.with_writable("set_polling", |d| cap::set_polling_hz(d, hz)) {
@@ -720,16 +723,9 @@ impl Profile {
             // key off that command. In practice this means idle-off only targets a device with the
             // power/battery class (the Naga mouse) — NOT a lit-but-batteryless keyboard (the
             // BlackWidow has no battery_level command), which is the correct scope for a sleep timer.
-            if writes::idle_write_enabled() {
-                match devices.with_command("battery_level", |d| writes::set_idle_secs(d, secs)) {
-                    Ok(()) => r.applied.push(format!("idle-off {secs}s")),
-                    Err(e) => r.gated.push(format!("idle-off {secs}s: {e}")),
-                }
-            } else {
-                r.gated.push(format!(
-                    "idle-off {secs}s: {}",
-                    writes::idle_write_disabled_message()
-                ));
+            match devices.with_command("battery_level", |d| writes::set_idle_secs(d, secs)) {
+                Ok(()) => r.applied.push(format!("idle-off {secs}s")),
+                Err(e) => r.gated.push(format!("idle-off {secs}s: {e}")),
             }
         }
 

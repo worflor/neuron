@@ -41,9 +41,8 @@
 //! OpenRazer-confirmed `razer_chroma_misc_set_dpi_stages`, PR #1138). It is implemented with the
 //! exact read layout (0x04/0x86) inverted and is additionally **verify-gated**: it refuses to claim
 //! success unless the read-back against 0x04/0x86 matches. No env gate — the internal read-back is
-//! the safety net. `set_scroll_stages` (class 0x0B `HyperScroll`) is the least-proven path and is behind the
-//! `hyperscroll-write` feature flag — the byte layout is the best structural reconstruction from
-//! the decoded `ScrollWheelStages` export and MUST be confirmed on hardware before trusting it.
+//! the safety net. Active scroll-stage selection uses the wire-confirmed class `0x15/0x00` opcode;
+//! the older class `0x0B/0x02` table reconstruction was wrong and refuses to write.
 
 use crate::action::Action;
 use crate::capability::Store;
@@ -799,20 +798,9 @@ pub fn reconcile_volatile_with_persisted(d: &Device) -> Result<Vec<String>> {
 // cause recorded when the write happened, not from the announced value.
 
 // ---------------------------------------------------------------------------------------------
-// 2. SCROLL STAGES — HyperScroll (class 0x0B). Least-proven path: feature-gated.
+// 2. SCROLL STAGES — real active-stage opcode is class 0x15/0x00 below.
+//    The old class 0x0B/0x02 table reconstruction was superseded by the USBPcap capture.
 // ---------------------------------------------------------------------------------------------
-
-/// `HyperScroll` class. The user has two scroll modes (tactile/free-spin) the wheel cycles. The READ
-/// of `ScrollWheelStages` decoded as a small table; the SET layout below is the structural
-/// reconstruction and is the LEAST certain write in this module — hence it is gated behind an
-/// explicit runtime opt-in (the `NEURON_HYPERSCROLL_WRITE` env flag) plus the hardware-verify note.
-/// (A Cargo feature would be cleaner, but `neuron-core/Cargo.toml` is frozen for subsystem agents;
-/// the env gate keeps the unverified write off by default without touching a manifest. See the
-/// return-report: Integration should promote this to a `hyperscroll-write` Cargo feature.)
-const CLASS_HYPERSCROLL: u8 = 0x0B;
-const ID_SCROLL_STAGES_GET: u8 = 0x83;
-const ID_SCROLL_STAGES_SET: u8 = 0x02;
-const SCROLL_STAGES_SIZE: u8 = 0x10;
 
 // REAL scroll active-stage command — CAPTURED LIVE off the wire from Synapse (USBPcap, 2026-06):
 // class 0x15 / id 0x00, size 0x02, payload [store(Synapse sent 0x01=persist), stage]. The 0x0B
@@ -824,14 +812,6 @@ const SCROLL_STAGE_SIZE: u8 = 0x02;
 // Verified live on the Naga V2 Pro (2026-09-29): both answer `[varstore, value]` for `[varstore]`.
 const ID_SCROLL_STAGE_GET: u8 = 0x80;
 const ID_SCROLL_STAGE_COUNT_GET: u8 = 0x81;
-
-/// Whether the unverified `HyperScroll` device-write path is enabled. Two independent gates open it:
-/// the compile-time `hyperscroll-write` Cargo feature (the clean, preferred gate) OR the
-/// `NEURON_HYPERSCROLL_WRITE` env var (a runtime escape hatch so the layout can be probed without a
-/// rebuild). Either one suffices; both default off.
-fn hyperscroll_write_enabled() -> bool {
-    cfg!(feature = "hyperscroll-write") || std::env::var_os("NEURON_HYPERSCROLL_WRITE").is_some()
-}
 
 /// Build the `HyperScroll` stage SET payload (structural reconstruction from `ScrollWheelStages`):
 /// `[varstore, active_idx, count, {stage_id, mode} * count]` where `mode` is the per-stage scroll
@@ -859,45 +839,15 @@ pub fn build_scroll_stages_payload(modes: &[u8], active_idx: u8, store: Store) -
     Ok(buf)
 }
 
-/// Write `HyperScroll` wheel stages (class 0x0B), GATED + verify-gated. Off by default: refuses
-/// unless `NEURON_HYPERSCROLL_WRITE` is set, because the class 0x0B byte layout still needs live RE
-/// confirmation. The payload builder is always compiled & tested; only the device write is gated.
-///
-/// HARDWARE-VERIFY: set `NEURON_HYPERSCROLL_WRITE=1`, run against the Naga with the wheel awake,
-/// then physically cycle the scroll-mode toggle and confirm `0x0B/0x83` reads back the table
-/// (active index advancing). If the read-back doesn't match the written `[active,count,records]`,
-/// the record width or opcode is wrong — adjust [`build_scroll_stages_payload`] and re-verify. The
-/// `verify_getter` step here means a wrong layout returns an error rather than silently "working".
+/// Scroll-stage table writes on class `0x0B/0x02` are intentionally unimplemented: Synapse
+/// captures show active scroll-stage selection uses `0x15/0x00` ([`set_scroll_stage`]), while
+/// per-stage tension/step curves stay host-side software.
 pub fn set_scroll_stages(d: &Device, modes: &[u8], active_idx: u8, store: Store) -> Result<()> {
-    if writes_paused() {
-        bail!("device writes are paused");
-    }
-    let payload = build_scroll_stages_payload(modes, active_idx, store)?;
-    if !hyperscroll_write_enabled() {
-        bail!(
-            "HyperScroll stage write is gated off (class 0x0B layout not yet hardware-verified). \
-             Set NEURON_HYPERSCROLL_WRITE=1 to enable, then verify the round-trip on the Naga \
-             before trusting it."
-        );
-    }
-    ensure_custody(d);
-    d.exec_dynamic(
-        CLASS_HYPERSCROLL,
-        ID_SCROLL_STAGES_SET,
-        SCROLL_STAGES_SIZE,
-        &payload,
-    )
-    .map_err(|e| anyhow::anyhow!("scroll-stage write (0x0B/0x02) was not accepted: {e}"))?;
-    let expect = &payload[1..];
-    verify_getter(
-        d,
-        CLASS_HYPERSCROLL,
-        ID_SCROLL_STAGES_GET,
-        SCROLL_STAGES_SIZE,
-        1,
-        expect,
-    )?;
-    Ok(())
+    crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(d.def.vendor_id))?;
+    let _ = build_scroll_stages_payload(modes, active_idx, store)?;
+    bail!(
+        "scroll-stage table editing (class 0x0B/0x02) is unsupported: the old layout was a wrong derivation; use active scroll-stage selection (0x15/0x00) instead"
+    );
 }
 
 /// Build the active-scroll-stage SET payload — the wire-confirmed `[store, stage]` (size 0x02).
@@ -1011,19 +961,11 @@ const ID_IDLE_SET: u8 = 0x03;
 /// Idle-timeout payload size: a single big-endian u16 seconds value (the observed read width).
 const IDLE_SIZE: u8 = 0x02;
 
-/// Gate for the idle-timeout write. Both directions are hardware-CONFIRMED (read 0x07/0x83 and
-/// the SET 0x07/0x03, Naga V2 Pro round-trip 2026-07-02), so the app + CLI crates enable the
-/// `idle-power-write` Cargo feature; the `NEURON_IDLE_WRITE` env stays as a runtime escape hatch
-/// for builds without it. A bare library build still defaults to no device writes.
+/// LED idle/power timeout (`0x07/0x03`, proven on Naga V2 Pro 2026-07-02) runs automatically
+/// under `safety::gate_write` and `0x07/0x83` read-back verification.
 #[must_use]
 pub fn idle_write_enabled() -> bool {
-    cfg!(feature = "idle-power-write") || std::env::var_os("NEURON_IDLE_WRITE").is_some()
-}
-
-pub(crate) fn idle_write_disabled_message() -> &'static str {
-    "LED idle/power-timeout write is compiled out (built without the `idle-power-write` feature). \
-     The opcode (0x07/0x03) is hardware-verified; rebuild with the feature — as the app and CLI \
-     do — or set NEURON_IDLE_WRITE=1 to enable at runtime."
+    true
 }
 
 /// Build the LED idle/power timeout SET payload: a big-endian u16 of seconds. `0` means "never
@@ -1043,13 +985,8 @@ pub fn build_idle_payload(secs: u32) -> Vec<u8> {
 /// and confirms the big-endian seconds echo back, so a regression errors rather than silently
 /// "working".
 pub fn set_idle_secs(d: &Device, secs: u32) -> Result<()> {
-    if writes_paused() {
-        bail!("device writes are paused");
-    }
+    crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(d.def.vendor_id))?;
     let payload = build_idle_payload(secs);
-    if !idle_write_enabled() {
-        bail!(idle_write_disabled_message());
-    }
     ensure_custody(d);
     d.exec_dynamic(CLASS_POWER, ID_IDLE_SET, IDLE_SIZE, &payload)
         .map_err(|e| anyhow::anyhow!("idle-timeout write (0x07/0x03) was not accepted: {e}"))?;
@@ -1068,9 +1005,8 @@ pub fn set_idle_secs(d: &Device, secs: u32) -> Result<()> {
 //     command (the device times out on it). 0x00/0x40 is the real one. BUT OpenRazer routes the Naga
 //     V2 Pro (PID 0x00A8) to the LEGACY path — capped at 1000Hz over its stock dongle. Only the
 //     separate HyperPolling Wireless Dongle (PID 0x00B3) + Viper-8K-class mice take the extended path,
-//     so on the Naga 2000–8000Hz simply cannot work. The caller gates this on an extended-PID
-//     allowlist (`sel-can-hyperpoll`); this write stays ENV-gated (`NEURON_INGAME_POLL_WRITE`) too
-//     because we can't confirm the round-trip without a 0x00B3 puck.
+//     so on the Naga 2000–8000Hz simply cannot work. Callers probe 0x00/0xC0 before offering
+//     extended rates; writes are tier-clamped, policy-gated, and verified via 0x00/0xC0 read-back.
 // ---------------------------------------------------------------------------------------------
 
 const CLASS_POLLING: u8 = 0x00;
@@ -1081,20 +1017,11 @@ const ID_HYPERPOLL_SET: u8 = 0x40;
 const HYPERPOLL_SET_SIZE: u8 = 0x02;
 const HYPERPOLL_GET_SIZE: u8 = 0x02;
 
-/// Independent gate for the EXTENDED `HyperPolling` write. Off by default; the `ingame-poll-write`
-/// Cargo feature or `NEURON_INGAME_POLL_WRITE` env opens it. The plain single-rate `set_polling`
-/// (0x00/0x05, ≤1000Hz) is proven and lives in `capability`; THIS is the >1000Hz path, which we
-/// can't confirm without a `HyperPolling` dongle (PID 0x00B3).
+/// Extended `HyperPolling` (`0x00/0x40`) runs automatically with tier clamping, `0x00/0xC0`
+/// read-back verification, and `safety::gate_write` enforcement (no env opt-in required).
 #[must_use]
 pub fn ingame_poll_write_enabled() -> bool {
-    cfg!(feature = "ingame-poll-write") || std::env::var_os("NEURON_INGAME_POLL_WRITE").is_some()
-}
-
-pub(crate) fn ingame_poll_write_disabled_message() -> &'static str {
-    "HyperPolling (hi-res >1000Hz) write is gated off (extended opcode 0x00/0x40 needs a HyperPolling \
-     dongle, PID 0x00B3, to confirm). Set NEURON_INGAME_POLL_WRITE=1 to enable, then verify the \
-     0x00/0xC0 bitmask round-trip on extended hardware. (Integration: promote to an `ingame-poll-write` \
-     Cargo feature.) The plain single-rate `capability::set_polling_hz` (0x00/0x05) is proven up to 1000Hz."
+    true
 }
 
 /// Map a polling rate in Hz to the Razer divisor byte (1=1000, 2=500, 4=250, 8=125). Same snapping
@@ -1125,25 +1052,11 @@ pub fn build_in_game_polling_payload(hz: u32) -> Vec<u8> {
     vec![0x00, hyperpoll_bitmask(hz)]
 }
 
-/// Write the EXTENDED `HyperPolling` (hi-res >1000Hz) rate, GATED + verify-gated + hardware-flagged.
-///
-/// CONFIDENCE: the OLD opcode (0x00/0x06) was NONEXISTENT (timed out); 0x00/0x40 is the `OpenRazer`-
-/// confirmed extended command (HIGH confidence). It is a SINGLE device-wide hi-res rate (the prior
-/// "wired vs dongle split" was the wrong 0x06 model), so the wired tier is the rate written — the
-/// `dongle_hz` arg is kept for call-site compatibility and ignored. Gated by
-/// [`ingame_poll_write_enabled`] (we can't confirm without a 0x00B3 dongle); `verify_getter` re-reads
-/// 0x00/0xC0 and confirms the bitmask echoes back, so a wrong opcode errors rather than "working".
-///
-/// HARDWARE-VERIFY: on a `HyperPolling` dongle (PID 0x00B3) / Viper-8K-class mouse, set
-/// `NEURON_INGAME_POLL_WRITE=1`, write a hi-res rate, re-read 0x00/0xC0 and confirm the bitmask echo.
+/// Write the EXTENDED `HyperPolling` (hi-res >1000Hz) rate, policy-gated and `0x00/0xC0`
+/// verify-gated. Tier bitmask snaps down to supported values so stray Hz cannot write undefined bits.
 pub fn set_in_game_polling(d: &Device, wired_hz: u32, _dongle_hz: u32) -> Result<()> {
-    if writes_paused() {
-        bail!("device writes are paused");
-    }
+    crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(d.def.vendor_id))?;
     let payload = build_in_game_polling_payload(wired_hz);
-    if !ingame_poll_write_enabled() {
-        bail!(ingame_poll_write_disabled_message());
-    }
     ensure_custody(d);
     d.exec_dynamic(
         CLASS_POLLING,
@@ -1254,22 +1167,33 @@ fn is_focus_pro_lod_pid(pid: u16) -> bool {
     FOCUS_PRO_LOD_PIDS.contains(&pid)
 }
 
-/// Symmetric LOD write gate (`0x0B/0x0B`): unlocked for proven Focus Pro PIDs (`00a7`/`00a8`/`00a9`);
-/// other PIDs require explicit opt-in via `NEURON_LOD_WRITE=1`.
+/// Symmetric LOD (`0x0B/0x0B`) runs automatically after pre-flight `[0x00, 0x04]` selector
+/// confirmation (or directly on proven Focus Pro PIDs) and read-back verification.
 #[must_use]
-pub fn lod_write_enabled(pid: u16) -> bool {
-    is_focus_pro_lod_pid(pid) || env_flag_set("NEURON_LOD_WRITE")
+pub fn lod_write_enabled(_pid: u16) -> bool {
+    true
 }
 
-/// Asymmetric LOD write gate (`0x0B/0x03 -> 0x0B/0x0B -> 0x0B/0x05`): unlocked for proven Focus Pro
-/// PIDs; other PIDs require explicit `NEURON_LOD_ASYNC_WRITE=1` plus a verified `0x0B/0x85` `[0x00, 0x04]` reply.
+/// Whether `pid` is a proven Focus Pro PID whose asymmetric LOD path is known upfront before
+/// probing `0x0B/0x85`; other mice are checked dynamically via [`supports_lod_async`].
 #[must_use]
 pub fn lod_async_write_enabled(pid: u16) -> bool {
-    is_focus_pro_lod_pid(pid) || env_flag_set("NEURON_LOD_ASYNC_WRITE")
+    is_focus_pro_lod_pid(pid)
 }
 
 fn has_lod_selector(args: &[u8]) -> bool {
     args.len() >= 4 && args[0] == 0x00 && args[1] == 0x04
+}
+
+fn lod_getter_ready(d: &Device) -> bool {
+    if let Ok(args) = d.exec_dynamic(CLASS_SENSOR, ID_LOD_GET, LOD_GET_SIZE, &[]) {
+        if has_lod_selector(&args) && args[2] != 0x00 {
+            return true;
+        }
+    }
+    d.exec_dynamic(CLASS_SENSOR, ID_LOD_GET_ALT, LOD_GET_ALT_SIZE, &[0x00, 0x04])
+        .ok()
+        .is_some_and(|args| has_lod_selector(&args) && args[2] != 0x00)
 }
 
 fn lod_async_getter_ready(d: &Device) -> bool {
@@ -1278,16 +1202,16 @@ fn lod_async_getter_ready(d: &Device) -> bool {
         .is_some_and(|args| args.len() >= 6 && has_lod_selector(&args) && args[2] != 0x00)
 }
 
-/// Whether `d` supports asymmetric LOD writes cleanly (proven Focus Pro PID, or env-opted with
-/// live `0x0B/0x85` `[0x00, 0x04]` non-zero mode verification).
+/// Whether `d` supports asymmetric LOD writes cleanly (proven Focus Pro PID, or live
+/// `0x0B/0x85` `[0x00, 0x04]` non-zero mode confirmation).
 #[must_use]
 pub fn supports_lod_async(d: &Device) -> bool {
-    is_focus_pro_lod_pid(d.pid) || (env_flag_set("NEURON_LOD_ASYNC_WRITE") && lod_async_getter_ready(d))
+    is_focus_pro_lod_pid(d.pid) || lod_async_getter_ready(d)
 }
 
 /// Set the sensor LIFT-OFF DISTANCE (how high the mouse can be raised before it stops tracking) to a
-/// symmetric `level`: 0 = low, 1 = medium, 2 = high. Proven Focus Pro PIDs run verify-gated; other
-/// devices require `NEURON_LOD_WRITE=1` until hardware-verified.
+/// symmetric `level`: 0 = low, 1 = medium, 2 = high. Verified by pre-flight `[0x00, 0x04]` getter
+/// check on non-Focus-Pro PIDs and read-back after writing.
 ///
 /// PROTOCOL (symmetric LOD — args[2] = 0x01 is the "even" mode):
 /// * SET: `class=0x0B, id=0x0B, data_size=0x04, args=[0x00, 0x04, 0x01, level]`, `level ∈ {0,1,2}`.
@@ -1298,13 +1222,10 @@ pub fn set_lift_off_distance(d: &Device, level: u8) -> Result<()> {
 }
 
 fn set_lift_off_distance_inner(d: &Device, level: u8, record_intent: bool) -> Result<()> {
-    if writes_paused() {
-        bail!("[writes paused]");
-    }
-    if !lod_write_enabled(d.pid) {
+    crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(d.def.vendor_id))?;
+    if !is_focus_pro_lod_pid(d.pid) && !lod_getter_ready(d) {
         bail!(
-            "lift-off-distance write on non-Focus-Pro hardware ({:#06x}) is gated until verified; \
-             set NEURON_LOD_WRITE=1 to test",
+            "lift-off-distance write refused on {:#06x}: neither 0x0B/0x85 nor 0x0B/0x8B reported a valid [0x00, 0x04] selector",
             d.pid
         );
     }
@@ -1404,8 +1325,8 @@ pub fn lift_off_async(d: &Device) -> Option<(u8, u8)> {
 }
 
 /// Set the sensor lift-off distance ASYMMETRICALLY — separate LIFT (lift-off) and LANDING distances.
-/// Proven on Focus Pro (`00a7`/`00a8`/`00a9`); all other devices require `NEURON_LOD_ASYNC_WRITE=1`
-/// AND a verified `[0x00, 0x04]` non-zero `0x0B/0x85` reply before any command leaves the wire.
+/// Proven on Focus Pro (`00a7`/`00a8`/`00a9`); other devices require a verified `[0x00, 0x04]`
+/// non-zero `0x0B/0x85` reply before any command leaves the wire.
 pub fn set_lift_off_asymmetric(d: &Device, lift: u8, landing: u8) -> Result<()> {
     set_lift_off_asymmetric_inner(d, lift, landing, true)
 }
@@ -1416,16 +1337,7 @@ fn set_lift_off_asymmetric_inner(
     landing: u8,
     record_intent: bool,
 ) -> Result<()> {
-    if writes_paused() {
-        bail!("[writes paused]");
-    }
-    if !lod_async_write_enabled(d.pid) {
-        bail!(
-            "asymmetric lift-off write on non-Focus-Pro hardware ({:#06x}) is gated; \
-             set NEURON_LOD_ASYNC_WRITE=1 on confirmed 0x0B/0x85 hardware to enable",
-            d.pid
-        );
-    }
+    crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(d.def.vendor_id))?;
     if !is_focus_pro_lod_pid(d.pid) && !lod_async_getter_ready(d) {
         bail!(
             "asymmetric lift-off write refused on {:#06x}: 0x0B/0x85 did not report a valid [0x00, 0x04] selector",
@@ -1532,20 +1444,11 @@ impl SnapTapPair {
     }
 }
 
-/// Whether the Snap Tap (SOCD) device-write path is enabled. Off by default; the `snap-tap-write`
-/// Cargo feature or the `NEURON_SNAP_TAP_WRITE` env var opens it. The builder + verify path are
-/// always compiled & tested; only the device write is gated — and only on a board that actually
-/// supports the feature (the UI gates that with a supported-PID allowlist; here we won't fire blind).
+/// Snap Tap (SOCD) writes run automatically with payload validation, `0x02/0xA7` read-back
+/// verification, and `safety::gate_write` enforcement (no env opt-in required).
 #[must_use]
 pub fn snap_tap_write_enabled() -> bool {
-    cfg!(feature = "snap-tap-write") || std::env::var_os("NEURON_SNAP_TAP_WRITE").is_some()
-}
-
-pub(crate) fn snap_tap_write_disabled_message() -> &'static str {
-    "Snap Tap (SOCD) write is gated off (Synapse-4-era feature; the user's BlackWidow Chroma V2 \
-     can't do it, and the class 0x02/0x27 layout from OpenRazer #2754 needs confirming on a \
-     supporting board). Set NEURON_SNAP_TAP_WRITE=1 on a V4-class keyboard to enable, then verify \
-     the 0x02/0xA7 round-trip. (Integration: promote to a `snap-tap-write` Cargo feature.)"
+    true
 }
 
 /// Build the Snap Tap (SOCD) SET payload from a list of key-pairs — `OpenRazer` #2754's layout:
@@ -1578,26 +1481,26 @@ pub fn build_snap_tap_payload(pairs: &[SnapTapPair], enable: bool) -> Result<Vec
     Ok(buf)
 }
 
-/// Write the Snap Tap (SOCD) key-pair config, GATED + verify-gated. Off by default: refuses unless
-/// [`snap_tap_write_enabled`] (the user's Chroma V2 can't do it, and the layout still needs live
-/// confirmation on a supporting board). `writes_paused`-guarded like the other live writes.
-///
-/// CONFIDENCE: the {class 0x02, SET id 0x27, GET id 0xA7, size 0x0F, up-to-4 pairs} layout is from
-/// `OpenRazer` issue #2754 (MEDIUM confidence — decoded, not yet round-tripped here). Because it has a
-/// getter (0xA7), it IS verify-gatable: `verify_getter` re-reads 0x02/0xA7 and confirms the
-/// `[enable, count, pairs..]` we wrote echo back, so a wrong layout errors rather than "working".
-///
-/// HARDWARE-VERIFY: on a Snap-Tap-capable keyboard (`BlackWidow` V4 Pro/TKL, Huntsman V3), set
-/// `NEURON_SNAP_TAP_WRITE=1`, write the A/D pair, then re-read 0x02/0xA7 and confirm the echo. If it
-/// doesn't echo, the layout/opcode is wrong — adjust [`build_snap_tap_payload`] and re-verify.
+/// Read Snap Tap (SOCD) enable state via `0x02/0xA7 [0x01]` (`OpenRazer` #2754).
+/// Returns `Ok(enabled)` only when the reply echoes the profile header `[0x01, 0x00, 0|1, ..]`.
+pub fn snap_tap_state(d: &Device) -> Result<bool> {
+    let reply = d
+        .exec_dynamic(CLASS_SNAP_TAP, ID_SNAP_TAP_GET, SNAP_TAP_SIZE, &[0x01])
+        .map_err(|e| anyhow::anyhow!("Snap Tap read (0x02/0xA7) failed: {e}"))?;
+    if reply.len() >= 3 && reply[0] == 0x01 && reply[1] == 0x00 && reply[2] <= 1 {
+        Ok(reply[2] != 0)
+    } else {
+        bail!(
+            "Snap Tap read (0x02/0xA7) returned unexpected reply {}",
+            hex_slice(&reply[..reply.len().min(3)])
+        );
+    }
+}
+
+/// Write the Snap Tap (SOCD) key-pair config, policy-gated and `0x02/0xA7` verify-gated.
 pub fn set_snap_tap(d: &Device, pairs: &[SnapTapPair], enable: bool) -> Result<()> {
-    if writes_paused() {
-        bail!("[writes paused]");
-    }
+    crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(d.def.vendor_id))?;
     let payload = build_snap_tap_payload(pairs, enable)?;
-    if !snap_tap_write_enabled() {
-        bail!(snap_tap_write_disabled_message());
-    }
     ensure_custody(d);
     d.exec_dynamic(CLASS_SNAP_TAP, ID_SNAP_TAP_SET, SNAP_TAP_SIZE, &payload)
         .map_err(|e| anyhow::anyhow!("Snap Tap write (0x02/0x27) was not accepted: {e}"))?;
@@ -1954,7 +1857,7 @@ pub fn cooling_pad_fan_write_enabled() -> bool {
 pub fn build_cooling_pad_fan_rpm_payload(rpm: u16) -> Result<([u8; 4], u16)> {
     if rpm == 0 {
         bail!(
-            "cooling pad fan RPM must be {COOLING_PAD_RPM_MIN}..={COOLING_PAD_RPM_MAX} (50 RPM steps); got 0 (use --off to stop the fan)"
+            "cooling pad fan RPM must be {COOLING_PAD_RPM_MIN}..={COOLING_PAD_RPM_MAX} (50 RPM steps); got 0 (use --off to turn off / release the fan)"
         );
     }
     if !(COOLING_PAD_RPM_MIN..=COOLING_PAD_RPM_MAX).contains(&rpm) {
@@ -2345,14 +2248,29 @@ mod tests {
     }
 
     #[test]
-    fn idle_and_ingame_writes_gated_off_by_default() {
-        // Default build: neither env set -> both derived writes are gated off (the safe posture).
-        std::env::remove_var("NEURON_IDLE_WRITE");
-        std::env::remove_var("NEURON_INGAME_POLL_WRITE");
-        #[cfg(not(feature = "idle-power-write"))]
-        assert!(!idle_write_enabled());
-        #[cfg(not(feature = "ingame-poll-write"))]
-        assert!(!ingame_poll_write_enabled());
+    fn idle_and_ingame_poll_run_automatically_and_respect_workplace_policy() {
+        assert!(idle_write_enabled());
+        assert!(ingame_poll_write_enabled());
+
+        let _gate = crate::safety::GATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct PolicyReset(crate::ambient_workplace::WorkplacePolicy);
+        impl Drop for PolicyReset {
+            fn drop(&mut self) {
+                crate::ambient_workplace::set_active_workplace_policy(self.0.clone());
+            }
+        }
+        let prev = crate::ambient_workplace::active_workplace_policy_arc();
+        let mut blocked = (*prev).clone();
+        blocked.allow_hardware_writes = false;
+        let _pol = PolicyReset((*prev).clone());
+        crate::ambient_workplace::set_active_workplace_policy(blocked);
+        let mock = Arc::new(MockDevice::razer(0x00B3, "phantom hyperpoll"));
+        let dev = dpi_device(&mock, 0x00B3);
+        assert!(set_in_game_polling(&dev, 4000, 4000).is_err());
+        assert!(set_idle_secs(&dev, 300).is_err());
+        assert!(mock.asked().is_empty(), "workplace policy must block HyperPolling and idle writes");
     }
 
     #[test]
@@ -2430,23 +2348,46 @@ mod tests {
     }
 
     #[test]
-    fn snap_tap_write_gated_off_by_default() {
-        // Default build: no env, no feature -> the device write is gated off (the safe posture). The
-        // BUILDER above still works + is tested; only the device-write boundary is held.
-        std::env::remove_var("NEURON_SNAP_TAP_WRITE");
-        #[cfg(not(feature = "snap-tap-write"))]
-        assert!(!snap_tap_write_enabled());
+    fn snap_tap_runs_without_env_and_respects_workplace_policy() {
+        assert!(snap_tap_write_enabled());
+        let _gate = crate::safety::GATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let payload = build_snap_tap_payload(&[SnapTapPair::ad()], true).unwrap();
+        let mock = Arc::new(
+            MockDevice::razer(0x02A5, "phantom bw v4")
+                .answering(CLASS_DEVICE_MODE, ID_DEVICE_MODE_GET, &[NORMAL_MODE])
+                .answering(CLASS_SNAP_TAP, ID_SNAP_TAP_SET, &[])
+                .answering(CLASS_SNAP_TAP, ID_SNAP_TAP_GET, &payload),
+        );
+        let dev = dpi_device(&mock, 0x02A5);
+        set_snap_tap(&dev, &[SnapTapPair::ad()], true).expect("verify-gated Snap Tap succeeds automatically");
+
+        struct PolicyReset(crate::ambient_workplace::WorkplacePolicy);
+        impl Drop for PolicyReset {
+            fn drop(&mut self) {
+                crate::ambient_workplace::set_active_workplace_policy(self.0.clone());
+            }
+        }
+        let prev = crate::ambient_workplace::active_workplace_policy_arc();
+        let mut blocked = (*prev).clone();
+        blocked.allow_hardware_writes = false;
+        let _pol = PolicyReset((*prev).clone());
+        crate::ambient_workplace::set_active_workplace_policy(blocked);
+        let before = mock.asked().len();
+        assert!(set_snap_tap(&dev, &[SnapTapPair::ad()], true).is_err());
+        assert_eq!(mock.asked().len(), before, "workplace policy must block Snap Tap writes");
     }
 
     #[test]
-    #[cfg(not(feature = "hyperscroll-write"))]
-    fn scroll_write_gated_off_by_default() {
-        // With neither gate set (the default build), the builder still works but the device-write
-        // path is gated. This guards the *default* posture; the `hyperscroll-write` feature build
-        // intentionally flips it on, so that build skips this assertion.
-        // (We can't construct a Device here; this asserts the gate predicate, which is the guard.)
-        std::env::remove_var("NEURON_HYPERSCROLL_WRITE");
-        assert!(!hyperscroll_write_enabled());
+    fn scroll_stage_table_reports_unsupported_without_writing() {
+        let _gate = crate::safety::GATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mock = Arc::new(MockDevice::razer(0x00A8, "phantom naga"));
+        let dev = dpi_device(&mock, 0x00A8);
+        assert!(set_scroll_stages(&dev, &[0, 1], 0, Store::Volatile).is_err());
+        assert!(mock.asked().is_empty(), "superseded 0x0B/0x02 layout must never hit the wire");
     }
 
     // ── FAULT-INJECTION over a REAL verify-gated write ─────────────────────────────────────────
@@ -2611,12 +2552,6 @@ mod tests {
 
     #[test]
     fn lod_getter_and_verify_fall_back_from_zero_0b85_to_0b8b() {
-        struct EnvReset(&'static str);
-        impl Drop for EnvReset {
-            fn drop(&mut self) {
-                std::env::remove_var(self.0);
-            }
-        }
         let _gate = crate::safety::GATE_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2632,12 +2567,6 @@ mod tests {
                 .answering(CLASS_SENSOR, ID_LOD_GET_ALT, &[0x00, 0x04, LOD_MODE_SYMMETRIC, 2]),
         );
         let dev = dpi_device(&phantom, BASILISK_LOD_PID);
-        std::env::remove_var("NEURON_LOD_WRITE");
-        std::env::remove_var("NEURON_LOD_ASYNC_WRITE");
-        assert!(set_lift_off_distance(&dev, 2).is_err(), "non-Focus-Pro LOD write stays gated by default");
-        assert!(phantom.asked().is_empty(), "gated LOD write must emit zero reports");
-        assert!(set_lift_off_asymmetric(&dev, 10, 4).is_err(), "non-Focus-Pro async LOD write stays gated");
-
         // Calibration bytes on 0x0B/0x85 without `[0x00, 0x04]` selector must not impersonate LOD or async LOD.
         let calib_noise = Arc::new(
             MockDevice::razer(BASILISK_LOD_PID, "phantom basilisk calib")
@@ -2648,25 +2577,16 @@ mod tests {
         assert_eq!(lift_off_async(&calib_dev), None);
         assert_eq!(lift_off_distance(&calib_dev).unwrap(), 1);
         assert!(!supports_lod_async(&calib_dev));
+        assert!(set_lift_off_asymmetric(&calib_dev, 10, 4).is_err(), "missing [0x00, 0x04] selector blocks async LOD automatically");
 
-        {
-            std::env::set_var("NEURON_LOD_WRITE", "1");
-            let _reset = EnvReset("NEURON_LOD_WRITE");
-            set_lift_off_distance(&dev, 2).expect("0x0B/0x8B fallback verifies when NEURON_LOD_WRITE=1");
-            assert_eq!(lift_off_distance(&dev).unwrap(), 2);
-            assert!(phantom.asked().contains(&(CLASS_SENSOR, ID_LOD_GET_ALT)));
-            assert_eq!(
-                crate::feel_intent::get(BASILISK_LOD_PID).and_then(|i| i.lod),
-                Some(crate::feel_intent::LodIntent::Symmetric { level: 2 })
-            );
-        }
-
-        // Async opt-in on a device whose 0x0B/0x85 lacks `[0x00, 0x04]` selector must STILL refuse 0x0B/0x05 writes.
-        {
-            std::env::set_var("NEURON_LOD_ASYNC_WRITE", "1");
-            let _reset = EnvReset("NEURON_LOD_ASYNC_WRITE");
-            assert!(set_lift_off_asymmetric(&calib_dev, 10, 4).is_err());
-        }
+        // Symmetric LOD works automatically on non-Focus-Pro PIDs once the pre-flight selector answers.
+        set_lift_off_distance(&dev, 2).expect("0x0B/0x8B fallback verifies automatically without env var");
+        assert_eq!(lift_off_distance(&dev).unwrap(), 2);
+        assert!(phantom.asked().contains(&(CLASS_SENSOR, ID_LOD_GET_ALT)));
+        assert_eq!(
+            crate::feel_intent::get(BASILISK_LOD_PID).and_then(|i| i.lod),
+            Some(crate::feel_intent::LodIntent::Symmetric { level: 2 })
+        );
 
         let both_zero = Arc::new(
             MockDevice::razer(BASILISK_LOD_PID, "phantom dead sensor")
@@ -2674,9 +2594,18 @@ mod tests {
                 .answering(CLASS_SENSOR, ID_LOD_GET, &[0x00, 0x00, 0x00, 0x00])
                 .answering(CLASS_SENSOR, ID_LOD_GET_ALT, &[0x00, 0x04, 0x00, 0x00]),
         );
+        let dead_dev = dpi_device(&both_zero, BASILISK_LOD_PID);
         assert!(
-            lift_off_distance(&dpi_device(&both_zero, BASILISK_LOD_PID)).is_err(),
+            lift_off_distance(&dead_dev).is_err(),
             "zero modes on both getters must error instead of faking level 0"
+        );
+        assert!(
+            set_lift_off_distance(&dead_dev, 2).is_err(),
+            "pre-flight selector check refuses writes when both getters report zero mode"
+        );
+        assert!(
+            !both_zero.asked().iter().any(|(_, id)| *id == ID_LOD_SET),
+            "pre-flight refusal must emit zero 0x0B/0x0B SET reports"
         );
         let _ = crate::feel_intent::clear(BASILISK_LOD_PID);
     }

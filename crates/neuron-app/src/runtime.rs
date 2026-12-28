@@ -1389,7 +1389,7 @@ impl AppRuntime {
         match self.open_selected() {
             Ok(d) => match neuron::writes::set_scroll_stages(&d, &modes, 0, self.store()) {
                 Ok(()) => format!("scroll stages ({} mode(s)) applied", modes.len()),
-                Err(e) => format!("scroll stages [gated]: {e}"),
+                Err(e) => format!("scroll stages: {e}"),
             },
             Err(e) => format!("no device: {e}"),
         }
@@ -2369,6 +2369,15 @@ pub struct PerfSnapshot {
     /// with no `game_mode` getter (every mouse) or an unreadable/asleep board — the KEY GUARD card's
     /// firmware sibling row seeds its toggle from this.
     pub game_mode: Option<bool>,
+    /// True when the mouse answered `0x00/0xC0` with a valid extended HyperPolling rate.
+    pub hyperpoll_capable: bool,
+    /// True when a keyboard answered `0x02/0xA7 [0x01]` with a valid Snap Tap header.
+    pub snap_tap_capable: bool,
+    /// Snap Tap (SOCD) enable state read from `0x02/0xA7 [0x01]`.
+    pub snap_tap_enabled: Option<bool>,
+    /// Active scroll stage (1-based) and enabled count from wire-confirmed `0x15/0x80` / `0x15/0x81`.
+    pub scroll_stage: Option<u8>,
+    pub scroll_stage_count: Option<u8>,
 }
 
 /// Batched advanced-FEEL read sweep for one physical unit — a FREE function so a worker thread
@@ -2434,10 +2443,27 @@ pub fn read_perf_snapshot(pid: u16, unit: &str, dialect: &str) -> PerfSnapshot {
                 Err(e) => eprintln!("[perf] lift_off_distance read failed on PID {pid:04x}: {e}"),
             }
         }
+        snap.hyperpoll_capable = cap::polling_rate_hz_hires(&d).is_some();
+    }
+    // Active scroll stage (wire-confirmed 0x15/0x80 + 0x15/0x81) — same one-open sweep.
+    if def.supports(neuron::registry::Capability::SetScrollStage) {
+        snap.scroll_stage_count = neuron::writes::scroll_stage_count(&d, neuron::capability::Store::Volatile).ok();
+        snap.scroll_stage = neuron::writes::scroll_stage(&d, neuron::capability::Store::Volatile).ok();
     }
     // FIRMWARE GAME MODE (the Win-key kill) — same one-open sweep, capability-gated.
     if def.supports(neuron::registry::Capability::GameMode) {
         snap.game_mode = neuron::capability::game_mode(&d).ok();
+    }
+    // Snap Tap (0x02/0xA7 [0x01]) — probe only keyboards so mice/cooling pads never see keyboard I/O.
+    let is_keyboard = def.supports(neuron::registry::Capability::GameMode)
+        || (!def.supports(neuron::registry::Capability::Dpi)
+            && !def.supports(neuron::registry::Capability::SetDpi)
+            && def.lighting.as_ref().is_some_and(|l| l.rows > 1 && l.cols >= 10));
+    if is_keyboard {
+        if let Ok(on) = neuron::writes::snap_tap_state(&d) {
+            snap.snap_tap_capable = true;
+            snap.snap_tap_enabled = Some(on);
+        }
     }
     snap
 }
@@ -2852,9 +2878,29 @@ pub fn apply_scroll_stages_target(target: &DeviceTarget, modes: &[u8]) -> String
     match open_target(&reg, target) {
         Ok(d) => match neuron::writes::set_scroll_stages(&d, modes, 0, target.store()) {
             Ok(()) => format!("scroll stages ({} mode(s)) applied", modes.len()),
-            Err(e) => format!("scroll stages [gated]: {e}"),
+            Err(e) => format!("scroll stages: {e}"),
         },
         Err(e) => format!("no device: {e}"),
+    }
+}
+
+pub fn apply_scroll_stage_target(target: &DeviceTarget, stage: u8) -> (Option<u8>, String) {
+    if neuron::writes::writes_paused() {
+        return (None, "writes paused".into());
+    }
+    let reg = neuron::registry::shared();
+    match open_target(&reg, target) {
+        Ok(d) => match neuron::writes::set_scroll_stage(&d, stage, target.store()) {
+            Ok(()) => {
+                let got = neuron::writes::scroll_stage(&d, target.store()).ok().or(Some(stage));
+                (got, format!("scroll stage -> {stage}"))
+            }
+            Err(e) => (
+                neuron::writes::scroll_stage(&d, target.store()).ok(),
+                format!("scroll stage: {e}"),
+            ),
+        },
+        Err(e) => (None, format!("no device: {e}")),
     }
 }
 
@@ -2867,7 +2913,7 @@ pub fn apply_idle_target(target: &DeviceTarget, secs: u32) -> (String, Option<u1
         Ok(d) => {
             let msg = match neuron::writes::set_idle_secs(&d, secs) {
                 Ok(()) => format!("idle-off -> {secs}s"),
-                Err(e) => format!("idle-off [gated]: {e}"),
+                Err(e) => format!("idle-off: {e}"),
             };
             let readout = cap::idle_timeout_secs(&d).ok();
             (msg, readout)
@@ -2884,7 +2930,7 @@ pub fn apply_ingame_polling_target(target: &DeviceTarget, wired: u32) -> String 
     match open_target(&reg, target) {
         Ok(d) => match neuron::writes::set_in_game_polling(&d, wired, 1000) {
             Ok(()) => format!("in-game polling {wired} Hz"),
-            Err(e) => format!("in-game polling [gated]: {e}"),
+            Err(e) => format!("in-game polling: {e}"),
         },
         Err(e) => format!("no device: {e}"),
     }
@@ -2900,7 +2946,7 @@ pub fn apply_lod_target(target: &DeviceTarget, level: u8) -> (String, LodReadout
         Ok(d) => {
             let msg = match neuron::writes::set_lift_off_distance(&d, level) {
                 Ok(()) => format!("lift-off distance -> {label}"),
-                Err(e) => format!("lift-off distance [gated]: {e}"),
+                Err(e) => format!("lift-off distance: {e}"),
             };
             let readout = read_lod_on(&d);
             (msg, readout)
@@ -2922,7 +2968,7 @@ pub fn apply_lod_async_target(
         Ok(d) => {
             let msg = match neuron::writes::set_lift_off_asymmetric(&d, lift, landing) {
                 Ok(()) => format!("lift-off split -> lift {lift} / landing {landing}"),
-                Err(e) => format!("lift-off split [gated]: {e}"),
+                Err(e) => format!("lift-off split: {e}"),
             };
             let readout = read_lod_on(&d);
             (msg, readout)
@@ -2931,18 +2977,24 @@ pub fn apply_lod_async_target(
     }
 }
 
-pub fn apply_snap_tap_target(target: &DeviceTarget, enable: bool) -> String {
+pub fn apply_snap_tap_target(target: &DeviceTarget, enable: bool) -> (Option<bool>, String) {
     if neuron::writes::writes_paused() {
-        return "writes paused".into();
+        return (None, "writes paused".into());
     }
     let pairs = [neuron::writes::SnapTapPair::ad()];
     let reg = neuron::registry::shared();
     match open_target(&reg, target) {
         Ok(d) => match neuron::writes::set_snap_tap(&d, &pairs, enable) {
-            Ok(()) => format!("snap tap -> {}", if enable { "on" } else { "off" }),
-            Err(e) => format!("snap tap [gated]: {e}"),
+            Ok(()) => {
+                let verified = neuron::writes::snap_tap_state(&d).ok().or(Some(enable));
+                (verified, format!("snap tap -> {}", if enable { "on" } else { "off" }))
+            }
+            Err(e) => (
+                neuron::writes::snap_tap_state(&d).ok(),
+                format!("snap tap: {e}"),
+            ),
         },
-        Err(e) => format!("no device: {e}"),
+        Err(e) => (None, format!("no device: {e}")),
     }
 }
 
@@ -3012,7 +3064,7 @@ pub fn apply_fan_off_target(target: &DeviceTarget) -> String {
     let reg = neuron::registry::shared();
     match open_target(&reg, target) {
         Ok(d) => match neuron::writes::set_cooling_pad_fan_off(&d) {
-            Ok(()) => "fan released (lighting left on)".into(),
+            Ok(()) => "fan off/release command sent (0x0D/0x10; lighting left on)".into(),
             Err(e) => format!("fan: {e}"),
         },
         Err(e) => format!("no device: {e}"),

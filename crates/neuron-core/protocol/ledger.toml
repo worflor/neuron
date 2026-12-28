@@ -1041,7 +1041,7 @@ layout = "size 0x02, [0x00, code]"
 meaning = "HyperPolling rate write (>1000 Hz path); allowlisted to pid 00B3."
 devices = ["00b3"]
 grade = "agreed"
-gate = "NEURON_INGAME_POLL_WRITE"
+ungated_debt = "Tier floor-snapped bitmask, PID-allowlisted in UI, workplace-policy gated, and 0x00/0xC0 read-back verified; 00B3 two-step [0x01, code] on tx FF remains unsettled until tested on a 00B3 puck."
 evidence = [
   { kind = "source", src = "openrazer", at = "driver/razerchromacommon.c#L1153-L1185", what = "set_polling_rate2, doubled send on some models" },
   { kind = "source", src = "razerlite", at = "src/Protocol.cs#L225-L262", what = "two steps on 00B3: [00,code] tx 1F then [01,code] tx FF; TIMEOUT means the dongle re-enumerated" },
@@ -2142,12 +2142,12 @@ layout = "size 0x0F, [profile 0x01, reserved 0x00, enabled, {key_a, key_b, 0x00}
 meaning = "Snap Tap (SOCD) pairs on V4-class keyboards (allowlisted pids); not the BW Chroma V2."
 devices = ["0287", "02a5", "028b", "02a6", "02a7", "02a8"]
 grade = "single"
-gate = "NEURON_SNAP_TAP_WRITE"
+ungated_debt = "Volatile key-pair config, bounds/distinctness validated, workplace-policy gated, and 0x02/0xA7 read-back verified; awaiting live run on a V4/Huntsman V3 keyboard."
 evidence = [
   { kind = "source", src = "openrazer-issues", at = "https://github.com/openrazer/openrazer/issues/2754", what = "Snap Tap RE on a BW V4 TKL HyperSpeed: set 02/27 size 0x0F" },
 ]
 conflicts = [
-  "Aligned to issue 2754's 15-byte [0x01, 0x00, enabled, {key1, key2, 0x00} * 4] layout; NEURON_SNAP_TAP_WRITE gate remains until live-verified on a V4/Huntsman V3 keyboard.",
+  "Aligned to issue 2754's 15-byte [0x01, 0x00, enabled, {key1, key2, 0x00} * 4] layout; needs live round-trip confirmation on a V4/Huntsman V3 keyboard.",
 ]
 
 [[fact]]
@@ -2164,7 +2164,7 @@ evidence = [
   { kind = "source", src = "openrazer-issues", at = "https://github.com/openrazer/openrazer/issues/2754", what = "get 02/A7 with a profile-slot arg" },
 ]
 conflicts = [
-  "Aligned with razer/02/27 (GET 0x02/0xA7 [0x01]); NEURON_SNAP_TAP_WRITE gate remains until live-verified.",
+  "Aligned with razer/02/27 (GET 0x02/0xA7 [0x01]); needs live round-trip confirmation.",
 ]
 
 # ------------------------------------------------------------------------------------------------
@@ -2178,10 +2178,9 @@ kind = "set"
 class = 0x0B
 id = 0x0B
 layout = "size 0x04, [0x00, 0x04, 0x01, level 0..2]"
-meaning = "Symmetric lift-off distance (low/med/high); Focus Pro PIDs verified live via 0B/85, non-Focus-Pro PIDs gated behind NEURON_LOD_WRITE until read-back verified."
+meaning = "Symmetric lift-off distance (low/med/high); Focus Pro PIDs verified live via 0B/85, other PIDs require pre-flight [0x00, 0x04] selector confirmation and read-back verification."
 devices = ["00a8"]
 grade = "live"
-gate = "NEURON_LOD_WRITE"
 evidence = [
   { kind = "live", date = "2026-06-27", what = "low and high written and echoed (HARDWARE-CONFIRMED 2026-06, recorded in commit 5d8e5d8)" },
   { kind = "source", src = "razerqdhid", at = "docs/cmd_sensor-en.md#L46-L66", what = "0x0B0B [0x0004, u16]: 0x0100/0x0101/0x0102 = symmetric 1/2/3 mm" },
@@ -2195,10 +2194,9 @@ kind = "set"
 class = 0x0B
 id = 0x0B
 layout = "size 0x04, [0x00, 0x04, 0x04, 0x00]"
-meaning = "Asymmetric lift-off, step 2 of 0B/03 -> 0B/0B -> 0B/05 (unlocked on Focus Pro 00a7/00a8/00a9; other PIDs require NEURON_LOD_ASYNC_WRITE + 0B/85 [0x00, 0x04] verification)."
+meaning = "Asymmetric lift-off, step 2 of 0B/03 -> 0B/0B -> 0B/05 (Focus Pro 00a7/00a8/00a9 verified live; other PIDs require 0B/85 [0x00, 0x04] non-zero mode confirmation)."
 devices = ["00a8"]
 grade = "live"
-gate = "NEURON_LOD_ASYNC_WRITE"
 evidence = [
   { kind = "live", date = "2026-07-04", what = "lift 12 / landing 3 set, getter echoed async mode and the pair, felt on the pad" },
   { kind = "source", src = "razerqdhid", at = "docs/cmd_sensor-en.md#L46-L66", what = "0x0400 = asymmetric Razer calibration" },
@@ -2211,10 +2209,9 @@ kind = "set"
 class = 0x0B
 id = 0x03
 layout = "size 0x03, [0x00, 0x04, 0x01]"
-meaning = "Asymmetric lift-off step 1 (unlocked on Focus Pro 00a7/00a8/00a9; other PIDs require NEURON_LOD_ASYNC_WRITE)."
+meaning = "Asymmetric lift-off step 1 (Focus Pro 00a7/00a8/00a9 verified live; other PIDs require 0B/85 [0x00, 0x04] non-zero mode confirmation)."
 devices = ["00a8"]
 grade = "live"
-gate = "NEURON_LOD_ASYNC_WRITE"
 evidence = [
   { kind = "live", date = "2026-07-04", what = "part of the verified async handshake" },
   { kind = "source", src = "razerqdhid", at = "docs/cmd_sensor-en.md#L12-L19", what = "0x0B03 [0x0004, state]: 0 fixed lift-off, 1 use pad calibration" },
@@ -2231,10 +2228,9 @@ kind = "set"
 class = 0x0B
 id = 0x05
 layout = "size 0x04, [0x00, 0x04, lift-1, landing-1]; lift 2..26, landing 1..25"
-meaning = "Asymmetric lift/landing levels (Focus Pro 00a7/00a8/00a9 only; other PIDs require NEURON_LOD_ASYNC_WRITE + 0B/85 [0x00, 0x04] verification to avoid Basilisk calibration overload)."
+meaning = "Asymmetric lift/landing levels (Focus Pro 00a7/00a8/00a9 verified live; other PIDs require 0B/85 [0x00, 0x04] non-zero mode confirmation to avoid Basilisk calibration overload)."
 devices = ["00a8"]
 grade = "live"
-gate = "NEURON_LOD_ASYNC_WRITE"
 evidence = [
   { kind = "live", date = "2026-07-04", what = "read back via 0B/85 bytes [4],[5]" },
 ]
@@ -2270,7 +2266,7 @@ layout = "size 0x10, [store, active, count, {stage_id, mode} * n]"
 meaning = "Class-0x0B 'HyperScroll' stage table: a structural reconstruction neuron's own comments call wrong."
 devices = ["00a8"]
 grade = "derived"
-gate = "NEURON_HYPERSCROLL_WRITE"
+unused = true
 evidence = [
   { kind = "source", src = "neuron", at = "crates/neuron-core/src/writes.rs#L707-L793", what = "reconstruction, superseded by 15/00" },
 ]
@@ -3665,17 +3661,17 @@ note = "Saitek/Logitech Pro Flight Switch/Multi/Radio panel display backend."
 
 [[experimental_module]]
 file = "haptics_universal.rs"
-risk = "actuator"
+risk = "hardware-config"
 status = "experimental"
-gate = "NEURON_HAPTICS_WRITE"
-note = "USB-IF HUTRR 63 ManualTrigger haptic output gated behind NEURON_HAPTICS_WRITE (stop remains permitted for teardown) and safety::gate_write."
+ungated_debt = "USB-IF HUTRR 63 ManualTrigger output uses descriptor-parsed bitfields and write_clamped under safety::gate_write(HardwareConfig/BlackoutOrRelease, self.vid); spec-derived, not yet run on real hardware."
+note = "USB-IF HUTRR 63 ManualTrigger haptic output (runs automatically under workplace policy and descriptor bounds)."
 
 [[experimental_module]]
 file = "hid_haptics.rs"
-risk = "actuator"
+risk = "hardware-config"
 status = "experimental"
-gate = "NEURON_HAPTICS_WRITE"
-note = "XInput-HID shadow verified on PowerA pad 2026-09-30; non-shadow HID PID motors stay gated behind NEURON_HAPTICS_WRITE."
+ungated_debt = "Scoped strictly to Generic Desktop Game Pad (0x01/0x05, excluding wheels/joysticks) using HidP_SetUsageValueArray descriptor bounds under safety::gate_write; XInput-HID shadow verified on PowerA pad 2026-09-30."
+note = "HID PID Game Pad rumble backend (runs automatically under workplace policy and descriptor bounds)."
 
 [[experimental_module]]
 file = "hid_telephony.rs"
@@ -3702,8 +3698,8 @@ note = "Nintendo Wii Remote and Switch Pro/Joy-Con backends."
 file = "oem_rgb.rs"
 risk = "lighting"
 status = "experimental"
-gate = "NEURON_EXPERIMENTAL_OEM_WRITE"
-note = "OEM keyboard/monitor/hub RGB backends (legacy AlienFX ELC / Legion 4-zone / Legion 7 / Evision / HyperX / AsusAura / RoyalKludge remain policy- and writes_paused-gated; 9 newer families require NEURON_EXPERIMENTAL_OEM_WRITE=1). Experimental, not yet run on real hardware."
+ungated_debt = "Volatile RAM-only RGB writes matched by VID/PID and usage page, gated by writes_paused() and WorkplacePolicy::enforce_lighting with mutex-guarded init-once and reset on error/blackout; spec-derived, not yet run on real hardware."
+note = "OEM keyboard/monitor/hub RGB backends (all 16 families volatile RAM-only). Experimental, not yet run on real hardware."
 
 [[experimental_module]]
 file = "pos_rhythm_scales.rs"

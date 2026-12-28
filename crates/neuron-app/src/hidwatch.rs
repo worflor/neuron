@@ -271,8 +271,9 @@ pub fn start() {
             if topology.as_ref() != Some(&next) {
                 // The notifier already invalidated a signalled change. This comparison is the
                 // backstop for missed notifications and unavailable notifier registration.
-                #[cfg(windows)]
                 if !woken {
+                    neuron::sensa::hid_topology_changed();
+                    #[cfg(windows)]
                     neuron::hid_haptics::hid_topology_changed();
                 }
                 topology = Some(next);
@@ -382,6 +383,7 @@ fn schedule_resume_reassert() {
         || RESUME_PENDING.store(false, Ordering::Release),
         || {
             std::thread::sleep(Duration::from_millis(1500));
+            neuron::sensa::hid_topology_changed();
             neuron::hid_haptics::hid_topology_changed();
             notify_hotplug();
             if let Some(_mutation) = begin_device_mutation() {
@@ -428,6 +430,7 @@ unsafe fn notifier_pump() {
         if msg == WM_DEVICECHANGE
             && (wparam as u32 == DBT_DEVICEARRIVAL || wparam as u32 == DBT_DEVICEREMOVECOMPLETE)
         {
+            neuron::sensa::hid_topology_changed();
             neuron::hid_haptics::hid_topology_changed();
             notify_hotplug();
         } else if msg == WM_POWERBROADCAST

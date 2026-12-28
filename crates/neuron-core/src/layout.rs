@@ -206,6 +206,7 @@ pub fn all() -> &'static [Layout] {
 /// Switch driver uses: a pad switching baud or waking needs a moment). A step without one gets a
 /// short settle before the next.
 pub fn run_init(t: &dyn crate::transport::Transport, layout: &Layout, report_len: usize) -> anyhow::Result<()> {
+    crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(layout.vendor_id))?;
     for (i, step) in layout.init.iter().enumerate() {
         let mut buf = step.out.clone();
         if buf.len() < report_len {
@@ -254,15 +255,20 @@ pub fn note_report(vid: u16, pid: u16) {
     g.get_or_insert_with(Default::default).insert((vid, pid), std::time::Instant::now());
 }
 
-/// Start every connected layout device that has a start-up sequence and hasn't streamed for two
-/// seconds. A device another app keeps streaming is left alone. Gated behind `NEURON_PAD_INIT`
-/// until the sequence is verified on hardware through neuron (it is SDL's, per the layout file).
+/// Start every connected USB layout device that has a start-up sequence and hasn't streamed for
+/// two seconds. Bluetooth paths and devices another app keeps streaming are left alone. Gated
+/// behind `NEURON_PAD_INIT` until the USB handshake/stream start is verified on hardware (on
+/// 2026-09-30 every step answered on Switch Pro USB, yet no input stream was observed).
 pub fn wake_silent_pads() {
     if !pad_init_enabled() {
         return;
     }
     let Ok(infos) = crate::transport::enumerate() else { return };
     for i in infos {
+        // The layout init sequences (e.g. Switch Pro 0x80 0x02) are USB-only; never spam BT pads.
+        if crate::transport::is_bluetooth_path(&i.path) {
+            continue;
+        }
         let Some(layout) = find(i.vid, i.pid) else { continue };
         if layout.init.is_empty() || i.output_len == 0 || !(i.usage_page == 0x01 && matches!(i.usage, 0x04 | 0x05)) {
             continue;
@@ -304,6 +310,29 @@ mod tests {
             let l: Layout = toml::from_str(src).unwrap();
             l.validate().unwrap();
         }
+    }
+
+    #[test]
+    fn wake_silent_pads_recognizes_bluetooth_paths_on_windows_and_linux() {
+        use crate::transport::{is_bluetooth_path, DevicePath};
+        assert!(is_bluetooth_path(&DevicePath::from_str_for_tests(
+            r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002057e_pid&2009#8&abc&0&0000#{g}"
+        )));
+        assert!(is_bluetooth_path(&DevicePath::from_str_for_tests(
+            r"\\?\hid#bthledevice#8&abc&0&0000#{g}"
+        )));
+        assert!(is_bluetooth_path(&DevicePath::from_str_for_tests(
+            r"\\?\hid#bthenum#8&abc&0&0000#{g}"
+        )));
+        assert!(is_bluetooth_path(&DevicePath::from_str_for_tests(
+            "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-10/1-10:1.0/bluetooth/hci0/hci0:1/0005:057E:2009.0001/hidraw/hidraw3"
+        )));
+        assert!(!is_bluetooth_path(&DevicePath::from_str_for_tests(
+            r"\\?\hid#vid_057e&pid_2009#7&1234&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+        )));
+        assert!(!is_bluetooth_path(&DevicePath::from_str_for_tests(
+            "/sys/devices/pci0000:00/usb1/1-2/1-2:1.0/0003:057E:2009.0001/hidraw/hidraw2"
+        )));
     }
 
     /// A live report from a resting Switch Pro (2026-09-30), first 16 bytes, zero-padded.

@@ -254,14 +254,15 @@ on linux, [OpenRazer](https://github.com/openrazer/openrazer) is the mature opti
 | dpi · polling · lighting settings | **proven** on named hardware; setters read back and live lighting checks protocol replies |
 | brightness write | **proven**: matrix and legacy setters round-trip checked on the Naga V2 Pro and BlackWidow Chroma V2 |
 | dpi-stage table · scroll-stage select | **wire-confirmed** off synapse (USBPcap) + round-tripped |
-| symmetric & asymmetric lift-off distance | **proven** on Focus Pro sensors (Naga V2 Pro `0x0B/0x85` read-back); other sensors gated behind `NEURON_LOD_WRITE` / `NEURON_LOD_ASYNC_WRITE` unless verified |
-| idle/sleep timer | **proven**: set/read round-trip on the Naga (enabled in shipped binaries via `idle-power-write`) |
+| symmetric & asymmetric lift-off distance | **proven** on Focus Pro sensors (Naga V2 Pro `0x0B/0x85` read-back); other sensors run automatically after pre-flight `[0x00, 0x04]` selector confirmation and read-back verification |
+| idle/sleep timer | **proven**: set/read round-trip on the Naga (automatic under `safety::gate_write` + `0x07/0x83` read-back) |
 | Basilisk V3 X HyperSpeed wake recovery (`05 09 03` → driver mode) | **contributor-tested** on Windows 11 over the USB receiver ([#38](https://github.com/worflor/neuron/issues/38#issuecomment-7628113494)): mode restored and read back across wakes; neuron's wake handler is mock-tested and still needs a live run |
 | thumb-grid binds in firmware (`02/0C`) | **proven** on the Naga V2 Pro: volatile, **normal mode only**, read back via `02/8C` and re-applied on connect/wake |
-| in-game hi-res polling · scroll *stage* table · snap-tap (SOCD) | **gated** behind `NEURON_*_WRITE` until a capture confirms; payloads unit-tested |
+| in-game hi-res polling · snap-tap (SOCD) | **experimental, automatic**: tier-clamped / bounds-validated, workplace-policy gated, and read-back verified (`0x00/0xC0`, `0x02/0xA7`); no env opt-in needed |
+| scroll *stage* table (`0x0B/0x02`) | **unsupported**: superseded by wire-confirmed active scroll-stage selection (`0x15/0x00`); per-stage curves are host-side |
 | Razer Laptop Cooling Pad (`1532:0F43`) | **experimental** (mock-tested, source-derived): native effects + brightness on LED `0x00`, `0x0D/0x01` + `0x0D/0x10` fan control gated behind `NEURON_COOLING_PAD_FAN_WRITE=1` (no tachometer); not yet run on real hardware |
 | colour on Logitech (HID++ per-key and zones), QMK (VIA, VialRGB) and HID LampArray devices | **experimental** (source-derived): RAM-only writes the open-source projects agree on, read back where the protocol can; ready to test on real devices |
-| OEM laptop, monitor, and chassis RGB (`oem_rgb.rs`) | **experimental** (mock-tested, source-derived): volatile RAM-only backends; 9 newer families sit behind `NEURON_EXPERIMENTAL_OEM_WRITE=1` and `AsusAura` sends 64B feature reports |
+| OEM laptop, monitor, and chassis RGB (`oem_rgb.rs`) | **experimental** (mock-tested, source-derived): volatile RAM-only backends wired into `neuron-host`'s lighting bridge (`OemSink`) and `neuron universal light`, running automatically under `writes_paused()` and workplace policy (no env opt-in); `AsusAura` sends 64B feature reports |
 | outbound OpenRGB SDK client (`openrgb-remote:*` surfaces) | **experimental** (mock-tested): v0–v5 client, hotplug, and 3-layer loop avoidance pass unit and mock-server tests; try it against a live OpenRGB server and report back |
 | debounce | **no known opcode**: bails with a "needs RE" note, never a blind write |
 | saving binds into an onboard slot | **known, unused**: `02/0C` slots 1–5 persist across power cycles, but neuron keeps binds volatile |
@@ -278,6 +279,6 @@ things it doesn't do, so you know before you install:
 - **more, never bloat.** every background cost has to earn itself, and extra features only ship on the shared spine, deliberate and low-level.
 - novelty done well (spellweaving, radial, the open effects engine, Luma-T) is the fun. reheated gimmicks are not.
 - started on my desk. i'm building the tools to make it work on more of yours, one verified device at a time.
-- **where it's heading:** the experimental universal hardware spine (`neuron universal`, `forensics`, descriptor-first HID codecs, Hall-effect keyboards, creator decks, MIDI, WLED/Art-Net, and WYVRN) now lives on `main` ready for real-hardware experiments; full Linux runtime parity, macOS, and wider physical testing are next.
+- **where it's heading:** on `main`, the shared hardware layer now ships experimental discovery and lighting tools (`neuron universal`, `forensics`, `light`), OEM RAM-only RGB surfaces wired into `neuron-host`'s lighting bridge, native WYVRN event handling (with the Kraken V4 Pro Sensa sink registered behind `NEURON_SENSA_WRITE=1`), and a wider catalogue of experimental peripheral codecs waiting for real-hardware runs ([status →](docs/STATUS.md)). full Linux runtime parity, macOS, and wider physical testing are next.
 
 built from first principles because the alternative is a 2GB login screen for a mouse.

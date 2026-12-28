@@ -1316,7 +1316,7 @@ impl CapabilityBackend for RazerBackend {
 
     fn write_polling_hz(&self, hz: u16) -> Result<u16> {
         crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(0x1532))?;
-        let actual = if self.0.def.has_command("polling2") {
+        let actual = if hz > 1000 && capability::polling_rate_hz_hires(&self.0).is_some() {
             capability::set_polling_hz_hires(&self.0, u32::from(hz))?
         } else {
             capability::set_polling_hz(&self.0, u32::from(hz))?
@@ -2331,6 +2331,7 @@ impl UniversalDeviceRouter {
                             if let Some(map) = &candidate.report_map {
                                 if let Some(ctrl) =
                                     SimpleHapticsController::discover(map, candidate.name.clone())
+            .map(|c| c.with_vid(Some(candidate.link.vid)))
                                 {
                                     return Some(Box::new(ctrl));
                                 }
@@ -2417,6 +2418,7 @@ impl UniversalDeviceRouter {
         if hints.contains(&DescriptorProbeHint::HidHaptics) {
             if let Some(map) = &candidate.report_map {
                 if let Some(ctrl) = SimpleHapticsController::discover(map, candidate.name.clone()) {
+            let ctrl = ctrl.with_vid(Some(candidate.link.vid));
                     return Some(Box::new(ctrl));
                 }
             }

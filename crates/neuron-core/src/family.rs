@@ -130,6 +130,9 @@ fn holding(dev: &Device) -> Option<Arc<Mutex<Slot>>> {
 /// neuron paints. `None` when neuron doesn't hold the unit that way; the caller sets the board.
 pub(crate) fn set_level(dev: &Device, level: u8) -> Option<Result<()>> {
     let slot = holding(dev)?;
+    if let Err(e) = crate::safety::gate_write(crate::safety::WriteClass::Lighting, Some(dev.def.vendor_id)) {
+        return Some(Err(e));
+    }
     let mut slot = lock(&slot);
     match slot.link.as_mut()? {
         Link::Via(v) => v.set_level(dev.transport(), level),

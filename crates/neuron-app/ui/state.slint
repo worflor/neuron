@@ -224,16 +224,13 @@ export global State {
     in-out property <string> dpi-stages-note: "not read from device yet";
     callback dpi-stages-edited(string);              // re-parse the list into dpi-stage-nums
     callback apply-dpi-stages(string, int);
-    // SCROLL / HyperScroll stages (gated until class 0x0B is hardware-verified). Default is the
-    // honest "nothing persisted yet" dash (matches `sniper-button`'s unset convention) — the launch
-    // `scroll_stage` reconcile unit (glue.rs) publishes this every launch since no code path
-    // persists a chosen table anywhere (no getter, no Profile/Prefs field) to assert instead.
+    // SCROLL / HyperScroll active stage (wire-confirmed 0x15/0x00, read back via 0x15/0x80 & 0x81).
+    in-out property <int> scroll-stage-active: -1;     // -1 unread / 1..=count
+    in-out property <int> scroll-stage-count: 0;       // 0 unread
+    callback apply-scroll-stage(int);
+    // Retained for legacy apptest/state bindings; WHEEL MODE now uses active stage selection above.
     in-out property <string> scroll-stages: "—";
     in-out property <bool> scroll-stages-valid: false;
-    // Whether the note is a COMPLAINT (bad input) rather than a statement of where we are. Distinct
-    // from `!valid`: an unread table and an empty field are both un-appliable without anyone having
-    // done anything wrong, and colouring those danger-red accuses the user of a mistake they didn't
-    // make. Only this flag may tint the note.
     in-out property <bool> scroll-stages-error: false;
     in-out property <string> scroll-stages-note: "not read from the mouse yet";
     callback scroll-stages-edited(string);
@@ -244,7 +241,7 @@ export global State {
     callback capture-sniper-button();
     callback save-sniper(float);
     callback unbind-sniper();       // drop the sniper rule (the split button's right half)
-    // SLEEP / idle-off timer (seconds). Read-back shown; write verify-gated (NEURON_IDLE_WRITE).
+    // SLEEP / idle-off timer (seconds). Hardware-confirmed on Naga V2 Pro; read-back verified.
     in-out property <float> idle-secs: 300;
     in-out property <string> idle-secs-text: "—";
     in-out property <bool> idle-secs-valid: false;
@@ -253,8 +250,7 @@ export global State {
     in-out property <string> idle-readout: "—";       // live read of the current device value
     callback idle-edited(string);
     callback apply-idle(float);
-    // HYPERPOLLING rate. 0 = unknown (nothing read it, no profile carries one). Verify-gated
-    // (NEURON_INGAME_POLL_WRITE).
+    // HYPERPOLLING rate. 0 = unknown (nothing read it, no profile carries one). Probed via 0x00/0xC0.
     in-out property <float> ingame-wired-hz: 0;
     callback apply-ingame-polling(float);
     // GAMING MODE / disable-alt-tab (host-side LL hook, no device write).
@@ -272,8 +268,7 @@ export global State {
     // flip the keyboard's FIRMWARE game mode (the device-side Win-key kill). The glue writes via the
     // verify-gated capability setter, re-reads device truth, and updates game-mode-on to match.
     callback toggle-game-mode();
-    // LIFT-OFF distance — REAL verify-gated write (symmetric low/med/high). Verify-gated +
-    // env-gated (NEURON_LOD_WRITE) until confirmed on hardware; the read-back is the safety net.
+    // LIFT-OFF distance — symmetric low/med/high; pre-flight selector verified + read-back checked.
     in-out property <int> lod-level: -1;               // -1 unread / 0 low / 1 medium / 2 high
     in-out property <string> lod-readout: "—";         // live read of the current device level
     callback apply-lod(int);

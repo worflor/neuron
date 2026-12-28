@@ -66,6 +66,21 @@ pub enum UniversalCmd {
     },
     /// Read-only hardware forensics: SMBIOS Type 0/1/2 board identity & cross-bus USB/I2C HID RGB classification
     Forensics,
+    /// Push a volatile RAM-only RGB colour (or --off) to a matching OEM RGB device
+    Light {
+        /// Optional USB VID filter in hex (e.g. 0x0b05 or 0b05)
+        #[arg(long)]
+        vid: Option<String>,
+        /// Optional USB PID filter in hex (e.g. 0x19b6 or 19b6)
+        #[arg(long)]
+        pid: Option<String>,
+        /// RGB hex colour (e.g. #ff4080 or ff4080)
+        #[arg(long, conflicts_with = "off")]
+        hex: Option<String>,
+        /// Send blackout / restore firmware lighting
+        #[arg(long)]
+        off: bool,
+    },
 }
 
 #[derive(Serialize)]
@@ -129,7 +144,7 @@ const SUPPORTED_FAMILIES: &[ProtocolFamilyRow] = &[
     ProtocolFamilyRow { id: "osc", transport: "LAN / Loopback UDP (OSC 1.0)", status: EXP_MOCK, coverage: "Open Sound Control 1.0 binary messages & bundles (X32/XR18, TotalMix, TouchOSC, VRChat, DAWs)" },
     ProtocolFamilyRow { id: "lifx-lan", transport: "LAN UDP (:56700 binary)", status: EXP_MOCK, coverage: "Zero-cloud LIFX bulbs/strips/beams (49B SetColor & 42B SetLightPower stack frames)" },
     ProtocolFamilyRow { id: "govee-lan", transport: "LAN UDP (:4003 JSON)", status: EXP_MOCK, coverage: "Zero-cloud Govee LAN desk strips, light bars & lamps (turn, brightness, colorwc)" },
-    ProtocolFamilyRow { id: "uvc-camera", transport: "USB UVC 1.5 (V4L2 / Win KS)", status: EXP_MOCK, coverage: "Webcam exposure, white balance, focus, zoom & PTZ presets (Logitech/Elgato/generic UVC)" },
+    ProtocolFamilyRow { id: "uvc-camera", transport: "USB UVC 1.5 (Linux V4L2; Win KS unwired)", status: EXP_MOCK, coverage: "Webcam exposure, white balance, focus, zoom & PTZ presets (Logitech/Elgato/generic UVC)" },
     ProtocolFamilyRow { id: "mcu-hui", transport: "USB-MIDI 1.0 (MCU & HUI)", status: EXP_MOCK, coverage: "Motorized 14-bit faders, touch-lockout, V-Pot LED rings & 2x56 LCD scribble strips" },
     ProtocolFamilyRow { id: "hid-digitizer", transport: "USB HID (Page 0x0D)", status: EXP_MOCK, coverage: "Pen tablets & digitizers: active-area affine mapping, pressure curves, barrel/eraser edges (Wacom/Huion/XP-Pen)" },
     ProtocolFamilyRow { id: "mqtt", transport: "LAN TCP (:1883 MQTT 3.1.1)", status: EXP_MOCK, coverage: "Zero-dep binary MQTT 3.1.1 local bridge & Home Assistant Auto-Discovery" },
@@ -191,6 +206,9 @@ pub fn run(action: UniversalCmd) -> Result<()> {
         UniversalCmd::PairWiimote { guest } => run_pair_wiimote(guest),
         UniversalCmd::PairDs3 { host_mac } => run_pair_ds3(&host_mac),
         UniversalCmd::Forensics => run_forensics(),
+        UniversalCmd::Light { vid, pid, hex, off } => {
+            run_light(vid.as_deref(), pid.as_deref(), hex.as_deref(), off)
+        }
     }
 }
 
@@ -1066,4 +1084,120 @@ fn run_forensics() -> Result<()> {
             );
         }
     })
+}
+
+fn parse_rgb_hex(raw: &str) -> Result<[u8; 3]> {
+    let trimmed = raw.trim();
+    let s = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("invalid --hex colour '{raw}' (expected RRGGBB or #RRGGBB)");
+    }
+    Ok([
+        u8::from_str_radix(&s[0..2], 16)?,
+        u8::from_str_radix(&s[2..4], 16)?,
+        u8::from_str_radix(&s[4..6], 16)?,
+    ])
+}
+
+#[derive(Serialize)]
+struct OemLightResult {
+    name: String,
+    vid: String,
+    pid: String,
+    family: &'static str,
+    action: String,
+}
+
+fn run_light(
+    vid_filter: Option<&str>,
+    pid_filter: Option<&str>,
+    hex: Option<&str>,
+    off: bool,
+) -> Result<()> {
+    use neuron::oem_rgb::{
+        family_name, family_slug, match_oem_rgb_collection, OemKeyboardRgbBackend,
+    };
+
+    if !off && hex.is_none() {
+        anyhow::bail!("pass --hex RRGGBB or --off");
+    }
+    let rgb = match hex {
+        Some(h) => Some(parse_rgb_hex(h)?),
+        None => None,
+    };
+    let vid_want = vid_filter
+        .map(|s| parse_hex_u16_filter("--vid", s))
+        .transpose()?;
+    let pid_want = pid_filter
+        .map(|s| parse_hex_u16_filter("--pid", s))
+        .transpose()?;
+
+    let hids = transport::enumerate()?;
+    let mut seen_units = std::collections::HashSet::new();
+    let mut results = Vec::new();
+    for hid in hids {
+        if vid_want.is_some_and(|v| hid.vid != v) || pid_want.is_some_and(|p| hid.pid != p) {
+            continue;
+        }
+        let Some(family) = match_oem_rgb_collection(&hid) else {
+            continue;
+        };
+        if !seen_units.insert(hid.instance()) {
+            continue;
+        }
+        let name = if hid.product.trim().is_empty() {
+            family_name(family).to_string()
+        } else {
+            hid.product.trim().to_string()
+        };
+        let tx = transport::open_path(&hid.path)?;
+        let backend = OemKeyboardRgbBackend::new(Some(name.clone()), hid.vid, family, tx);
+        let action = if off {
+            backend.blackout()?;
+            "off".to_string()
+        } else {
+            let color = rgb.unwrap_or([0, 0, 0]);
+            let led_count = match backend.zone_geometry() {
+                neuron::facet::ZoneGeometry::Single => 1,
+                neuron::facet::ZoneGeometry::Linear { count } => usize::from(count).max(1),
+                neuron::facet::ZoneGeometry::Matrix { rows, cols } => {
+                    (usize::from(rows) * usize::from(cols)).max(1)
+                }
+                neuron::facet::ZoneGeometry::Spatial3D { positions_um, .. } => {
+                    positions_um.len().max(1)
+                }
+            };
+            let px = vec![color; led_count];
+            backend.push_rgb_frame(&px)?;
+            format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2])
+        };
+        results.push(OemLightResult {
+            name,
+            vid: format!("0x{:04x}", hid.vid),
+            pid: format!("0x{:04x}", hid.pid),
+            family: family_slug(family),
+            action,
+        });
+    }
+    if results.is_empty() {
+        anyhow::bail!("no matching OEM RGB HID device found");
+    }
+    out::emit(&results, || {
+        for r in &results {
+            println!("{} ({}:{}, {}) -> {}", r.name, r.vid, r.pid, r.family, r.action);
+        }
+    })
+}
+
+#[cfg(test)]
+mod light_tests {
+    use super::parse_rgb_hex;
+
+    #[test]
+    fn parse_rgb_hex_accepts_hash_and_rejects_bad_lengths() {
+        assert_eq!(parse_rgb_hex("#ff4080").unwrap(), [0xFF, 0x40, 0x80]);
+        assert_eq!(parse_rgb_hex("0a0B0c").unwrap(), [0x0A, 0x0B, 0x0C]);
+        assert!(parse_rgb_hex("#fff").is_err());
+        assert!(parse_rgb_hex("zzzzzz").is_err());
+    }
 }

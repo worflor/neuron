@@ -3127,7 +3127,7 @@ fn fan_cmd(reg: &Registry, rpm: Option<u16>, off: bool, pid: Option<&str>) -> Re
                 "pid": format!("{:04x}", d.pid),
                 "action": "off",
             }),
-            || say!("cooling pad fan stopped (0x0D/0x10 at tx=0x02; lighting left active)."),
+            || say!("fan off/release command sent (0x0D/0x10; lighting left on)."),
         );
     }
     let gated = !writes::cooling_pad_fan_write_enabled();

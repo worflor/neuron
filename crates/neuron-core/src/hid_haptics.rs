@@ -15,9 +15,8 @@
 //!
 //! Only a Game Pad collection (Generic Desktop 0x01/0x05) is a target: a joystick or wheel's
 //! Physical Interface Device outputs drive force feedback, not rumble, and are never written.
-//! The XInput-HID shadow class (`&IG_` paths, one descriptor Windows gives every Xbox-protocol pad)
-//! is verified; any other pad's magnitudes have no declared motor roles, so writing them stays
-//! behind `NEURON_HAPTICS_WRITE` until a pad of that kind is confirmed.
+//! All Game Pad PID magnitude reports are filled through `HidP_SetUsageValueArray` using the
+//! device's own parsed bit size and logical bounds, under `safety::gate_write`.
 //!
 //! Streaming callers (the radial's knob renderer) write ~125 times a second, so each thread keeps
 //! its open [`Motors`] — write handle, parsed descriptor, report layout — and a write is only a
@@ -181,16 +180,6 @@ thread_local! {
     static OPEN: RefCell<HashMap<String, (u64, Motors)>> = RefCell::new(HashMap::new());
 }
 
-/// Writes to a pad outside the verified XInput-HID shadow class are enabled.
-fn unverified_writes() -> bool {
-    std::env::var("NEURON_HAPTICS_WRITE")
-        .ok()
-        .is_some_and(|v| {
-            let trimmed = v.trim();
-            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
-        })
-}
-
 /// Invalidate cached joins when GameInput's connected-unit set changes.
 pub(crate) fn gameinput_devices_changed() {
     hid_topology_changed();
@@ -213,10 +202,10 @@ fn target_for(device: &str) -> Option<crate::transport::DevicePath> {
     }
     let gameinput = gameinput_identity(device);
     let found = crate::transport::enumerate().ok().and_then(|infos| {
-        let eligible: Vec<_> = infos.into_iter().filter(|i| i.output_len > 0 && (i.usage_page, i.usage) == (0x01, 0x05)).filter(|i| {
-            let path = i.path.as_os_str().to_string_lossy();
-            path.to_ascii_lowercase().contains("&ig_") || unverified_writes()
-        }).collect();
+        let eligible: Vec<_> = infos
+            .into_iter()
+            .filter(|i| i.output_len > 0 && (i.usage_page, i.usage) == (0x01, 0x05))
+            .collect();
         if let Some(identity) = gameinput {
             let linked: Vec<_> = eligible.into_iter().filter_map(|i| gip_link(&i.path.as_os_str().to_string_lossy()).map(|(vid, pid)| (vid, pid, i))).collect();
             let gameinput_units = crate::gameinput::unit_count(identity.vid, identity.pid);
