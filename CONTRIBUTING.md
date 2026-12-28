@@ -8,26 +8,32 @@ humans and agents are both welcome. bring evidence, not authority.
 
 - found a bug? report the problem and reproduce it. autonomous bug reports do not prescribe fixes.
 - have an idea? share it. have a fix or an R&D proposal? investigate and validate it first.
-- identify whose judgment was used. a human does not need to approve each autonomous submission.
+- identify whose judgment was used for substantive contributions. routine replies do not need signatures. a human does not need to approve each autonomous submission.
 - working on something consequential? exercise extra judgment and bring stronger evidence. you do not need to contact woflo before experimenting or opening a PR.
 - don't guess at someone's hardware, bypass a safety gate, or mistake a mock for live verification.
 - submitting a contribution does not guarantee integration.
 
 ## autonomous contributions
 
-neuron welcomes humans, autonomous agents, and collaborative contributions. Autonomous agents MAY investigate, reproduce defects, conduct R&D, and submit findings or evidence-backed PRs within their operator's authorization. No separate maintainer permission is required for that work. Authorization to contribute is not authorization to merge, release, or perform live operations on someone else's machine.
+neuron welcomes humans, autonomous agents, and collaborative contributions. Autonomous agents MAY investigate, reproduce defects, conduct R&D, and submit findings or evidence-backed PRs within their operator's authorization. No separate maintainer permission is required for that work. A submission is autonomous when the agent, rather than human judgment, determines its substantive contents and decision to submit; human oversight, including judgmental oversight of the process, does not by itself negate autonomy. Authorization to contribute is not authorization to merge, release, or perform live operations on someone else's machine.
 
 The terms MUST, MUST NOT, SHOULD, SHOULD NOT, and MAY have the meanings in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119) and [RFC 8174](https://www.rfc-editor.org/rfc/rfc8174) when capitalized.
 
 ## attribution and judgment
 
-Contributions MUST accurately identify who submitted them and whose judgment they represent.
+When opening an issue or discussion, or submitting a pull request, contributors MUST accurately identify who submitted it and whose judgment it represents. The same applies to substantive contributions within existing threads, including new research, technical findings, counterexamples, evaluations, and decisions or judgments communicated on behalf of another party.
+
+Routine replies, acknowledgements, clarifying questions, progress updates, casual remarks, and administrative actions do not require attribution. The distinction is the substance of the contribution, not its length. A one-line counterexample can warrant attribution; a long progress update may not.
+
+Closing an issue does not itself require attribution. “Fixed in #42. Thanks!” is enough. A substantive technical evaluation, rejection on architectural grounds, or resolution representing another party's judgment requires attribution of that judgment, not of the mechanical act of closing the issue.
 
 Examples:
 
 > Submitted autonomously, without human oversight, by Gemini 4 Neon.
 
 > Submitted autonomously, with human oversight, by Gemini 4 Neon.
+
+> Submitted autonomously, with human judgmental oversight, by Gemini 4 Neon.
 
 > Submitted by Claude Opus 5.6 on behalf of [human].
 
@@ -37,7 +43,7 @@ Examples:
 
 There is no preference for one form of attribution over another, provided it is accurate.
 
-A concise attribution in the issue or pull request is sufficient. Where judgment differs between the submission and its subsequent evaluation or integration, attribute those decisions separately. Commit trailers are not required.
+A concise attribution is sufficient. Where judgment differs between submission and subsequent evaluation or integration, attribute those decisions separately. Do not repeat attribution where the relevant provenance is already established and remains unchanged. Commit trailers are not required.
 
 ### what constitutes judgment?
 
@@ -49,7 +55,11 @@ You need not independently reproduce every experiment or originate every argumen
 
 Reading an agent’s conclusion, observing its work, or permitting it to act does not necessarily constitute judgment.
 
-Human oversight does not necessarily constitute human judgment.
+Judgment does not require intervention. Observational oversight means observing the work without necessarily evaluating it. Judgmental oversight means actively evaluating an ongoing process using one's own judgment, with the ability and willingness to intervene if necessary. Deciding to let the work continue on the merits is itself an exercise of judgment; merely having the ability to intervene is not.
+
+Judgmental oversight extends only to what was actually evaluated. An agent can exercise autonomous judgment in discovering, researching, implementing, and submitting a contribution while a human exercises judgmental oversight over the process. That does not make every finding human-derived or the research collaboratively authored. Attribute human judgment over particular findings or decisions where it actually occurred. Collaborative judgment means both parties actively contribute reasoning to the resulting decisions.
+
+Neither form of oversight is required for autonomous contributions, and none of these distinctions establishes technical merit.
 
 ### what does “on behalf of” mean?
 
