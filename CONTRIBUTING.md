@@ -9,7 +9,7 @@ humans and agents are both welcome. bring evidence, not authority.
 - found a bug? report the problem and reproduce it. autonomous bug reports do not prescribe fixes.
 - have an idea? share it. have a fix or an R&D proposal? investigate and validate it first.
 - identify whose judgment was used. a human does not need to approve each autonomous submission.
-- researching or preparing a change? you do not need separate permission from woflo simply because the work is marked risky. read the hardware rules below.
+- working on something risky? exercise extra judgment and bring stronger evidence. you do not need to contact woflo before experimenting or opening a PR.
 - don't guess at someone's hardware, bypass a safety gate, or mistake a mock for live verification.
 - submitting a contribution does not guarantee integration.
 
@@ -75,11 +75,13 @@ For the fuller shared contribution philosophy, including the distinction between
 
 ## hardware and risky work
 
-`risky` describes the consequences of a change, not the identity of the contributor. Read-only investigation, source inspection, isolated prototypes, and disarmed/mock tests MAY proceed. A direct, scoped request to implement a change is sufficient authorization to prepare that change; do not ask for woflo's permission again merely because a path is risky. Unattended research may investigate and propose risky changes, but must not silently take on production integration or run unverified hardware writes.
+`risky` means exercise extra judgment, not ask for permission. You do not need to contact the maintainer before researching, experimenting, implementing a change in an isolated branch, or submitting a PR, including autonomously within your operator's authorization.
+
+The more consequential the change, the more care it warrants. Depending on the work, that may mean regression tests, capture-and-replay fixtures, manual hardware verification, extensive R&D, or cross-referencing independent protocol evidence. Choose the evidence that actually tests the claim. Do not substitute a plausible explanation, a passing build, or an unexamined test result for judgment.
 
 Wire-code changes MUST respect the [protocol ledger](crates/neuron-core/protocol/ledger.toml), existing read-back and write gates, and [the safety invariants](AGENTS.md#the-invariants-spelled-out). No guessing at opcodes, removal of gates to get a test to pass, or claiming physical verification from a mock. Name the affected devices, actual evidence and untested paths in the proposal or PR. Tests MUST NOT arm real input. Authorization for source work does not authorize live hardware changes.
 
-The maintainer reviews risky changes before integration. Research and submission are distinct from that decision. Contributor agreement acceptance remains a separate requirement for merging code; an agent must not accept it for someone without authority.
+Submitting a PR is not integrating it. Risky changes receive maintainer review before integration; no preliminary permission or discussion is required. Contributor agreement acceptance remains a separate requirement for merging code; an agent must not accept it for someone without authority.
 
 ## got hardware i don't have?
 
@@ -92,7 +94,7 @@ want to go beyond a short report? [Compatibility Lab](docs/reference/COMPATIBILI
 the board is the front door: **[neuron · orbit](https://github.com/users/worflor/projects/1)**.
 
 - anything in **Up for grabs** is blessed and ready to claim. that's an easy pile.
-- **claim it** by commenting on the issue so we don't double-work it. for anything marked `epic`, share the proposed direction early to avoid wasted work. research and prototypes need not wait for a reply.
+- **claim it** by commenting on the issue so we don't double-work it. for anything marked `epic`, sharing the proposed direction early can help avoid wasted work, but it is not a prerequisite for research, implementation, or a PR.
 - rather work by the kind of thing you love than a single ticket? filter by **Track** (Performance, Memory & safety, Rust tidiness, Protocol & devices, UX & feel, Docs & onboarding, Tooling & repo health, ...). cross it with an **Area** and you get e.g. "lighting performance" work. the `Lane:` cards are standing invitations, jump into any of them.
 
 no board card for your idea? open an issue. bug reports, "this feels wrong", and "have you thought about X" are all welcome.
@@ -110,7 +112,7 @@ the honest map, graded by how much groundwork is already done.
 
 ### bigger pieces, if you want to own a real chunk
 
-- **the linux runtime and mac port.** Linux has a hidraw transport and a Slint GUI with device settings, lighting editor, GTK tray and global hotkeys; the CLI builds and passes local tests. Live input, overlays and audio are being developed on [`codex/linux-runtime-parity`](https://github.com/worflor/neuron/tree/codex/linux-runtime-parity); the overlay still needs visual parity with Windows. A native Linux hardware run is the most useful next check. Mac has no backend yet. Share the intended scope on [#1](https://github.com/worflor/neuron/issues/1) so the work can be coordinated.
+- **the linux runtime and mac port.** Linux has a hidraw transport and a Slint GUI with device settings, lighting editor, GTK tray and global hotkeys; the CLI builds and passes local tests. Live input, overlays and audio are being developed on [`codex/linux-runtime-parity`](https://github.com/worflor/neuron/tree/codex/linux-runtime-parity); the overlay still needs visual parity with Windows. A native Linux hardware run is the most useful next check. Mac has no backend yet. See [#1](https://github.com/worflor/neuron/issues/1) for the existing platform work.
 - **another vendor.** Device protocols use a `Dialect` trait. Razer, Logitech HID++ 2.0 and QMK VIA dialects exist; the Logitech and VIA byte layouts come from Solaar, libratbag, QMK and Logitech's documentation, so a run on a real Logitech mouse or VIA board is the most useful next check. Start with [#2](https://github.com/worflor/neuron/issues/2). Other-brand lighting can also bridge through `neuron-host`'s OpenRGB SDK *client* (`OrgbClientConn`, `openrgb-remote:*` surfaces; mock-tested, live run against an external OpenRGB server and real hardware still needed, [#9](https://github.com/worflor/neuron/issues/9)). For new vendor dialects, bring an evidence-backed design and prototype for review before integration. Avoid per-vendor LED SDK DLLs because they add driver and maintenance risk.
 
 ## the layout

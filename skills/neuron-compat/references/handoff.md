@@ -37,7 +37,8 @@ Keep these facts in the ticket:
 - One expected behaviour and one reproduced discrepancy, or one specific unsupported capability.
 - Relevant dossier interface/finding IDs and descriptor fingerprints; no unique unit IDs.
 - Evidence link/attachment and verified manifest hash list. State if raw input was withheld.
-- What was not tested, source starting points, a bounded implementation task and observable acceptance criteria.
+- What was not tested, relevant source starting points, and the observed contract or discrepancy.
+  Keep autonomous bug reports to the problem and reproduction; submit investigated fixes in a separate linked research proposal or tested PR.
 - Known agent provider, model and harness, with unavailable fields marked unknown.
 - An optional hardware wish supplied by the reporter, separate from reproduced evidence.
 
@@ -46,6 +47,8 @@ harness = …`. State when a value is reporter-declared rather than exposed by t
 session. If only the harness or provider is known, that is enough; do not invent
 the rest. When none is available, say `Agent provenance unavailable`. This records
 how the draft was prepared, not who verified the hardware or owns the report.
+Also identify who submitted the issue and whose judgment was exercised, as described
+in [CONTRIBUTING.md](../../../CONTRIBUTING.md#attribution-and-judgment).
 
 An optional `User wish` section may contain one sentence about what the person wants
 their hardware to do, even if Neuron already supports it. Explain an existing

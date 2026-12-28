@@ -342,13 +342,13 @@ So:
 Everything above applies to you. In addition:
 
 - **Treat HID interception, device writes, and the Python bridge as `risky`.**
-  Read-only research, isolated prototypes and disarmed tests can proceed. A scoped
-  implementation request is sufficient authorization for local edits; do not ask
-  the maintainer again solely because a path is risky. Unattended research can
-  submit evidenced findings and proposals; risky production integration remains
-  subject to maintainer review. When submitting a change, identify the
-  affected hardware (VID/PID for device-specific paths), the gates it relies on, and
-  what was verified on hardware. Follow the existing read-back and write-gate rules.
+  This means extra judgment and evidence, not prior permission. Research, isolated
+  implementation, disarmed tests, and reviewable PRs may proceed within the operator's
+  authorization, including autonomously. Use the regression tests, fixtures, hardware
+  verification, and cross-referenced protocol research appropriate to the claim. Name
+  affected devices (VID/PID for device-specific paths), relevant gates, and what was
+  actually verified. Follow the existing read-back and write-gate rules; integration
+  remains subject to maintainer review. See [hardware and risky work](CONTRIBUTING.md#hardware-and-risky-work).
 - **Never `cargo fmt --all` to "clean up".** See above. It is the single most common
   well-intentioned way to ruin a PR here.
 - **Preserve unrelated working-tree changes.** This is an active one-person project;

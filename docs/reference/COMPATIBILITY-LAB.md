@@ -182,7 +182,9 @@ Additional recipes should use this service rather than parallel hardware control
 2. State whether it reads OS metadata, observes input, sends recognized getters
    or changes device state. An output report's declared size is never its semantics.
 3. Route through existing transport locks, ownership, protocol and safety gates.
-   Interception and device-write changes require owner approval under `AGENTS.md`.
+   Interception and device-write changes are `risky`: exercise extra judgment and
+   bring appropriate evidence under [the contribution policy](../../CONTRIBUTING.md#hardware-and-risky-work).
+   Research and PRs need no prior maintainer approval; live operations retain their gates.
 4. Keep typed outcomes separate from errors and physical observations. Missing or
    timed-out evidence must remain unknown.
 5. Define local retention, an export allowlist and offline fixtures before exposing

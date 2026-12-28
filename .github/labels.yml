@@ -75,7 +75,7 @@ tier3:
     description: Opt-in for bounded Free Time proposals. Never authorizes merge.
   - name: risky
     color: E99695
-    description: Touches HID interception, device writes, or Python bridge; evidence and review required before integration.
+    description: Touches HID interception, device writes, or Python bridge; extra judgment and evidence, not prior permission.
   - name: autonomously-derived
     color: D3DDE0
     description: Created during an autonomous session (not owner-directed or interactive).
