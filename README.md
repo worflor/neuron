@@ -260,8 +260,9 @@ on linux, [OpenRazer](https://github.com/openrazer/openrazer) is the mature opti
 | thumb-grid binds in firmware (`02/0C`) | **proven** on the Naga V2 Pro: volatile, **normal mode only**, read back via `02/8C` and re-applied on connect/wake |
 | in-game hi-res polling · scroll *stage* table · snap-tap (SOCD) | **gated** behind `NEURON_*_WRITE` until a capture confirms; payloads unit-tested |
 | Razer Laptop Cooling Pad (`1532:0F43`) | **experimental** (mock-tested, source-derived): native effects + brightness on LED `0x00`, `0x0D/0x01` + `0x0D/0x10` fan control gated behind `NEURON_COOLING_PAD_FAN_WRITE=1` (no tachometer); not yet run on real hardware |
-| colour on Logitech (HID++ per-key and zones), QMK (VIA, VialRGB) and HID LampArray devices | **experimental** (source-derived): RAM-only writes the open-source projects agree on, read back where the protocol can; not yet run on a real device |
-| outbound OpenRGB SDK client (`openrgb-remote:*` surfaces) | **experimental** (mock-tested): v0–v5 client, hotplug, and 3-layer loop avoidance pass unit and mock-server tests; not yet run against a live OpenRGB server |
+| colour on Logitech (HID++ per-key and zones), QMK (VIA, VialRGB) and HID LampArray devices | **experimental** (source-derived): RAM-only writes the open-source projects agree on, read back where the protocol can; ready to test on real devices |
+| OEM laptop, monitor, and chassis RGB (`oem_rgb.rs`) | **experimental** (mock-tested, source-derived): volatile RAM-only backends; 9 newer families sit behind `NEURON_EXPERIMENTAL_OEM_WRITE=1` and `AsusAura` sends 64B feature reports |
+| outbound OpenRGB SDK client (`openrgb-remote:*` surfaces) | **experimental** (mock-tested): v0–v5 client, hotplug, and 3-layer loop avoidance pass unit and mock-server tests; try it against a live OpenRGB server and report back |
 | debounce | **no known opcode**: bails with a "needs RE" note, never a blind write |
 | saving binds into an onboard slot | **known, unused**: `02/0C` slots 1–5 persist across power cycles, but neuron keeps binds volatile |
 
@@ -277,6 +278,6 @@ things it doesn't do, so you know before you install:
 - **more, never bloat.** every background cost has to earn itself, and extra features only ship on the shared spine, deliberate and low-level.
 - novelty done well (spellweaving, radial, the open effects engine, Luma-T) is the fun. reheated gimmicks are not.
 - started on my desk. i'm building the tools to make it work on more of yours, one verified device at a time.
-- **where it's heading (not shipped yet):** a broader universal hardware spine (richer HID descriptor handling, Hall-effect/analog keyboards, creator decks, MIDI, networked desk lighting like WLED/Art-Net, Linux runtime parity, and handhelds like Steam Deck). still in development or planned until merged and verified on hardware.
+- **where it's heading:** the experimental universal hardware spine (`neuron universal`, `forensics`, descriptor-first HID codecs, Hall-effect keyboards, creator decks, MIDI, WLED/Art-Net, and WYVRN) now lives on `main` ready for real-hardware experiments; full Linux runtime parity, macOS, and wider physical testing are next.
 
 built from first principles because the alternative is a 2GB login screen for a mouse.

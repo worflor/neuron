@@ -64,6 +64,7 @@ fn rule(control: &str, emblem: &str, device: &str, action: &str, kind: &str, lay
         kind: kind.into(),
         removable: true,
         every: false,
+        fair_play: kind == "game",
     }
 }
 

@@ -3702,8 +3702,8 @@ note = "Nintendo Wii Remote and Switch Pro/Joy-Con backends."
 file = "oem_rgb.rs"
 risk = "lighting"
 status = "experimental"
-ungated_debt = "Volatile OEM laptop RGB writes gated by safety::writes_paused() and WorkplacePolicy; spec-derived, not yet run on real hardware."
-note = "OEM keyboard RGB backends (AlienFX ELC, Lenovo Legion, etc.)."
+gate = "NEURON_EXPERIMENTAL_OEM_WRITE"
+note = "OEM keyboard/monitor/hub RGB backends (legacy AlienFX ELC / Legion 4-zone / Legion 7 / Evision / HyperX / AsusAura / RoyalKludge remain policy- and writes_paused-gated; 9 newer families require NEURON_EXPERIMENTAL_OEM_WRITE=1). Experimental, not yet run on real hardware."
 
 [[experimental_module]]
 file = "pos_rhythm_scales.rs"

@@ -3993,6 +3993,7 @@ fn device_cooling_pad_fits_at_min_width() {
     st.set_sel_can_fan(true);
     st.set_fan_rpm(1500.0);
     st.set_fan_write_enabled(false);
+    st.set_selected_device_visual_ready(false);
     st.set_page(0);
     st.set_window_shown(true);
     app.window().set_size(slint::LogicalSize::new(900.0, 900.0));
@@ -4001,7 +4002,8 @@ fn device_cooling_pad_fits_at_min_width() {
         std::thread::sleep(std::time::Duration::from_millis(60));
         slint::platform::update_timers_and_animations();
     }
-    snap(&app).expect("Cooling pad device card fits at 900px width");
+    let f = snap(&app).expect("Cooling pad device card fits at 900px width");
+    save_shot_opt("cooling-pad-device", &f);
 }
 
 #[test]
@@ -4043,7 +4045,8 @@ fn lighting_native_only_fits_at_min_width() {
         std::thread::sleep(std::time::Duration::from_millis(60));
         slint::platform::update_timers_and_animations();
     }
-    snap(&app).expect("Native-only lighting card fits at 900px width");
+    let f = snap(&app).expect("Native-only lighting card fits at 900px width");
+    save_shot_opt("cooling-pad-lighting", &f);
 }
 
 #[test]
@@ -4085,7 +4088,8 @@ fn chromalab_open_drawer_fits_at_min_width() {
         std::thread::sleep(std::time::Duration::from_millis(60));
         slint::platform::update_timers_and_animations();
     }
-    snap(&app).expect("ChromaLab open drawer fits at 900px width");
+    let f = snap(&app).expect("ChromaLab open drawer fits at 900px width");
+    save_shot_opt("chromalab-open", &f);
 }
 
 #[test]
@@ -4109,7 +4113,8 @@ fn settings_connections_wyvrn_hint_fits_at_min_width() {
         std::thread::sleep(std::time::Duration::from_millis(60));
         slint::platform::update_timers_and_animations();
     }
-    snap(&app).expect("Connections WYVRN broker update hint fits at 900px width");
+    let f = snap(&app).expect("Connections WYVRN broker update hint fits at 900px width");
+    save_shot_opt("settings-wyvrn", &f);
 }
 
 #[test]
@@ -4138,12 +4143,217 @@ fn settings_openrgb_drawer_and_safety_notice_fits_at_min_width() {
     ])));
     st.set_page(3);
     st.set_window_shown(true);
+    app.window().set_size(slint::LogicalSize::new(900.0, 3200.0));
+    app.show().expect("show the window");
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        slint::platform::update_timers_and_animations();
+    }
+    let f = snap(&app).expect("OpenRGB remote drawer and safety notice fit at 900px width");
+    save_shot_opt("settings-openrgb-safety", &f);
+}
+
+fn save_shot_opt(name: &str, frame: &slint::SharedPixelBuffer<slint::Rgba8Pixel>) {
+    if let Some(dir) = std::env::var_os("NEURON_INSPECTOR_SHOTS") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create screenshot dir");
+        image::save_buffer(
+            dir.join(format!("{name}.png")),
+            frame.as_bytes(),
+            frame.width(),
+            frame.height(),
+            image::ColorType::Rgba8,
+        )
+        .expect("save screenshot");
+    }
+}
+
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
+fn device_blueprint_dna_strip_fits_at_min_width() {
+    use crate::ui::DeviceRow;
+    use slint::{Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
+    let _cwd = crate::testsupport::cwd_guard("apptest_device_blueprint_min_width");
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let _shared = glue::install(&app);
+    let st = app.global::<State>();
+    let spec = neuron::device_visual::HardwareVisualSpec {
+        kind: neuron::device_visual::VisualKind::Keyboard,
+        rows: 6,
+        cols: 22,
+        dims_mm: Some([444.0, 140.0, 36.0]),
+        mass_g: Some(1150.0),
+        connected: true,
+        cap_light: true,
+        cap_game_mode: true,
+        accent: [0x4a, 0xf2, 0xb0],
+        seed: 0x0221,
+        audio_level: -1.0,
+        ..Default::default()
+    };
+    let rgba = neuron::device_visual::render_rgba(&spec, 320, 136);
+    let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, 320, 136);
+    st.set_devices(ModelRc::new(VecModel::from(vec![DeviceRow {
+        name: "Razer Huntsman V3 Pro Full".into(),
+        codename: "Huntsman V3 Pro".into(),
+        pid: "0221".into(),
+        mode: "wired".into(),
+        connected: true,
+        firmware: "v2.04".into(),
+        brightness: "80%".into(),
+        icon: "keyboard".into(),
+        kind: "keyboard".into(),
+        cap_light: true,
+        cap_bright: true,
+        cap_bright_set: true,
+        cap_game_mode: true,
+        led_rows: 6,
+        led_cols: 22,
+        ..Default::default()
+    }])));
+    st.set_selected_device(0);
+    st.set_selected_device_name("Razer Huntsman V3 Pro Full".into());
+    st.set_selected_device_kind("keyboard".into());
+    st.set_sel_can_light(true);
+    st.set_sel_can_bright_set(true);
+    st.set_sel_can_game_mode(true);
+    st.set_selected_device_visual(Image::from_rgba8(buf));
+    st.set_selected_device_visual_ready(true);
+    st.set_selected_morph_finish("ANODIZED AL · ESTIMATED".into());
+    st.set_selected_morph_dims("444 × 140 × 36 mm · 1150 g".into());
+    st.set_selected_morph_ratios("3.17 : 1 · 108 keys".into());
+    st.set_selected_spatial_zone_count(108);
+    st.set_page(0);
+    st.set_window_shown(true);
     app.window().set_size(slint::LogicalSize::new(900.0, 900.0));
     app.show().expect("show the window");
     for _ in 0..4 {
         std::thread::sleep(std::time::Duration::from_millis(60));
         slint::platform::update_timers_and_animations();
     }
-    snap(&app).expect("OpenRGB remote drawer and safety notice fit at 900px width");
+    let f = snap(&app).expect("Device procedural blueprint DNA strip fits at 900px width");
+    save_shot_opt("device-blueprint", &f);
+}
+
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
+fn lighting_visitors_haptics_and_owners_fits_at_min_width() {
+    use crate::ui::SurfaceOwnerRow;
+    use slint::{ModelRc, VecModel};
+    let _cwd = crate::testsupport::cwd_guard("apptest_visitors_haptics_min_width");
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let _shared = glue::install(&app);
+    let st = app.global::<State>();
+    st.set_selected_device(0);
+    st.set_selected_device_name("Fixture Board".into());
+    st.set_sel_can_light(true);
+    st.set_grid_rows(6);
+    st.set_grid_cols(22);
+    st.set_host_enabled(true);
+    st.set_host_haptics_wideband(true);
+    st.set_host_haptics_available(true);
+    st.set_host_haptics_active(true);
+    st.set_host_haptics_profile(1);
+    st.set_host_haptics_intensity(0.75);
+    st.set_host_haptics_line("wideband: Kraken V4 Pro (gated: NEURON_SENSA_WRITE=1) · gamepad: Xbox Pad".into());
+    st.set_host_surface_owners(ModelRc::new(VecModel::from(vec![
+        SurfaceOwnerRow {
+            surface: "Razer Huntsman V3 Pro".into(),
+            winner: "WYVRN · Supported Game".into(),
+            runner_up: "your lighting".into(),
+            live: true,
+        },
+        SurfaceOwnerRow {
+            surface: "Razer Naga V2 Pro".into(),
+            winner: "your lighting".into(),
+            runner_up: "".into(),
+            live: false,
+        },
+    ])));
+    st.set_page(1);
+    st.set_window_shown(true);
+    app.window().set_size(slint::LogicalSize::new(900.0, 2800.0));
+    app.show().expect("show the window");
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        slint::platform::update_timers_and_animations();
+    }
+    let f = snap(&app).expect("Visitors haptics and ownership fit at 900px width");
+    save_shot_opt("lighting-visitors-haptics", &f);
+}
+
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
+fn settings_connections_3lamps_and_broker_btn_fits_at_min_width() {
+    let _cwd = crate::testsupport::cwd_guard("apptest_settings_3lamps_min_width");
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let _shared = glue::install(&app);
+    let st = app.global::<State>();
+    st.set_host_enabled(true);
+    st.set_host_chroma(true);
+    st.set_host_chroma_live(true);
+    st.set_host_chroma_http_live(true);
+    st.set_host_chroma_http_label("HTTP :54235".into());
+    st.set_host_chroma_shm_live(true);
+    st.set_host_chroma_shm_label("SHM 14/15".into());
+    st.set_host_wyvrn_live(false);
+    st.set_host_wyvrn_label("WYVRN (upgrade broker)".into());
+    st.set_host_chroma_broker_needs_action(true);
+    st.set_host_chroma_broker_action_label("upgrade broker".into());
+    st.set_host_chroma_setup_status("broker setup failed: elevation declined".into());
+    st.set_host_wyvrn_detail("broker has 14/15 sections — upgrade broker to enable the WYVRN event ring".into());
+    st.set_host_haptics_line("wideband: Kraken V4 Pro (gated: NEURON_SENSA_WRITE=1)".into());
+    st.set_page(3);
+    st.set_window_shown(true);
+    app.window().set_size(slint::LogicalSize::new(900.0, 3200.0));
+    app.show().expect("show the window");
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        slint::platform::update_timers_and_animations();
+    }
+    let f = snap(&app).expect("Connections 3 lamps + broker upgrade button fit at 900px width");
+    save_shot_opt("settings-broker-upgrade", &f);
+}
+
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
+fn bindings_fair_play_and_all_pills_fits_at_min_width() {
+    use crate::ui::RuleRow;
+    use slint::{ModelRc, VecModel};
+    let _cwd = crate::testsupport::cwd_guard("apptest_bindings_fair_play_min_width");
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let _shared = glue::install(&app);
+    let st = app.global::<State>();
+    st.set_rules(ModelRc::new(VecModel::from(vec![RuleRow {
+        trigger: "Chroma event · low health pulse".into(),
+        control: "low health".into(),
+        emblem: "".into(),
+        device: "".into(),
+        pid: "".into(),
+        action: "Pulse desk LEDs amber (feedback only)".into(),
+        layer: "base".into(),
+        kind: "app".into(),
+        removable: true,
+        every: true,
+        fair_play: true,
+    }])));
+    st.set_page(2);
+    st.set_window_shown(true);
+    app.window().set_size(slint::LogicalSize::new(900.0, 900.0));
+    app.show().expect("show the window");
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        slint::platform::update_timers_and_animations();
+    }
+    let f = snap(&app).expect("Bindings FAIR-PLAY + ALL pills fit at 900px width");
+    save_shot_opt("bindings-fair-play-all", &f);
 }
 

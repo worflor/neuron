@@ -2780,6 +2780,38 @@ impl Pattern for Ignite {
         if n == 0 {
             return Field::Scalar(Vec::new());
         }
+        if let Some(rt) = representative_time() {
+            let fade = self.fade.clamp(0.1, 4.0);
+            let mut out = vec![Cell::default(); n];
+            for slot in 0u32..3 {
+                let rate = 1.65f32;
+                let phase = rt * rate + slot as f32 * 0.37;
+                let step = phase.floor().max(0.0) as u32;
+                let age = (phase - phase.floor()) / rate;
+                let h = step.wrapping_mul(2_654_435_761).wrapping_add(slot.wrapping_mul(40_503));
+                let ry = (h as usize) % r;
+                let cx = ((h >> 16) as usize) % c;
+                let lv = (1.0 - age * 0.85 * fade).max(0.0);
+                if lv > 0.0 {
+                    let cell = ry * c + cx;
+                    if lv > out[cell].intensity {
+                        out[cell] = Cell::new((-age / 0.120).exp(), lv);
+                    }
+                    if self.glow {
+                        for (dr, dc) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                            let (nr, nc) = (ry as isize + dr, cx as isize + dc);
+                            if nr >= 0 && nr < r as isize && nc >= 0 && nc < c as isize {
+                                let ni = nr as usize * c + nc as usize;
+                                if lv * 0.55 > out[ni].intensity {
+                                    out[ni] = Cell::new((-age / 0.180).exp(), lv * 0.55);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return Field::Scalar(out);
+        }
         let dt = (t - self.last_t).max(0.0);
         self.last_t = t;
 
@@ -2939,6 +2971,33 @@ impl Pattern for Ring {
 
         let speed = self.speed.clamp(0.1, 6.0);
         let life = Self::BASE_LIFETIME / self.fade.clamp(0.25, 4.0);
+        if let Some(rt) = representative_time() {
+            let mut out = vec![Cell::default(); n];
+            let inv_2w2 = 1.0 / (2.0 * Self::RING_WIDTH * Self::RING_WIDTH);
+            for slot in 0u32..2 {
+                let period = life.max(0.6);
+                let phase = rt / period + slot as f32 * 0.5;
+                let step = phase.floor().max(0.0) as u32;
+                let age = (phase - phase.floor()) * period;
+                let h = step.wrapping_mul(2_654_435_761).wrapping_add(slot.wrapping_mul(40_503));
+                let or = ((h as usize) % r) as f32;
+                let oc = (((h >> 16) as usize) % c) as f32;
+                let radius = age * Self::BASE_SPEED * speed;
+                let decay = (1.0 - age / life).max(0.0) / (radius + 1.0).sqrt();
+                for ry in 0..r {
+                    for cx in 0..c {
+                        let dist = (ry as f32 - or).hypot(cx as f32 - oc);
+                        let delta = dist - radius;
+                        let val = (-delta * delta * inv_2w2).exp() * decay;
+                        let idx = ry * c + cx;
+                        if val > out[idx].intensity {
+                            out[idx] = Cell::new((1.0 - age / life).clamp(0.0, 1.0), val);
+                        }
+                    }
+                }
+            }
+            return Field::Scalar(out);
+        }
         self.waves.retain(|w| t >= w.t0 && (t - w.t0) <= life);
 
         let generation = crate::capture::key_transition_generation();
@@ -3219,6 +3278,24 @@ impl Pattern for Thermal {
         self.last_t = t;
         let fade = self.fade.clamp(0.1, 4.0);
         let sens = self.sensitivity.clamp(0.25, 3.0);
+        if let Some(rt) = representative_time() {
+            let mut out = vec![Cell::default(); n];
+            let cx1 = (0.32 + 0.14 * (rt * 0.7).sin()) * (c.saturating_sub(1) as f32);
+            let cy1 = (0.48 + 0.18 * (rt * 0.5).cos()) * (r.saturating_sub(1) as f32);
+            let cx2 = (0.68 + 0.14 * (rt * 0.6).cos()) * (c.saturating_sub(1) as f32);
+            let cy2 = (0.52 + 0.16 * (rt * 0.8).sin()) * (r.saturating_sub(1) as f32);
+            let breath = 0.82 + 0.18 * (rt * 2.1).sin();
+            for ry in 0..r {
+                for cx in 0..c {
+                    let d1 = (cx as f32 - cx1).hypot(ry as f32 - cy1);
+                    let d2 = (cx as f32 - cx2).hypot(ry as f32 - cy2);
+                    let temp = ((0.85 * (-d1 * d1 / 6.5).exp() + 0.65 * (-d2 * d2 / 8.0).exp()) * sens * breath).clamp(0.0, 1.0);
+                    let v = temp / (temp + 0.12);
+                    out[ry * c + cx] = Cell::new(v, v);
+                }
+            }
+            return Field::Scalar(out);
+        }
         // (1) COOL then (2) DIFFUSE the existing field before this frame's fresh presses land on top. Both
         // dt-scaled (fps-independent); a static t freezes.
         cool_field(&mut self.heat, fade, dt);

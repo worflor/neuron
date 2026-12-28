@@ -355,12 +355,12 @@ fn main() {
     // Load and lock any system-deployed organization policy fail-closed before opening devices
     // or starting network adapters / GUI loops.
     if let Err(err) = neuron::ambient_workplace::init_org_workplace_policy_from_system() {
-        let msg = format!("Neuron cannot start because its workplace policy failed validation:\n\n{err}");
         eprintln!("neuron-app: workplace policy failed validation (fail-closed): {err}");
         #[cfg(windows)]
         {
             use std::os::windows::ffi::OsStrExt;
             use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+            let msg = format!("Neuron cannot start because its workplace policy failed validation:\n\n{err}");
             let title: Vec<u16> = std::ffi::OsStr::new("Neuron — Workplace Policy Error")
                 .encode_wide()
                 .chain(std::iter::once(0))

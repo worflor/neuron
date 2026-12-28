@@ -3,15 +3,27 @@
 // Additional permission: Neuron-Woflo Research Components Exception 1.0.
 // See ../../../LICENSE.md.
 
+/// Live status of the protected Chroma broker elevation helper, surfaced in SYSTEM → CONNECTIONS
+/// so a user sees whether setup is checking, awaiting UAC, or failed (with a retry trigger).
+#[cfg(not(test))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SetupState {
+    #[default]
+    Idle,
+    Checking,
+    Elevating,
+    Failed(String),
+}
+
 #[cfg(not(test))]
 mod live {
+    use super::SetupState;
     use base64::Engine;
     use sha2::{Digest, Sha256};
     use std::ffi::OsString;
     use std::io::Write;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, PoisonError};
     use std::time::Duration;
     use windows_sys::Win32::System::Com::{
@@ -25,16 +37,38 @@ mod live {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-    static REQUESTED: AtomicBool = AtomicBool::new(false);
-    static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
-    const INSTALLER: &[u8] = include_bytes!("../../../packaging/windows/install-chroma-broker.ps1");
-
-    fn set_last_error(err: Option<String>) {
-        *LAST_ERROR.lock().unwrap_or_else(PoisonError::into_inner) = err;
+    #[derive(Default)]
+    struct Gate {
+        requested: bool,
+        state: SetupState,
     }
 
-    pub fn last_error() -> Option<String> {
-        LAST_ERROR.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    static GATE: Mutex<Gate> = Mutex::new(Gate { requested: false, state: SetupState::Idle });
+    const INSTALLER: &[u8] = include_bytes!("../../../packaging/windows/install-chroma-broker.ps1");
+
+    fn set_state(next: SetupState, clear_requested: bool) {
+        let mut g = GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        g.state = next;
+        if clear_requested {
+            g.requested = false;
+        }
+    }
+
+    pub fn state() -> SetupState {
+        GATE.lock().unwrap_or_else(PoisonError::into_inner).state.clone()
+    }
+
+    pub fn in_progress() -> bool {
+        matches!(state(), SetupState::Checking | SetupState::Elevating)
+    }
+
+    pub fn status_line() -> String {
+        match state() {
+            SetupState::Idle => String::new(),
+            SetupState::Checking => "checking protected broker…".into(),
+            SetupState::Elevating => "waiting for Windows elevation…".into(),
+            SetupState::Failed(err) => format!("broker setup failed: {err}"),
+        }
     }
 
     struct TempScript(PathBuf);
@@ -45,29 +79,48 @@ mod live {
         }
     }
 
-    pub fn request() {
+    fn spawn_request(delay: bool, force_retry: bool) {
         if std::env::args().any(|arg| arg == "--safe") { return; }
-        if REQUESTED.swap(true, Ordering::Relaxed) { return; }
-        set_last_error(None);
-        if !crate::worker::spawn_detached("chroma-broker-setup", || {
-            // A broker started by Task Scheduler may still be creating its sections.
-            std::thread::sleep(Duration::from_secs(2));
-            if neuron_host::adapters::chroma_shm::server::seeded_sections_present() {
-                set_last_error(None);
+        {
+            let mut g = GATE.lock().unwrap_or_else(PoisonError::into_inner);
+            if matches!(g.state, SetupState::Checking | SetupState::Elevating) {
                 return;
             }
-            if let Err(err) = request_elevation() {
-                eprintln!("neuron-host: native Chroma broker setup unavailable: {err}");
-                set_last_error(Some(err));
-                // A declined UAC prompt can be retried by toggling Connections later.
-                REQUESTED.store(false, Ordering::Relaxed);
-            } else {
-                set_last_error(None);
+            if !force_retry && g.requested {
+                return;
+            }
+            g.requested = true;
+            g.state = SetupState::Checking;
+        }
+        if !crate::worker::spawn_detached("chroma-broker-setup", move || {
+            // A broker started by Task Scheduler may still be creating its sections.
+            if delay {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            if neuron_host::adapters::chroma_shm::server::seeded_sections_present() {
+                set_state(SetupState::Idle, false);
+                return;
+            }
+            set_state(SetupState::Elevating, false);
+            match request_elevation() {
+                Ok(()) => set_state(SetupState::Idle, false),
+                Err(err) => {
+                    eprintln!("neuron-host: native Chroma broker setup unavailable: {err}");
+                    // A declined UAC prompt can be retried from Connections.
+                    set_state(SetupState::Failed(err), true);
+                }
             }
         }) {
-            set_last_error(Some("could not start broker setup worker".into()));
-            REQUESTED.store(false, Ordering::Relaxed);
+            set_state(SetupState::Failed("could not spawn broker setup worker".into()), true);
         }
+    }
+
+    pub fn request() {
+        spawn_request(true, false);
+    }
+
+    pub fn retry() {
+        spawn_request(false, true);
     }
 
     fn request_elevation() -> Result<(), String> {
@@ -199,16 +252,17 @@ mod live {
 }
 
 #[cfg(not(test))]
-pub use live::{last_error, request};
+pub use live::{in_progress, request, retry, status_line};
 
 // The suite must never launch a privileged helper, even if a host test hits the OS error path.
 #[cfg(test)]
 pub fn request() {}
-
 #[cfg(test)]
-pub fn last_error() -> Option<String> {
-    None
-}
+pub fn retry() {}
+#[cfg(test)]
+pub fn status_line() -> String { String::new() }
+#[cfg(test)]
+pub fn in_progress() -> bool { false }
 
 #[cfg(test)]
 mod tests {

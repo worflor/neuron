@@ -21,7 +21,7 @@ use crate::mic;
 use crate::migrate;
 use crate::runtime::{self, AppRuntime};
 use crate::ui::{
-    AppRuleRow, AppWindow, BadgeView, BeaconMacro, ChromaDeviceRow, ChromaStreamRow, CheckCell, CheckLine, ClipboardOperationRow, ClipboardVariable, DeviceRow, DiagRow, EffectParam,
+    AppRuleRow, AppWindow, BadgeView, BeaconMacro, ChromaDeviceRow, ChromaStreamRow, SurfaceOwnerRow, CheckCell, CheckLine, ClipboardOperationRow, ClipboardVariable, DeviceRow, DiagRow, EffectParam,
     EffectRow, EffectTileMeta, GlyphChip, ImportLine, KnobRow, LightingLayerChoice, LightingPresetChoice, MacroBlock, MacroCard, MaterialCard, OrganRow,
     PingKind, PocketCard, ProfileRow, RadialSector, RhythmBindRow, RuleRow, SpectrumFrame, GradientPreset, PairChip,
     SpectrumStop, LightingStackRow,
@@ -2362,9 +2362,9 @@ pub fn install(app: &AppWindow) -> SharedRt {
             let hz = st.get_polling_hz() as u32;
             let pct = st.get_brightness() as u8;
             let stages = st.get_dpi_stages().to_string();
-            let active = st.get_dpi_active_stage().max(0) as u8;
             let dpi_stages = if can_dpi && st.get_dpi_stages_valid() {
-                runtime::parse_dpi_stages_input(stages.as_str(), active).ok()
+                resolve_dpi_active_stage_for_write(st.get_dpi_active_stage())
+                    .and_then(|active| runtime::parse_dpi_stages_input(stages.as_str(), active).ok())
             } else {
                 None
             };
@@ -4233,15 +4233,8 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_feel_pad(move || {
             let Some(app) = w.upgrade() else { return };
             let st = app.global::<State>();
-            match neuron::haptics::devices().into_iter().next() {
-                Some(device) => {
-                    neuron::knob::demo(&device);
-                    let who = u16::from_str_radix(&neuron::controls::pid_from_path(&device), 16)
-                        .map_or_else(|_| "the pad".to_string(), |p| neuron::badge::name(neuron::registry::CanonicalPid::of(p)));
-                    st.set_status_line(format!("feel it · {who}").into());
-                }
-                None => st.set_status_line("no pad with motors is connected".into()),
-            }
+            let msg = crate::host::test_haptics_pulse();
+            st.set_status_line(msg.into());
         });
     });
     // A DEVICE BADGE edit: set (or return to automatic) a device's emblem and name; every surface
@@ -6072,6 +6065,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 let msg = crate::prefs::set_ui_accent(hex.as_str());
                 let saved = crate::prefs::ui_accent();
                 app.global::<Theme>().set_accent(accent_color(&saved));
+                refresh_selected_device_visual_current(&app);
                 let st = app.global::<State>();
                 sync_ui_accent_contrast(&st, &saved);
                 st.set_ui_accent(saved.into());
@@ -6315,6 +6309,60 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 refresh_host_status(&app);
                 app.global::<State>().set_status_line(msg.into());
             }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_retry_chroma_broker(move || {
+            if let Some(app) = w.upgrade() {
+                crate::host::retry_chroma_broker_setup();
+                refresh_host_status(&app);
+                app.global::<State>().set_status_line("requesting Chroma broker setup…".into());
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_test_haptics_pulse(move || {
+            if let Some(app) = w.upgrade() {
+                let msg = crate::host::test_haptics_pulse();
+                app.global::<State>().set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_host_haptics_profile(move |idx| {
+            crate::host::set_haptics_profile(idx);
+            let clamped = crate::host::haptics_profile_idx();
+            let msg = crate::prefs::set_haptics_profile(clamped as u8);
+            if let Some(app) = w.upgrade() {
+                let st = app.global::<State>();
+                st.set_host_haptics_profile(clamped);
+                st.set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        static HAPTICS_SAVE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let w = app.as_weak();
+        app.global::<State>().on_set_host_haptics_intensity(move |val| {
+            crate::host::set_haptics_intensity(val);
+            let clamped = crate::host::haptics_intensity();
+            if let Some(app) = w.upgrade() {
+                app.global::<State>().set_host_haptics_intensity(clamped);
+            }
+            let gen = HAPTICS_SAVE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel).wrapping_add(1);
+            let w2 = w.clone();
+            slint::Timer::single_shot(std::time::Duration::from_millis(250), move || {
+                if HAPTICS_SAVE_GEN.load(std::sync::atomic::Ordering::Acquire) != gen {
+                    return;
+                }
+                let msg = crate::prefs::set_haptics_intensity(crate::host::haptics_intensity());
+                if let Some(app) = w2.upgrade() {
+                    app.global::<State>().set_status_line(msg.into());
+                }
+            });
         });
     });
     // VISITORS — how external paint (games via Chroma, tools via OpenRGB) combines with your own
@@ -7276,7 +7324,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
     st.set_input_armed(neuron::action::input_armed());
     st.set_safety_notice(safety_notice_line().into());
     refresh_app_prefs(app);
-    st.set_pad_haptics_connected(!neuron::haptics::devices().is_empty());
+    st.set_pad_haptics_connected(!neuron::haptics::devices().is_empty() || !neuron::haptics::wideband_devices().is_empty());
     refresh_undo_state(app);
     refresh_weave_knobs(app);
     render_material_cards(app, 0.0);
@@ -7332,6 +7380,14 @@ pub fn refresh_app_prefs(app: &AppWindow) {
     st.set_weave_material(surface.slug().into());
     st.set_phoenix(crate::prefs::phoenix());
     st.set_host_openrgb_client_addr(crate::prefs::host_openrgb_client_addr().into());
+    {
+        let hp = crate::prefs::haptics_profile();
+        let hi = crate::prefs::haptics_intensity();
+        crate::host::set_haptics_profile(i32::from(hp));
+        crate::host::set_haptics_intensity(hi);
+        st.set_host_haptics_profile(crate::host::haptics_profile_idx());
+        st.set_host_haptics_intensity(crate::host::haptics_intensity());
+    }
     st.set_notif_enabled(crate::prefs::notif_enabled());
     st.set_notif_placement(crate::prefs::notif_placement().into());
     {
@@ -7392,13 +7448,32 @@ fn init_perf_controls(app: &AppWindow) {
 /// A guard drops the result if the user has already switched to a different unit.
 static PERF_SCAN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Reset EVERY perf-sweep-seeded device-truth property back to its honest unread/pending state.
+/// Called on device switch (`seed_perf_async` pending), worker failure (`None`), and deselect so
+/// no previous board's DPI stages, active stage, idle timer, async LOD sliders, or firmware game
+/// mode can ever leak onto the next device or be written back as hardware truth.
+fn reset_perf_sweep_state(st: &State, pending: bool) {
+    let placeholder = if pending { "…" } else { PERF_VALUE_UNKNOWN };
+    st.set_idle_readout(placeholder.into());
+    st.set_idle_secs_text(PERF_VALUE_UNKNOWN.into());
+    sync_idle_editor(st);
+    st.set_dpi_stages(PERF_VALUE_UNKNOWN.into());
+    st.set_dpi_active_stage(-1);
+    sync_stage_nums(st);
+    st.set_lod_async(false);
+    st.set_lod_lift(8);
+    st.set_lod_land(8);
+    st.set_lod_level(-1);
+    st.set_lod_readout(placeholder.into());
+    st.set_game_mode_on(false);
+}
+
 fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
     let gen = PERF_SCAN_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     let st = app.global::<State>();
     // pending state — never show the PREVIOUS board's numbers against the new board's name.
-    st.set_idle_readout("…".into());
-    st.set_lod_level(-1);
-    st.set_lod_readout("…".into());
+    reset_perf_sweep_state(&st, true);
+    stamp_feel_baseline(&st);
     let (pid, unit, dialect) = {
         let s = sh.borrow();
         (
@@ -7431,27 +7506,29 @@ fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
                 }
                 let st = app.global::<State>();
                 let Some(snap) = snap else {
-                    // the worker never produced a snapshot — leave the readouts honest instead of
-                    // stuck on "…", but still resume lighting (that half doesn't need the snapshot).
-                    st.set_idle_readout("\u{2014}".into());
-                    st.set_lod_level(-1);
+                    // the worker never produced a snapshot — leave every perf-sweep control honest
+                    // instead of stuck on "…" or carrying prior-board state, then still resume lighting.
+                    reset_perf_sweep_state(&st, false);
                     st.set_lod_readout(unread_lod_readout(pid, &unit).into());
+                    stamp_feel_baseline(&st);
                     if resume_lighting && LIGHTING_READY.load(std::sync::atomic::Ordering::Acquire) {
                         load_lighting_into_state(&app, sh);
                         let _ = apply_current_lighting(&app, sh);
                     }
                     return;
                 };
-                match snap.idle_secs {
-                    Some(s) => {
-                        st.set_idle_readout(format!("{s}s").into());
-                        st.set_idle_secs(f32::from(s));
-                        st.set_idle_secs_text(s.to_string().into());
-                    }
-                    None => st.set_idle_readout("—".into()),
+                if let Some(s) = snap.idle_secs {
+                    st.set_idle_readout(format!("{s}s").into());
+                    st.set_idle_secs(f32::from(s));
+                    st.set_idle_secs_text(s.to_string().into());
+                } else {
+                    st.set_idle_readout(PERF_VALUE_UNKNOWN.into());
+                    st.set_idle_secs_text(PERF_VALUE_UNKNOWN.into());
                 }
                 sync_idle_editor(&st);
-                if !snap.dpi_stages.is_empty() {
+                if snap.dpi_stages.is_empty() {
+                    st.set_dpi_stages(PERF_VALUE_UNKNOWN.into());
+                } else {
                     let joined = snap
                         .dpi_stages
                         .iter()
@@ -7460,15 +7537,13 @@ fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
                         .join("/");
                     st.set_dpi_stages(joined.into());
                 }
-                // Seed the ACTIVE stage index from hardware truth. The GUI previously NEVER did, so
-                // the one-gesture apply always wrote "stage 1 active" regardless of the device's real
-                // onboard cycle. Set it BEFORE `sync_stage_nums` (which only clamps DOWN against the
-                // list), and only when it actually indexes inside the seeded stages.
-                if let Some(idx) = snap.dpi_active {
-                    if (idx as usize) < snap.dpi_stages.len() {
-                        st.set_dpi_active_stage(i32::from(idx));
-                    }
-                }
+                // Seed the ACTIVE stage index from hardware truth, or `-1` (unread) on None / OOB.
+                // Never leave a prior board's or default 0 index standing in as hardware truth.
+                let seeded_active = snap
+                    .dpi_active
+                    .filter(|&idx| usize::from(idx) < snap.dpi_stages.len())
+                    .map_or(-1, i32::from);
+                st.set_dpi_active_stage(seeded_active);
                 sync_stage_nums(&st);
                 st.set_sel_can_lod_async(snap.lod_async_capable);
                 if let Some((lift, land)) = snap.lod_async.filter(|_| snap.lod_async_capable) {
@@ -7478,18 +7553,20 @@ fn seed_perf_async(app: &AppWindow, sh: &SharedRt, resume_lighting: bool) {
                     st.set_lod_readout(format!("lift {lift} / land {land}").into());
                 } else if let Some(lvl) = snap.lod_level {
                     st.set_lod_async(false);
+                    st.set_lod_lift(8);
+                    st.set_lod_land(8);
                     st.set_lod_level(i32::from(lvl));
                     st.set_lod_readout(lod_level_label(i32::from(lvl)).into());
                 } else {
                     st.set_lod_async(false);
+                    st.set_lod_lift(8);
+                    st.set_lod_land(8);
                     st.set_lod_level(-1);
                     st.set_lod_readout(unread_lod_readout(pid, &unit).into());
                 }
                 // FIRMWARE GAME MODE (the KEY GUARD's device-side sibling) — seed the toggle from the
-                // same sweep's device truth. `None` (a mouse / unreadable board) leaves it off.
-                if let Some(on) = snap.game_mode {
-                    st.set_game_mode_on(on);
-                }
+                // same sweep's device truth. `None` (a mouse / unreadable board) explicitly clears it.
+                st.set_game_mode_on(snap.game_mode.unwrap_or(false));
                 if resume_lighting && LIGHTING_READY.load(std::sync::atomic::Ordering::Acquire) {
                     load_lighting_into_state(&app, sh);
                     let _ = apply_current_lighting(&app, sh);
@@ -7570,13 +7647,35 @@ fn maybe_settle(sh: &SharedRt, pid: u16, unit: &str, selected: bool) {
     });
 }
 
+/// Honest "not read from device yet" sentinel shared by perf-sweep text editors (`dpi-stages`,
+/// `idle-secs-text`). Matches `SCROLL_STAGE_UNKNOWN` so unread fields are blocked (`valid = false`)
+/// without accusing the user of invalid input (`error = false`).
+const PERF_VALUE_UNKNOWN: &str = "\u{2014}";
+const PERF_VALUE_UNKNOWN_NOTE: &str = "not read from device yet";
+
+/// Convert the UI's `dpi-active-stage` (`-1` unread / `0..N-1` active) into a wire-safe `u8`.
+/// Returns `None` when unread (`< 0`) so apply paths never fabricate stage 1 (`0`) on the wire.
+fn resolve_dpi_active_stage_for_write(active: i32) -> Option<u8> {
+    u8::try_from(active).ok()
+}
+
 struct DpiStageParse {
     nums: Vec<i32>,
     valid: bool,
+    error: bool,
     note: String,
 }
 
 fn parse_dpi_stage_editor(list: &str) -> DpiStageParse {
+    if list.trim() == PERF_VALUE_UNKNOWN {
+        return DpiStageParse {
+            nums: Vec::new(),
+            valid: false,
+            error: false,
+            note: PERF_VALUE_UNKNOWN_NOTE.into(),
+        };
+    }
+
     let mut nums = Vec::new();
     let mut bad = Vec::new();
     for tok in list
@@ -7591,6 +7690,7 @@ fn parse_dpi_stage_editor(list: &str) -> DpiStageParse {
     }
 
     let valid = !nums.is_empty() && nums.len() <= DPI_STAGE_CAPACITY && bad.is_empty();
+    let error = !bad.is_empty() || nums.len() > DPI_STAGE_CAPACITY;
     let note = if !bad.is_empty() {
         format!("invalid: {} (use {DPI_MIN}-{DPI_MAX})", bad.join(", "))
     } else if nums.is_empty() {
@@ -7605,19 +7705,22 @@ fn parse_dpi_stage_editor(list: &str) -> DpiStageParse {
         format!("{} stage{plural} ready", nums.len())
     };
 
-    DpiStageParse { nums, valid, note }
+    DpiStageParse { nums, valid, error, note }
 }
 
 /// Re-parse the stage-list string into the [int] model the chips + fader detents render, clamping
-/// the active-stage index into the new range.
+/// the active-stage index into the new range (while preserving `-1` unread).
 fn sync_stage_nums(st: &State) {
     let parsed = parse_dpi_stage_editor(st.get_dpi_stages().as_str());
     let nums = parsed.nums;
     let max_idx = (nums.len() as i32 - 1).max(0);
-    if st.get_dpi_active_stage() > max_idx {
+    if nums.is_empty() {
+        st.set_dpi_active_stage(-1);
+    } else if st.get_dpi_active_stage() > max_idx {
         st.set_dpi_active_stage(max_idx);
     }
     st.set_dpi_stages_valid(parsed.valid);
+    st.set_dpi_stages_error(parsed.error);
     st.set_dpi_stages_note(parsed.note.into());
     st.set_dpi_stage_nums(ModelRc::new(VecModel::from(nums)));
 }
@@ -7717,14 +7820,23 @@ fn sync_scroll_stage_editor(st: &State) {
 
 struct IdleParse {
     secs: Option<u32>,
+    error: bool,
     note: String,
 }
 
 fn parse_idle_editor(text: &str) -> IdleParse {
     let trimmed = text.trim();
+    if trimmed == PERF_VALUE_UNKNOWN {
+        return IdleParse {
+            secs: None,
+            error: false,
+            note: PERF_VALUE_UNKNOWN_NOTE.into(),
+        };
+    }
     if trimmed.is_empty() {
         return IdleParse {
             secs: None,
+            error: false,
             note: "enter seconds".into(),
         };
     }
@@ -7737,11 +7849,13 @@ fn parse_idle_editor(text: &str) -> IdleParse {
             };
             IdleParse {
                 secs: Some(v),
+                error: false,
                 note,
             }
         }
         _ => IdleParse {
             secs: None,
+            error: true,
             note: format!("use {IDLE_MIN_SECS}-{IDLE_MAX_SECS} seconds"),
         },
     }
@@ -7756,6 +7870,7 @@ fn sync_idle_editor(st: &State) {
         }
         None => st.set_idle_secs_valid(false),
     }
+    st.set_idle_secs_error(parsed.error);
     st.set_idle_secs_note(parsed.note.into());
 }
 
@@ -7781,9 +7896,15 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
                         st.set_status_line("writes paused".into());
                         return;
                     }
+                    let Some(active_u8) = resolve_dpi_active_stage_for_write(active) else {
+                        let msg = "pick an active stage before applying DPI stages";
+                        st.set_perf_status(msg.into());
+                        st.set_status_line(msg.into());
+                        return;
+                    };
                     let (stages, active) = match runtime::parse_dpi_stages_input(
                         list.as_str(),
-                        active.max(0) as u8,
+                        active_u8,
                     ) {
                         Ok(v) => v,
                         Err(msg) => {
@@ -8363,6 +8484,9 @@ fn apply_lod_readout(app: &AppWindow, pid: u16, unit: &str, readout: runtime::Lo
             st.set_lod_readout(lod_level_label(lvl).into());
         }
         runtime::LodReadout::Unread => {
+            st.set_lod_async(false);
+            st.set_lod_lift(8);
+            st.set_lod_land(8);
             st.set_lod_level(-1);
             st.set_lod_readout(unread_lod_readout(pid, unit).into());
         }
@@ -8578,10 +8702,125 @@ fn audio_rows() -> Vec<DeviceRow> {
                 lighting_trust: 0,
                 light_refused: false,
                 lights_silent: false,
+                lit_by_lamparray: false,
+                led_rows: 0,
+                led_cols: 0,
             });
         }
     }
     out
+}
+
+type Spatial3dEntry = (Vec<(i32, i32, i32)>, (i32, i32, i32));
+
+fn visual_spatial_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, Spatial3dEntry>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Spatial3dEntry>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Render the emergent procedural hardware blueprint for the selected device from its live
+/// pipeline metadata (zero per-PID lookup tables) and push it into `State.selected-device-visual`.
+fn refresh_selected_device_visual(app: &AppWindow, row: Option<&DeviceRow>) {
+    let st = app.global::<State>();
+    let Some(row) = row else {
+        st.set_selected_device_visual_ready(false);
+        return;
+    };
+    let ac = app.global::<Theme>().get_accent();
+    let mode_lower = row.mode.to_ascii_lowercase();
+    let wireless = row.cap_idle
+        || mode_lower.contains("dongle")
+        || mode_lower.contains("wireless")
+        || mode_lower.contains("bt")
+        || mode_lower.contains("bluetooth");
+    let pid_seed = u32::from_str_radix(row.pid.as_str(), 16).unwrap_or_else(|_| {
+        row.name
+            .bytes()
+            .fold(0x811c_9dc5u32, |h, b| h.wrapping_mul(0x0100_0193) ^ u32::from(b))
+    });
+    let cap_haptics = row.kind == "headset";
+    let kind = neuron::device_visual::VisualKind::from_metadata(
+        row.kind.as_str(),
+        row.name.as_str(),
+        row.cap_dpi,
+        cap_haptics,
+    );
+    let audio_level = if row.kind == "mic" || row.kind == "output" {
+        (st.get_device_volume() / 100.0).clamp(0.0, 1.0)
+    } else {
+        -1.0
+    };
+    let mut spec = neuron::device_visual::HardwareVisualSpec {
+        kind,
+        rows: u8::try_from(row.led_rows.max(0)).unwrap_or(u8::MAX),
+        cols: u8::try_from(row.led_cols.max(0)).unwrap_or(u8::MAX),
+        wireless,
+        connected: row.connected,
+        charging: row.charging,
+        battery_frac: row.battery_frac,
+        cap_dpi: row.cap_dpi,
+        cap_scroll: row.cap_scroll,
+        cap_light: row.cap_light,
+        cap_plate: row.cap_plate,
+        cap_game_mode: row.cap_game_mode,
+        cap_haptics,
+        plate: row.plate.to_string(),
+        learned: row.learned,
+        accent: [ac.red(), ac.green(), ac.blue()],
+        seed: pid_seed,
+        audio_level,
+        muted: st.get_device_muted(),
+        frame: Vec::new(),
+        ..Default::default()
+    };
+    if let Some((positions_um, bounds_um)) = visual_spatial_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(row.id.as_str())
+        .cloned()
+    {
+        spec.apply_spatial_3d(&positions_um, bounds_um);
+    }
+    let dna = neuron::device_visual::compute_morphology(&spec);
+    const W: u32 = 320;
+    const H: u32 = 136;
+    let rgba = neuron::device_visual::render_rgba(&spec, W, H);
+    let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, W, H);
+    st.set_selected_device_visual(slint::Image::from_rgba8_premultiplied(buf));
+    st.set_selected_device_visual_ready(true);
+    st.set_selected_morph_finish(if dna.dims_measured && dna.mass_measured {
+        dna.finish.label().into()
+    } else {
+        "".into()
+    });
+    st.set_selected_morph_dims(if dna.dims_measured {
+        spec.dims_mm
+            .map(|[w, d, h]| format!("{w:.1} × {d:.1} × {h:.1} mm"))
+            .unwrap_or_default()
+            .into()
+    } else {
+        "".into()
+    });
+    st.set_selected_morph_ratios(if dna.dims_measured {
+        format!("W/D {:.2} · H/D {:.2} · {:.1}° cant", dna.alpha_w, dna.alpha_h, dna.cant_deg).into()
+    } else {
+        "".into()
+    });
+    st.set_selected_spatial_zone_count(i32::try_from(spec.sparse_leds.len()).unwrap_or(i32::MAX));
+    st.set_selected_morph_learned(spec.learned);
+}
+
+fn refresh_selected_device_visual_current(app: &AppWindow) {
+    use slint::Model;
+    let st = app.global::<State>();
+    let idx = st.get_selected_device();
+    if idx < 0 {
+        refresh_selected_device_visual(app, None);
+        return;
+    }
+    let row = st.get_devices().row_data(idx as usize);
+    refresh_selected_device_visual(app, row.as_ref());
 }
 
 /// The selected device row's audio endpoint id, if it IS an audio device (mic/output).
@@ -8657,6 +8896,7 @@ fn select_device_at(app: &AppWindow, sh: &SharedRt, idx: i32) {
         st.set_selected_device(-1);
         st.set_selected_device_kind("".into());
         st.set_selected_device_name("\u{2014}".into());
+        refresh_selected_device_visual(app, None);
         // No longer a startup-only nicety: this fires on real transitions AWAY from a capable device
         // (the list going all-adopting after a mid-probe unplug, or emptying out), so every gate the
         // row path SETS below must be UNSET here — otherwise the FEEL deck keeps rendering the previous
@@ -8670,18 +8910,16 @@ fn select_device_at(app: &AppWindow, sh: &SharedRt, idx: i32) {
         st.set_sel_can_idle(false);
         st.set_sel_can_hyperpoll(false);
         st.set_sel_can_lod_async(false);
-        st.set_lod_async(false);
-        st.set_lod_level(-1);
-        st.set_lod_readout("\u{2014}".into());
         st.set_sel_can_plate(false);
-        // the KEY GUARD firmware sibling gate + its live state — unset with every other row gate
-        // (the round-8 rule) so a cleared panel can't keep showing the previous keyboard's row.
+        // the KEY GUARD firmware sibling gate — unset with every other row gate (the round-8 rule)
+        // and reset every perf-sweep-seeded device-truth control uniformly via reset_perf_sweep_state.
         st.set_sel_can_game_mode(false);
-        st.set_game_mode_on(false);
         st.set_sel_native_only(false);
         st.set_sel_can_fan(false);
         st.set_fan_write_enabled(false);
         st.set_fan_status("".into());
+        reset_perf_sweep_state(&st, false);
+        stamp_feel_baseline(&st);
         // MECHANICAL ADVANTAGES is per-SELECTED-device: nothing selected → the whole section is gone,
         // never a stray "GATED" card under no device.
         st.set_snap_tap_supported(false);
@@ -8709,6 +8947,7 @@ fn select_device_at(app: &AppWindow, sh: &SharedRt, idx: i32) {
     st.set_selected_device(i);
     st.set_selected_device_name(row.name.clone());
     st.set_selected_device_kind(row.kind.clone());
+    refresh_selected_device_visual(app, Some(&row));
     // surface the selected device's capabilities so the panel shows only controls it can do.
     st.set_sel_can_dpi(row.cap_dpi);
     st.set_sel_can_poll(row.cap_poll);
@@ -9175,6 +9414,9 @@ pub fn apply_observation(app: &AppWindow, pid: u16, obs: Observed) {
                 }
                 let was = row.dpi.clone();
                 row.dpi = text;
+                if selected {
+                    refresh_selected_device_visual(app, Some(&row));
+                }
                 rows.set_row_data(i, row);
                 // Only the SELECTED row owns the editable fader, and only an untouched draft follows.
                 if selected && was.trim().parse::<f32>().ok() == Some(st.get_dpi()) {
@@ -9187,6 +9429,9 @@ pub fn apply_observation(app: &AppWindow, pid: u16, obs: Observed) {
                     continue;
                 }
                 row.plate = text.clone();
+                if selected {
+                    refresh_selected_device_visual(app, Some(&row));
+                }
                 rows.set_row_data(i, row);
                 // The plate has no editable twin, so the readout simply follows.
                 if selected && st.get_selected_plate() != text {
@@ -9492,6 +9737,17 @@ fn apply_scanned_devices(
             .unwrap_or_default()
     };
     let (prev_id, prev_dialect) = (prev.0, prev.1);
+    {
+        let mut cache = visual_spatial_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.clear();
+        for d in &devs {
+            if let Some(sp) = &d.spatial_3d {
+                cache.insert(d.instance.clone(), sp.clone());
+            }
+        }
+    }
     let mut rows: Vec<DeviceRow> = devs
         .iter()
         .map(|d| DeviceRow {
@@ -9549,6 +9805,9 @@ fn apply_scanned_devices(
             lighting_trust: d.lighting_trust,
             light_refused: light_refused(&d.instance),
             lights_silent: d.lights_silent,
+            lit_by_lamparray: d.lit_by_lamparray,
+            led_rows: i32::from(d.led_rows),
+            led_cols: i32::from(d.led_cols),
         })
         .collect();
     // 2) EMERGENT audio endpoints appended — mic + every output, generic over any hardware.
@@ -9833,6 +10092,7 @@ pub fn refresh_rules(app: &AppWindow, sh: &SharedRt) {
             kind: r.kind.into(),
             removable: false,
             every: false,
+            fair_play: r.fair_play,
         }
     };
     let mut base: Vec<RuleRow> = base_views.into_iter().map(view_row).collect();
@@ -9879,6 +10139,7 @@ pub fn refresh_rules(app: &AppWindow, sh: &SharedRt) {
             kind: trigger_kind_str(&r.trigger).into(),
             removable: true,
             every: *every,
+            fair_play: r.trigger.is_game_event() && r.action.is_feedback(),
         };
         if r.layer.is_some() {
             hyper.push(row);
@@ -11278,225 +11539,6 @@ pub(crate) fn open_share_inbox(app: &AppWindow) -> bool {
 /// falling back to a benign default for an unknown slug.
 fn preset_layer(slug: &str) -> neuron::pattern::LayerDef {
     neuron::pattern::preset_layer(slug).unwrap_or_default()
-}
-
-/// A representative AMBIENT frame for the tile thumbnail when ambient ISN'T the selected effect — a
-/// calm horizontal hue sweep, brighter at the top, so the tile still reads as a screen-mirror. The
-/// LIVE whole-desktop capture (`screen_ambient`, measured at ~41ms PER GRAB, ~450ms/s when always-on)
-/// is then driven ONLY by the selected ambient effect's big preview + the device stream — never by a
-/// postage-stamp thumbnail. Mirrors the `preview_vitals` pattern: the tile shows what the surface
-/// LOOKS like without paying its live cost.
-pub(crate) fn preview_ambient_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
-    let (r, c) = (rows as usize, cols as usize);
-    let mut f = vec![Rgb::BLACK; r * c];
-    // a slow hue drift sells "mirrors whatever is on screen" without paying the capture cost.
-    let drift = (t * 9.0).rem_euclid(360.0);
-    for y in 0..r {
-        let v = 0.55 + 0.35 * (1.0 - y as f32 / r.max(1) as f32); // a touch brighter at the top
-        for x in 0..c {
-            let hue = if c > 1 { x as f32 / (c as f32 - 1.0) * 300.0 } else { 0.0 };
-            f[y * c + x] = Rgb::from_hsv((hue + drift).rem_euclid(360.0), 0.82, v.clamp(0.0, 1.0));
-        }
-    }
-    f
-}
-
-/// A representative TYPING HEAT frame for the tile thumbnail — a warm thermal wash with a few hot
-/// flares (the keys-just-hit look). The thumbnail pass suppresses live key reads (a perf fix), so a
-/// Thermal thumbnail can never see typing; this still shows what the effect IS without faking input.
-/// The LIVE typing-reactivity plays only on the SELECTED effect's big preview + the device stream (both
-/// read keys live). It samples the SAME thermal spectrum the device renders, across a synthetic heat
-/// field (a warm bed brightest mid-board, with two hot flares).
-pub(crate) fn preview_thermal_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
-    let sp = neuron::pattern::default_spectrum("thermal").unwrap_or_default();
-    let (r, c) = (rows as usize, cols as usize);
-    let mut f = vec![Rgb::BLACK; r * c];
-    let cx = (c as f32 - 1.0) / 2.0;
-    // two "just-pressed" flares, each breathing on its own cadence — the burst-of-typing look,
-    // demonstrated without faking input (the thumbnail pass suppresses key reads).
-    let pulse_a = 0.35 + 0.65 * (0.5 + 0.5 * (t * 2.1).sin());
-    let pulse_b = 0.35 + 0.65 * (0.5 + 0.5 * (t * 1.6 + 2.4).sin());
-    let flares = [
-        (r as f32 * 0.5, c as f32 * 0.35, pulse_a),
-        (r as f32 * 0.4, c as f32 * 0.66, pulse_b),
-    ];
-    for y in 0..r {
-        for x in 0..c {
-            // a warm bed: brighter toward the centre column and toward the home rows.
-            let horiz = 1.0 - (x as f32 - cx).abs() / cx.max(1.0);
-            let bed = 0.18 + 0.22 * horiz;
-            // hot flares with a soft radial falloff.
-            let mut hot = 0.0f32;
-            for (fy, fx, pulse) in flares {
-                let d = ((y as f32 - fy).powi(2) + (x as f32 - fx).powi(2)).sqrt();
-                hot = hot.max(pulse * (1.0 - d / 2.6).clamp(0.0, 1.0));
-            }
-            let temp = (bed + 0.75 * hot).clamp(0.0, 1.0);
-            f[y * c + x] = sp.at(0.0, temp);
-        }
-    }
-    f
-}
-
-/// A representative REACTIVE frame for the tile thumbnail — three key-splashes at different decay
-/// ages on a dark board. Reactive is input-driven and the thumbnail pass sees no input, so the
-/// honest live render is a permanently black square in the catalog (it read as a broken tile, not
-/// a quiet one). Same convention as [`preview_thermal_frame`]: the still shows what the effect IS;
-/// the real input-reactivity plays on the selected big preview + the device stream.
-pub(crate) fn preview_reactive_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
-    let sp = preset_layer("reactive").spectrum;
-    let (r, c) = (rows as usize, cols as usize);
-    let mut f = vec![Rgb::BLACK; r * c];
-    // three press LANES, each on its own clock: a splash flares at a spot, fades out, and the next
-    // cycle hops it somewhere else — phantom typing, so the tile demonstrates press→light→fade.
-    let mut splashes = [(0.0f32, 0.0f32, 0.0f32); 3];
-    for (i, s) in splashes.iter_mut().enumerate() {
-        let clock = t * 0.55 + i as f32 * 0.61;
-        let age = 1.0 - clock.fract(); // 1.0 at the press, 0.0 fully faded
-        // a cheap integer hash spreads successive presses over the board without a RNG
-        let h = (clock.floor() as u32)
-            .wrapping_mul(2654435761)
-            .wrapping_add(i as u32 * 40503);
-        let sy = (h % r.max(1) as u32) as f32;
-        let sx = ((h / 13) % c.max(1) as u32) as f32;
-        *s = (sy, sx, age);
-    }
-    for y in 0..r {
-        for x in 0..c {
-            let mut lit = 0.0f32;
-            for (sy, sx, age) in splashes {
-                let d = ((y as f32 - sy).powi(2) + (x as f32 - sx).powi(2)).sqrt();
-                lit = lit.max(age * (1.0 - d / (1.2 + 1.8 * (1.0 - age))).clamp(0.0, 1.0));
-            }
-            if lit > 0.0 {
-                f[y * c + x] = sp.at(0.0, lit);
-            }
-        }
-    }
-    f
-}
-
-/// A representative RIPPLE frame for the tile thumbnail — one ring caught mid-expansion. Same
-/// input-driven-effect problem and same still-frame convention as [`preview_reactive_frame`].
-pub(crate) fn preview_ripple_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
-    let sp = preset_layer("ripple").spectrum;
-    let (r, c) = (rows as usize, cols as usize);
-    let mut f = vec![Rgb::BLACK; r * c];
-    let (cy, cx) = ((r as f32 - 1.0) * 0.5, (c as f32 - 1.0) * 0.45);
-    // the ring EXPANDS from the press point and dies at the rim, then the next press restarts it —
-    // the actual press→ripple story, looping. Sized to the SHORT axis so the full circle fits — a
-    // ring wider than the board crops into two disconnected bracket shapes and stops reading at all.
-    let max_radius = ((r.min(c) as f32) * 0.75).max(1.5);
-    let p = (t * 0.45).fract();
-    let radius = p * max_radius;
-    let strength = 1.0 - p * p; // fades as it spreads
-    for y in 0..r {
-        for x in 0..c {
-            let d = ((y as f32 - cy).powi(2) + (x as f32 - cx).powi(2)).sqrt();
-            let lit = strength * (1.0 - (d - radius).abs() / 1.6).clamp(0.0, 1.0);
-            if lit > 0.0 {
-                f[y * c + x] = sp.at(0.0, lit);
-            }
-        }
-    }
-    f
-}
-
-/// A synthetic VITALS story for the data tile's PREVIEW — the gauge drains, then charges back up, on
-/// a slow loop. Demonstrates battery→gauge without polling hardware every tick; the live applied
-/// stream reads the real device's heartbeat feed.
-pub(crate) fn preview_vitals(t: f32) -> neuron::lighting::Vitals {
-    let p = (t / 14.0).fract();
-    // first half: draining 90→20 (not charging); second half: charging 20→90.
-    let (pct, charging) = if p < 0.5 {
-        (90.0 - 140.0 * p, false)
-    } else {
-        (20.0 + 140.0 * (p - 0.5), true)
-    };
-    neuron::lighting::Vitals {
-        battery_pct: pct.round().clamp(0.0, 100.0) as u8,
-        charging,
-        active_stage: 1,
-        stage_count: 3,
-    }
-}
-
-/// A demo AUDIO METER frame for the unselected tile — the board as ONE tinted surface whose
-/// brightness pumps like loudness and whose colour drifts like tone, which is exactly what the real
-/// meter does to the device. Synthetic on purpose: the live analyser reads silence as black, and a
-/// black catalog tile reads as broken, not quiet (the honest live render plays on the selected
-/// preview + the device).
-pub(crate) fn preview_meter_demo_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
-    let sp = preset_layer("audiometer").spectrum;
-    let (r, c) = (rows as usize, cols as usize);
-    // loudness pumps at roughly a beat; tone wanders slowly across the spectrum.
-    let loud = 0.22 + 0.78 * (t * std::f32::consts::PI * 1.1).sin().abs().powf(1.4);
-    let tone = 0.5 + 0.5 * (t * 0.45).sin();
-    let col = sp.at(0.0, tone).scale_f(loud);
-    vec![col; r * c]
-}
-
-/// A demo frame for the GATED indicator tiles (On Air / Mic Light / Mode Held) — a painted patch
-/// that switches on, holds, and drops to a faint standby, looping. Each slug paints a DIFFERENT
-/// patch shape so the three stop being identical solid walls: On Air a centred banner, Mic Light a
-/// bottom-left cluster (where a mute key lives), Mode Held a left-edge column (a held modifier).
-pub(crate) fn preview_indicator_frame(slug: &str, rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
-    let sp = preset_layer(slug).spectrum;
-    let (r, c) = (rows as usize, cols as usize);
-    let mut f = vec![Rgb::BLACK; r * c];
-    let (period, duty) = match slug {
-        "onair" => (4.2f32, 0.6f32),
-        "miclight" => (2.8, 0.55),
-        _ => (3.4, 0.5),
-    };
-    let p = (t / period).fract();
-    // eased on/off edges so the switch reads as a state change, not a glitch frame
-    let edge = 0.06f32;
-    let lvl = if p < duty {
-        ((p / edge).min(1.0)).min(((duty - p) / edge).min(1.0))
-    } else {
-        0.0
-    }
-    .clamp(0.0, 1.0);
-    let lit = sp.at(0.0, 1.0);
-    let standby = lit.scale_f(0.10); // the faint "armed, not live" trace
-    let inside = |y: usize, x: usize| -> bool {
-        let (rf, cf) = (r as f32, c as f32);
-        let (yy, xx) = (y as f32, x as f32);
-        match slug {
-            // a centred banner — the painted ON AIR sign
-            "onair" => yy >= rf * 0.25 && yy < rf * 0.75 && xx >= cf * 0.2 && xx < cf * 0.8,
-            // a bottom-left cluster — the corner where a mute key lives
-            "miclight" => yy >= rf * 0.55 && xx < cf * 0.3,
-            // a left-edge column — a held modifier
-            _ => xx < cf * 0.14,
-        }
-    };
-    for y in 0..r {
-        for x in 0..c {
-            if inside(y, x) {
-                f[y * c + x] = if lvl > 0.0 { lit.scale_f(0.15 + 0.85 * lvl) } else { standby };
-            }
-        }
-    }
-    f
-}
-
-/// A demo SIGNAL frame — the level sweeps 0→1 and the board reads it along the urgency ramp
-/// (green → amber → red) while the lit fraction grows with it: a macro-driven gauge, demonstrated.
-pub(crate) fn preview_signal_frame(rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
-    let sp = preset_layer("signal").spectrum;
-    let (r, c) = (rows as usize, cols as usize);
-    let mut f = vec![Rgb::BLACK; r * c];
-    let level = (t / 6.0).fract();
-    let col = sp.at(0.0, level);
-    let lit_cols = ((level * c as f32).ceil() as usize).min(c);
-    for y in 0..r {
-        for x in 0..lit_cols {
-            f[y * c + x] = col;
-        }
-    }
-    f
 }
 
 fn apply_imported_lighting(app: &AppWindow, sh: &SharedRt, result: Result<neuron::import::Imported, String>) {
@@ -13241,12 +13283,15 @@ pub fn refresh_host_status(app: &AppWindow) {
     // repopulate the old password. The field is seeded ONCE at startup (in `install`, right after
     // the first `refresh_host_status`) and is user-owned thereafter; the saved secret only
     // changes on accept/Save.
-    let line = |gate: bool, serving: bool, port: u16| -> String {
+    let line = |gate: bool, serving: bool, port: u16, err: Option<&str>| -> String {
         match (gate, s.active, serving) {
             (false, _, _) => "off".into(),
             (true, false, _) => "waiting for connections to open".into(),
             (true, true, true) => format!("ready on 127.0.0.1:{port}"),
-            (true, true, false) => format!("port {port} is in use, maybe by Razer Synapse"),
+            (true, true, false) => match err {
+                Some(reason) if !reason.is_empty() => format!("port {port} unavailable ({reason})"),
+                _ => format!("port {port} is already in use"),
+            },
         }
     };
     // Once a client is actually connected, the row stops talking about ports and starts
@@ -13349,16 +13394,14 @@ pub fn refresh_host_status(app: &AppWindow) {
             } else if let Some(reason) = &s.chroma_native_error {
                 // The native (SHM) face declined and we know why — surface the fix (elevation) or
                 // the honest "Razer already owns it", alongside the REST face's own bind truth.
-                let setup_suffix = crate::chroma_setup::last_error()
-                    .map(|e| format!(" · {e}"))
-                    .unwrap_or_default();
+                // `s.chroma_setup_status` is rendered inline right below and stays cross-platform.
                 if s.chroma_serving {
-                    format!("rest :54235 · native {reason}{setup_suffix}")
+                    format!("rest :54235 · native {reason}")
                 } else {
-                    format!("native {reason}{setup_suffix}")
+                    format!("native {reason}")
                 }
             } else {
-                line(crate::prefs::host_chroma(), s.chroma_serving, 54235)
+                line(crate::prefs::host_chroma(), s.chroma_serving, 54235, s.chroma_http_error.as_deref())
             }
         })
     };
@@ -13366,15 +13409,121 @@ pub fn refresh_host_status(app: &AppWindow) {
     st.set_host_chroma_streams(ModelRc::new(VecModel::from(chroma_streams)));
     st.set_host_openrgb_status(
         client_line(&s.openrgb_clients)
-            .unwrap_or_else(|| line(crate::prefs::host_openrgb(), s.openrgb_serving, 6742))
+            .unwrap_or_else(|| line(crate::prefs::host_openrgb(), s.openrgb_serving, 6742, None))
             .into(),
     );
     // The live lamps: lit only when the gate is on AND it's actually up. Games/tools light when the
     // port is bound; OBS lights when the websocket authenticates. Dark otherwise (off, port busy, or
     // still looking), so the lamp coming on is the honest "it connected" moment.
+    let chroma_on = crate::prefs::host_chroma();
     st.set_host_chroma_live(
-        crate::prefs::host_chroma() && (s.chroma_serving || s.chroma_native_serving),
+        chroma_on && (s.chroma_serving || s.chroma_native_serving || s.wyvrn.active),
     );
+    st.set_host_chroma_http_live(chroma_on && s.chroma_serving);
+    st.set_host_chroma_http_label(
+        if !chroma_on {
+            "HTTP :54235 off".into()
+        } else if !s.active {
+            "HTTP :54235 waiting".into()
+        } else if s.chroma_serving {
+            "HTTP :54235".into()
+        } else {
+            "HTTP :54235 unavailable".into()
+        },
+    );
+    let (present_sec, total_sec) = s.chroma_shm_sections;
+    st.set_host_chroma_shm_live(chroma_on && s.chroma_native_serving);
+    st.set_host_chroma_shm_label(if total_sec > 0 {
+        format!("SHM {present_sec}/{total_sec}").into()
+    } else if s.chroma_native_serving {
+        "SHM live".into()
+    } else {
+        "SHM".into()
+    });
+    let broker_upgrade = total_sec > 0 && present_sec > 0 && present_sec < total_sec;
+    let broker_missing = total_sec > 0 && present_sec == 0 && !s.chroma_native_serving;
+    let needs_broker_action = chroma_on && s.active && (broker_upgrade || broker_missing);
+    st.set_host_chroma_broker_needs_action(needs_broker_action);
+    st.set_host_chroma_broker_action_label(if broker_upgrade {
+        "upgrade broker".into()
+    } else if broker_missing {
+        "install broker".into()
+    } else {
+        "".into()
+    });
+    st.set_host_chroma_setup_status(s.chroma_setup_status.as_str().into());
+    st.set_host_chroma_setup_busy(s.chroma_setup_busy);
+    st.set_host_chroma_roster(s.chroma_shm_roster.join(" · ").into());
+
+    st.set_host_wyvrn_live(chroma_on && s.chroma_native_serving && (s.wyvrn.active || (total_sec > 0 && present_sec == total_sec)));
+    st.set_host_wyvrn_label(if s.wyvrn.active {
+        format!("WYVRN · {}", s.wyvrn.active_game).into()
+    } else if broker_upgrade {
+        "WYVRN (upgrade broker)".into()
+    } else if s.wyvrn.catalog_games > 0 {
+        format!("WYVRN · {} games", s.wyvrn.catalog_games).into()
+    } else {
+        "WYVRN".into()
+    });
+    let wyvrn_detail = if s.wyvrn.active {
+        let mut parts = vec![format!("{} (pid {})", s.wyvrn.active_game, s.wyvrn.pid)];
+        if s.wyvrn.event_count > 0 {
+            parts.push(format!("{} events", s.wyvrn.event_count));
+        }
+        if !s.wyvrn.last_event.is_empty() {
+            parts.push(format!("last: {}", s.wyvrn.last_event));
+        }
+        parts.join(" · ")
+    } else if s.wyvrn.catalog_games > 0 {
+        let overlay = if s.wyvrn.overlay_present { " · user overlay" } else { "" };
+        format!("{} games indexed{overlay} · waiting for game events", s.wyvrn.catalog_games)
+    } else if broker_upgrade {
+        format!("broker has {present_sec}/{total_sec} sections — upgrade broker to enable the WYVRN event ring")
+    } else {
+        String::new()
+    };
+    st.set_host_wyvrn_detail(wyvrn_detail.into());
+
+    let mut haptic_parts: Vec<String> = Vec::new();
+    if !s.wyvrn.wideband_sinks.is_empty() {
+        let gate_note = if s.wyvrn.sensa_write_gated { " (gated: NEURON_SENSA_WRITE=1)" } else { "" };
+        haptic_parts.push(format!("wideband: {}{gate_note}", s.wyvrn.wideband_sinks.join(", ")));
+    }
+    if !s.wyvrn.gamepad_sinks.is_empty() {
+        haptic_parts.push(format!("gamepad: {}", s.wyvrn.gamepad_sinks.join(", ")));
+    }
+    let haptics_wideband = !s.wyvrn.wideband_sinks.is_empty();
+    let haptics_available = haptics_wideband || !s.wyvrn.gamepad_sinks.is_empty();
+    st.set_host_haptics_wideband(haptics_wideband);
+    st.set_host_haptics_available(haptics_available);
+    st.set_host_haptics_active(s.wyvrn.haptic_active);
+    st.set_host_haptics_line(haptic_parts.join(" · ").into());
+    st.set_pad_haptics_connected(haptics_available);
+
+    let owner_rows: Vec<SurfaceOwnerRow> = s
+        .surface_owners
+        .iter()
+        .map(|row| SurfaceOwnerRow {
+            surface: row.surface.as_str().into(),
+            winner: row.winner.as_str().into(),
+            runner_up: row.runner_up.as_str().into(),
+            live: row.live,
+        })
+        .collect();
+    let existing = st.get_host_surface_owners();
+    if let Some(vec) = existing.as_any().downcast_ref::<VecModel<SurfaceOwnerRow>>() {
+        if vec.row_count() == owner_rows.len() {
+            for (i, row) in owner_rows.into_iter().enumerate() {
+                if vec.row_data(i).as_ref() != Some(&row) {
+                    vec.set_row_data(i, row);
+                }
+            }
+        } else {
+            vec.set_vec(owner_rows);
+        }
+    } else {
+        st.set_host_surface_owners(ModelRc::new(VecModel::from(owner_rows)));
+    }
     st.set_host_openrgb_live(crate::prefs::host_openrgb() && s.openrgb_serving);
     st.set_host_openrgb_client_live(crate::prefs::host_openrgb_client() && s.openrgb_client_live);
     st.set_host_openrgb_client_status(
@@ -13486,13 +13635,13 @@ fn safety_notice_line() -> String {
     if neuron::writes::cooling_pad_fan_write_enabled() {
         gates.push("cooling pad fan");
     }
-    if neuron::writes::idle_write_enabled() {
+    if env_on("NEURON_IDLE_WRITE") {
         gates.push("idle");
     }
-    if neuron::writes::ingame_poll_write_enabled() {
+    if env_on("NEURON_INGAME_POLL_WRITE") {
         gates.push("ingame poll");
     }
-    if neuron::writes::snap_tap_write_enabled() {
+    if env_on("NEURON_SNAP_TAP_WRITE") {
         gates.push("snap tap");
     }
     if std::env::var_os("NEURON_HYPERSCROLL_WRITE").is_some() {
@@ -13512,6 +13661,9 @@ fn safety_notice_line() -> String {
     }
     if neuron::sensa::sensa_writes_enabled() {
         gates.push("sensa");
+    }
+    if neuron::oem_rgb::oem_experimental_writes_enabled() {
+        gates.push("oem rgb");
     }
     if !gates.is_empty() {
         parts.push(format!("experimental gates open: {}", gates.join(", ")));
@@ -14390,6 +14542,51 @@ mod reconcile_units_tests {
             "state.slint's scroll-stages-note default must match SCROLL_STAGE_UNKNOWN_NOTE \
              ({SCROLL_STAGE_UNKNOWN_NOTE:?}), got: {note_line}"
         );
+    }
+
+    #[test]
+    fn perf_sweep_unread_sentinels_block_writeback_without_blaming_user() {
+        assert_eq!(resolve_dpi_active_stage_for_write(-1), None);
+        assert_eq!(resolve_dpi_active_stage_for_write(-99), None);
+        assert_eq!(resolve_dpi_active_stage_for_write(0), Some(0));
+        assert_eq!(resolve_dpi_active_stage_for_write(4), Some(4));
+
+        let dpi_unread = parse_dpi_stage_editor(PERF_VALUE_UNKNOWN);
+        assert!(!dpi_unread.valid && !dpi_unread.error && dpi_unread.nums.is_empty());
+        assert_eq!(dpi_unread.note, PERF_VALUE_UNKNOWN_NOTE);
+
+        let dpi_bad = parse_dpi_stage_editor("banana");
+        assert!(!dpi_bad.valid && dpi_bad.error);
+
+        let idle_unread = parse_idle_editor(PERF_VALUE_UNKNOWN);
+        assert!(idle_unread.secs.is_none() && !idle_unread.error);
+        assert_eq!(idle_unread.note, PERF_VALUE_UNKNOWN_NOTE);
+
+        let idle_bad = parse_idle_editor("999999");
+        assert!(idle_bad.secs.is_none() && idle_bad.error);
+    }
+
+    #[test]
+    fn state_slint_perf_sweep_defaults_start_unread() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/state.slint");
+        let src = std::fs::read_to_string(&path).expect("ui/state.slint must be readable");
+        for (needle, expected) in [
+            ("in-out property <int> dpi-active-stage:", "-1;"),
+            ("in-out property <int> feel-base-active-stage:", "-1;"),
+            ("in-out property <string> dpi-stages:", "\u{2014}"),
+            ("in-out property <string> idle-secs-text:", "\u{2014}"),
+            ("in-out property <int> lod-level:", "-1;"),
+            ("in-out property <bool> game-mode-on:", "false;"),
+        ] {
+            let line = src
+                .lines()
+                .find(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("missing declaration {needle} in state.slint"));
+            assert!(
+                line.contains(expected),
+                "expected {needle} to default to unread ({expected}), got: {line}"
+            );
+        }
     }
 }
 

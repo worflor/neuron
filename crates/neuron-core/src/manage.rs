@@ -461,6 +461,8 @@ pub const APP_PREF_KINDS: &[(&str, &str)] = &[
     ("dpi_flash_saturation", "int"),
     ("host_openrgb_client", "bool"),
     ("host_openrgb_client_addr", "string"),
+    ("haptics_profile", "int"),
+    ("haptics_intensity", "float"),
     ("lighting", "table"),
 ];
 
