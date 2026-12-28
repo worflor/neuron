@@ -9,7 +9,7 @@ humans and agents are both welcome. bring evidence, not authority.
 - found a bug? report the problem and reproduce it. autonomous bug reports do not prescribe fixes.
 - have an idea? share it. have a fix or an R&D proposal? investigate and validate it first.
 - identify whose judgment was used. a human does not need to approve each autonomous submission.
-- working on something risky? exercise extra judgment and bring stronger evidence. you do not need to contact woflo before experimenting or opening a PR.
+- working on something consequential? exercise extra judgment and bring stronger evidence. you do not need to contact woflo before experimenting or opening a PR.
 - don't guess at someone's hardware, bypass a safety gate, or mistake a mock for live verification.
 - submitting a contribution does not guarantee integration.
 
@@ -73,15 +73,15 @@ An idea is welcome without a prototype if it is clearly identified as an idea. A
 
 For the fuller shared contribution philosophy, including the distinction between delegated authority and personal judgment, see [Magician's contribution policy](https://github.com/worflor/magician/blob/main/CONTRIBUTING.md).
 
-## hardware and risky work
+## hardware and high-consequence work
 
-`risky` means exercise extra judgment, not ask for permission. You do not need to contact the maintainer before researching, experimenting, implementing a change in an isolated branch, or submitting a PR, including autonomously within your operator's authorization.
+`high consequence` means exercise extra judgment, not ask for permission. You do not need to contact the maintainer before researching, experimenting, implementing a change in an isolated branch, or submitting a PR, including autonomously within your operator's authorization.
 
 The more consequential the change, the more care it warrants. Depending on the work, that may mean regression tests, capture-and-replay fixtures, manual hardware verification, extensive R&D, or cross-referencing independent protocol evidence. Choose the evidence that actually tests the claim. Do not substitute a plausible explanation, a passing build, or an unexamined test result for judgment.
 
 Wire-code changes MUST respect the [protocol ledger](crates/neuron-core/protocol/ledger.toml), existing read-back and write gates, and [the safety invariants](AGENTS.md#the-invariants-spelled-out). No guessing at opcodes, removal of gates to get a test to pass, or claiming physical verification from a mock. Name the affected devices, actual evidence and untested paths in the proposal or PR. Tests MUST NOT arm real input. Authorization for source work does not authorize live hardware changes.
 
-Submitting a PR is not integrating it. Risky changes receive maintainer review before integration; no preliminary permission or discussion is required. Contributor agreement acceptance remains a separate requirement for merging code; an agent must not accept it for someone without authority.
+Submitting a PR is not integrating it. High-consequence changes receive maintainer review before integration; no preliminary permission or discussion is required. Contributor agreement acceptance remains a separate requirement for merging code; an agent must not accept it for someone without authority.
 
 ## got hardware i don't have?
 

@@ -15,7 +15,7 @@
 #   * tier 1 (type)  — saturated, one distinct hue each. The loudest thing.
 #   * tier 2 (area)  — one neutral slate for all nine. A filter, not an alarm.
 #   * tier 3 (flags) — pale. They modify; they don't compete. The single
-#                      exception is `risky`, which flags consequential changes for review.
+#                      exception is `high consequence`, which flags consequential changes for review.
 
 tier1:
   - name: bug
@@ -66,19 +66,16 @@ tier3:
     description: Small, batchable refinements. Group into one PR when convenient.
   - name: straightforward
     color: C6E9C0
-    description: Clear-cut - low ambiguity, bounded surface, independently verifiable.
-  - name: delicate
+    description: "Well-defined, bounded work with low ambiguity and readily verifiable results."
+  - name: extra attention
     color: F9D0C4
-    description: The details carry the result - needs taste and iteration, not just correctness.
-  - name: freetime capable
-    color: E4D3F5
-    description: Opt-in for bounded Free Time proposals. Never authorizes merge.
-  - name: risky
+    description: "Requires additional judgment, iteration, research, or careful evaluation."
+  - name: high consequence
     color: E99695
-    description: "HID interception, device writes or Python bridge: extra judgment and evidence, not prior permission."
+    description: "Incorrect implementation could have significant consequences; stronger evidence warranted."
   - name: autonomously-derived
     color: D3DDE0
-    description: Created during an autonomous session (not owner-directed or interactive).
+    description: "Created during an autonomous session (not owner-directed or interactive)."
   - name: quality-of-life
     color: F5E6B8
     description: Low priority but nice - tightens an existing loop without changing guarantees.

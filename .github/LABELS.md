@@ -37,10 +37,9 @@ same set as data, with colours.
 | label | meaning |
 |---|---|
 | `polish` | Small, batchable refinements. Group into one PR when convenient. |
-| `straightforward` | Expected to be clear-cut: low ambiguity, bounded surface, independently verifiable. Would route to a lighter  / efficiency model  in an agentic framework. Replaces GitHub's "good first issue" framing — the signal is task shape, not newcomer-friendliness. |
-| `delicate` | Fine-grained work where the details carry the whole result: visual proportion, copy tone, interaction feel. Correctness alone is not success; needs taste and iteration. Routes to stronger tiers. The opposite of `straightforward`. |
-| `freetime capable` | Opt-in for bounded Free Time proposals. Never authorizes merge. |
-| `risky` | Touches HID interception, device write paths, or the python bridge. Requires extra judgment, appropriate evidence, and review before integration. No prior maintainer permission is required to research, implement in isolation, or submit a PR. |
+| `straightforward` | Well-defined, bounded work with low ambiguity and readily verifiable results. |
+| `extra attention` | Requires additional judgment, iteration, research, or careful evaluation. |
+| `high consequence` | Incorrect implementation could have significant downstream consequences; stronger evidence warranted. Includes HID interception, device writes, and the Python bridge. No prior maintainer permission is required to research, implement in isolation, or submit a PR. |
 | `autonomously-derived` | The issue originated in an autonomous session (Free Time, a heartbeat/cron job, unattended run), not from a developer's direct request or interactive work. Provenance of *creation*, not evidence quality. |
 | `quality-of-life` | Low priority but nice: tightens an existing loop without changing guarantees. |
 
@@ -73,15 +72,14 @@ not part of the system above.
    exception is intake: an issue still marked `needs-triage` may be missing its Tier-2, because
    an issue template can't know the area a reporter hit. Triage adds the area and removes
    `needs-triage` in the same pass, and an agent filing an issue itself has no such excuse.
-2. Tier-3 flags are optional and stack.
-3. `risky` and `freetime capable` can coexist: extra care applies to the work, not permission to begin. Neither label authorizes live hardware writes or merge.
-4. `straightforward` and `delicate` are mutually exclusive: they are opposite ends
-   of one axis. An issue carries at most one.
+2. Tier-3 flags are optional and stack, except for the three execution classifications.
+3. `straightforward`, `extra attention`, and `high consequence` are mutually exclusive. Choose the highest applicable level; unclassified work is not automatically straightforward.
+4. These classifications route work, not permission. None authorizes live hardware writes or merge.
 5. New labels are added only when an existing label cannot express the
-   distinction without stretching. Tier counts stay capped (4 / 9 / 7); the
+   distinction without stretching. Tier counts stay capped (4 / 9 / 6); the
    nine areas are the one deliberate exception.
 6. Agents creating issues validate tiers before creating; agents picking work
-   filter on Tier 2 + Tier 3 (`freetime capable`) for unattended board work. The `risky` flag calls for extra judgment and evidence, not exclusion.
+   filter by area and the execution classifications authorized by their operator.
 
 ## Applying it
 

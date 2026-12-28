@@ -104,12 +104,12 @@ the existing seam, and read a neighbouring example before writing yours.
 
 | you are adding or changing | it goes in | what proves it |
 |---|---|---|
-| a trigger or action | `Trigger` in `neuron-core/src/engine.rs`; `Action` and `Intent` in `action.rs`; the picker list `ACTION_PALETTE` in `authoring.rs`; app and window intents in `neuron-app/src/dispatch.rs`. Never a second dispatch path. | engine/executor tests; any input synthesis or device write is `risky` |
+| a trigger or action | `Trigger` in `neuron-core/src/engine.rs`; `Action` and `Intent` in `action.rs`; the picker list `ACTION_PALETTE` in `authoring.rs`; app and window intents in `neuron-app/src/dispatch.rs`. Never a second dispatch path. | engine/executor tests; any input synthesis or device write is `high consequence` |
 | a device or opcode | a curated TOML in `crates/neuron-core/devices/` (or let `synth.rs` write an auto one); a new opcode needs its entry in `protocol/ledger.toml` | `tests/protocol_ledger.rs`; then a hardware read-back and the diagnostics bench, naming the device |
 | a lighting pattern or preset | one entry in `REGISTRY` (pattern) or `presets()` in `neuron-core/src/pattern.rs`; factory, knobs and tile derive from it | the suite, then look at it in the running app; real-keyboard behavior stays "experimental" until run |
 | a GUI page or control | `.slint` under `neuron-app/ui/panels` and `ui/widgets`; callbacks in `src/glue.rs`; a how-to entry is a `GuideEntry` in `ui/guides.slint` plus a `GuideButton` | `uilint.rs`, `uifit.rs`, a frame in `apptest.rs`, then launch it |
 | a CLI verb | `crates/neuron-cli/src`; authoring logic stays in core (`authoring.rs`) so the GUI shares it; document it in `docs/reference/CLI.md` | CLI tests (a test keeps the `--help` groups in step with the command tree) |
-| a macro helper | `neuron-core/src/macros`; update `docs/reference/MACROS.md` and `skills/neuron-macros` | the `tests/macro_*` suites; BOUND vs RAW authority is `risky` |
+| a macro helper | `neuron-core/src/macros`; update `docs/reference/MACROS.md` and `skills/neuron-macros` | the `tests/macro_*` suites; BOUND vs RAW authority is `high consequence` |
 | a protocol-host adapter | `neuron-host/src/adapters` | `neuron-host` tests, a capture-and-replay fixture from `neuron-testkit` |
 | a persisted setting or config file | a file under the run root, loaded through the `salvage.rs` pattern so one bad value cannot cost the whole file; add it to the table in `docs/TDD.md` §7 | the suite; a save/reload test |
 
@@ -193,7 +193,7 @@ insufficient. See the launch procedure for desktop selection and verification.
 disarmed. A normal live launch arms after dispatch starts; `--safe` doesn't. Tests
 cannot arm real input. BOUND macros use the brokered gate, but RAW Python has normal
 account authority and can bypass it. Any change to input synthesis or arming is
-`risky` work.
+`high consequence` work.
 
 **Hardware writes and evidence.** Use volatile (`NOSTORE`) settings where the
 protocol supports them; scroll stage selection stores onboard by default. Where a
@@ -341,20 +341,21 @@ So:
 
 Everything above applies to you. In addition:
 
-- **Treat HID interception, device writes, and the Python bridge as `risky`.**
+- **Treat HID interception, device writes, and the Python bridge as `high consequence`.**
   This means extra judgment and evidence, not prior permission. Research, isolated
   implementation, disarmed tests, and reviewable PRs may proceed within the operator's
   authorization, including autonomously. Use the regression tests, fixtures, hardware
   verification, and cross-referenced protocol research appropriate to the claim. Name
   affected devices (VID/PID for device-specific paths), relevant gates, and what was
   actually verified. Follow the existing read-back and write-gate rules; integration
-  remains subject to maintainer review. See [hardware and risky work](CONTRIBUTING.md#hardware-and-risky-work).
+  remains subject to maintainer review. See [hardware and high-consequence work](CONTRIBUTING.md#hardware-and-high-consequence-work).
 - **Never `cargo fmt --all` to "clean up".** See above. It is the single most common
   well-intentioned way to ruin a PR here.
 - **Preserve unrelated working-tree changes.** This is an active one-person project;
   the tree is frequently dirty with work in progress that is not yours.
 - **Label correctly when filing:** exactly one Tier-1 (type) and exactly one Tier-2
-  (`area:*`); Tier-3 flags optional. `.github/LABELS.md` has the rules,
+  (`area:*`); Tier-3 flags optional; at most one of `straightforward`, `extra attention`,
+  and `high consequence`. `.github/LABELS.md` has the rules,
   `.github/labels.yml` has the set as data. Add `autonomously-derived` if the issue
   was born in an unattended session. It describes session origin, not evidence quality.
 - **Evidence belongs in the issue body**, not in a label. The agent-ready issue
