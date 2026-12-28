@@ -25,6 +25,7 @@ import {
 export global State {
     // ── global runtime status (mirrored in the header + tray) ────────────
     in-out property <bool> writes-paused: false;     // the device-write safety gate switch
+    in-out property <string> safety-notice: "";      // active workplace policy or experimental env gates
     in-out property <bool> input-armed: false;       // SAFE-MODE gate: real SendInput is a no-op unless ARMED
     in-out property <string> arm-held;                // why an armed stance is waiting on button custody; empty = not waiting
     in-out property <bool> hypershift-on: false;     // software hold-layer active
@@ -142,6 +143,15 @@ export global State {
     // live state of that firmware game mode (true = the board is eating the Win key in firmware).
     // Seeded from the perf-snapshot sweep; flipped by toggle-game-mode (which re-reads device truth).
     in-out property <bool> game-mode-on: false;
+    // true for native-effect-only Razer devices (custom_frame = None, e.g. 1532:0F43)
+    in-out property <bool> sel-native-only: false;
+    // cooling pad fan control (1532:0F43); writes remain gated behind NEURON_COOLING_PAD_FAN_WRITE=1
+    in-out property <bool> sel-can-fan: false;
+    in-out property <float> fan-rpm: 1500;
+    in-out property <bool> fan-write-enabled: false;
+    in-out property <string> fan-status: "";
+    callback set-fan-rpm(float);
+    callback set-fan-off();
     // audio-endpoint controls (shown when the selected device is a mic/output): act on the selected
     // endpoint by its id, NOT the system default.
     in-out property <float> device-volume: 50;       // 0..100
@@ -940,6 +950,9 @@ export global State {
     in-out property <bool> host-base-always-wins: false;   // your lighting outranks every visitor
     in-out property <bool> host-chroma-detail-open: false;
     in-out property <[ChromaStreamRow]> host-chroma-streams;
+    in-out property <bool> host-openrgb-detail-open: false;
+    in-out property <[string]> host-openrgb-devices;
+    in-out property <string> host-openrgb-mirror-note: "";
     // Chroma lab: the connected game's own picture, split into scene layers (chroma_lab.rs).
     in-out property <bool> chroma-lab-open: false;
     in-out property <string> chroma-lab-status: "";       // why nothing shows; empty while a game paints

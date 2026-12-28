@@ -3,7 +3,7 @@
 // Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
 
 import { Theme, Signal } from "../theme.slint";
-import { StarKey, Card, SectionTitle, Label, Button, Toggle, Pill, Mono, Divider, PanelHead, Slider, SplitToggle, SplitButton, Contact, SubLabel, ColorPicker, Palette, Field, ConfirmButton, Lamp, Disclosure } from "../widgets/controls.slint";
+import { StarKey, Card, SectionTitle, Label, Button, Toggle, Pill, Mono, Divider, PanelHead, Slider, SplitToggle, SplitButton, Contact, SubLabel, ColorPicker, Palette, Field, ConfirmButton, Lamp, Disclosure, GuideButton } from "../widgets/controls.slint";
 import { NotesView } from "../widgets/update.slint";
 import { TourMark } from "../widgets/tour.slint";
 import { State } from "../state.slint";
@@ -600,6 +600,7 @@ component Group inherits VerticalLayout {
     in property <string> caption;
     in property <color> caption-color: Theme.text-dim;
     in property <string> verb;
+    in property <string> guide-id: "";
     callback verb-clicked();
     spacing: 8px;
     HorizontalLayout {
@@ -610,6 +611,10 @@ component Group inherits VerticalLayout {
             horizontal-stretch: 1;
             SectionTitle { text: root.title; }
             if root.caption != "" : Mono { text: root.caption; color: root.caption-color; font-size: Theme.fs-small; wrap: word-wrap; }
+        }
+        if root.guide-id != "" : VerticalLayout {
+            alignment: end;
+            GuideButton { guide-id: root.guide-id; }
         }
         if root.verb != "" : VerticalLayout {
             alignment: end;
@@ -839,6 +844,7 @@ export component SettingsPanel inherits VerticalLayout {
             // ── STARTUP & SAFETY ─────────────────────────────────────────
             g-startup := Group {
                 title: "STARTUP & SAFETY";
+                guide-id: "safety";
                 caption: !State.writes-paused && State.input-armed ? "live · devices and input both on"
                     : !State.writes-paused && !State.input-armed ? "tuning hardware · remaps and macros held"
                     : State.writes-paused && State.input-armed ? "remaps and macros live · hardware untouched"
@@ -873,6 +879,9 @@ export component SettingsPanel inherits VerticalLayout {
                     desc: "windows relaunches neuron if it crashes or hangs";
                     checked: State.phoenix;
                     toggled(v) => { State.set-phoenix(v); }
+                }
+                if State.safety-notice != "" : Block {
+                    Mono { text: State.safety-notice; color: Theme.warn; font-size: Theme.fs-small; wrap: word-wrap; }
                 }
             }
 
@@ -1180,6 +1189,7 @@ export component SettingsPanel inherits VerticalLayout {
             // which returns when they let go. Off by default: opening ports is a conscious opt-in.
             g-connections := Group {
                 title: "CONNECTIONS";
+                guide-id: "connections";
                 caption: State.host-enabled && State.host-devices-line != "" ? State.host-devices-line : "";
                 SwitchRow {
                     rule: false;
@@ -1231,6 +1241,32 @@ export component SettingsPanel inherits VerticalLayout {
                     lamp-lit: State.host-openrgb-client-live;
                     checked: State.host-openrgb-client;
                     toggled(v) => { State.set-host-openrgb-client(v); }
+                }
+                if State.host-enabled && State.host-openrgb-client && State.host-openrgb-devices.length > 0 : Block {
+                    HorizontalLayout {
+                        spacing: 10px;
+                        MoreLink {
+                            open: State.host-openrgb-detail-open;
+                            closed-text: "▸ " + State.host-openrgb-devices.length + (State.host-openrgb-devices.length == 1 ? " remote device" : " remote devices");
+                            clicked => { State.host-openrgb-detail-open = !State.host-openrgb-detail-open; }
+                        }
+                        if State.host-openrgb-mirror-note != "" : Mono {
+                            text: State.host-openrgb-mirror-note;
+                            color: Theme.text-faint;
+                            font-size: Theme.fs-small;
+                            overflow: elide;
+                        }
+                        Rectangle {}
+                    }
+                    if State.host-openrgb-detail-open : VerticalLayout {
+                        spacing: 3px;
+                        for dev in State.host-openrgb-devices : Mono {
+                            text: dev;
+                            color: Theme.text-dim;
+                            font-size: Theme.fs-small;
+                            wrap: word-wrap;
+                        }
+                    }
                 }
                 if State.host-enabled && State.host-openrgb-client : Block {
                     label: "openrgb server address";

@@ -329,6 +329,7 @@ impl DualShock3Backend {
     }
 
     pub fn pair_to_host_bt_mac(&self, host_mac: [u8; 6]) -> Result<()> {
+        crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(VID_SONY))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         self.transport.set_feature(&ds3_pair_host_mac_feature(host_mac))

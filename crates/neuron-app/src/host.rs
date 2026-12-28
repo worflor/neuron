@@ -415,6 +415,8 @@ pub struct Status {
     /// whether it's serving, and (when a game is on the keys) a pure-telemetry readout
     /// of what it's painting.
     pub chroma_native_serving: bool,
+    /// True when the native Chroma broker also exposes the 15th WYVRN event-ring section.
+    pub wyvrn_ready: bool,
     pub chroma_native_game: Option<NativeChroma>,
     /// Why the native (SHM) Chroma face isn't serving, when it isn't and a reason was captured:
     /// distinguishes "needs elevation" from "Razer's server already owns the objects". `None`
@@ -424,6 +426,10 @@ pub struct Status {
     pub openrgb_client_live: bool,
     pub openrgb_client_devices: usize,
     pub openrgb_client_error: String,
+    /// Declared `openrgb-remote:*` surfaces sorted by key, for the inline Connections drawer.
+    pub openrgb_remote_devices: Vec<String>,
+    /// True when `[lighting.remote]` explicitly overrides local-edit mirroring.
+    pub openrgb_remote_explicit: bool,
     /// OBS has actually authenticated (vs merely attempting). Drives the
     /// "connected to OBS" vs "connecting" copy.
     pub obs_connected: bool,
@@ -1114,7 +1120,16 @@ impl WyvrnPump {
             let mut wb_devs = neuron::haptics::wideband_devices();
             let mut pads = neuron::haptics::devices();
 
+            struct ClearWyvrnPulse;
+            impl Drop for ClearWyvrnPulse {
+                fn drop(&mut self) {
+                    crate::flight::pulse_clear(crate::flight::organ::WYVRN);
+                }
+            }
+            let _pulse_guard = ClearWyvrnPulse;
+
             while !stop_flag.load(Ordering::Acquire) {
+                crate::flight::pulse(crate::flight::organ::WYVRN);
                 let now = Instant::now();
                 let now_secs = now.saturating_duration_since(pump_origin).as_secs_f64();
                 for rec in server.poll_wyvrn_events(&mut reader) {
@@ -1403,13 +1418,17 @@ fn spawn_chroma_shm(
     let lab = crate::chroma_lab::start(Arc::clone(&server));
     let wyvrn_active = Arc::new(AtomicBool::new(false));
     let wyvrn_owner = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let wyvrn = WyvrnPump::start(
-        Arc::clone(&server),
-        h.clone(),
-        Arc::clone(&policy),
-        Arc::clone(&wyvrn_active),
-        Arc::clone(&wyvrn_owner),
-    );
+    let wyvrn = if server.wyvrn_event_head().is_some() {
+        WyvrnPump::start(
+            Arc::clone(&server),
+            h.clone(),
+            Arc::clone(&policy),
+            Arc::clone(&wyvrn_active),
+            Arc::clone(&wyvrn_owner),
+        )
+    } else {
+        None
+    };
     (
         Some(ChromaShm {
             handle: server,
@@ -1784,6 +1803,21 @@ fn native_chroma_status(
     }
 }
 
+#[cfg(windows)]
+fn wyvrn_ring_ready(chroma_shm: Option<&ChromaShm>) -> bool {
+    chroma_shm.is_some_and(|shm| shm.handle.wyvrn_event_head().is_some())
+}
+
+#[cfg(not(windows))]
+fn wyvrn_ring_ready(_chroma_shm: Option<&ChromaShm>) -> bool {
+    false
+}
+
+/// True when the native Chroma broker exposes the 15th WYVRN event-ring section.
+pub fn wyvrn_ready() -> bool {
+    guard().as_ref().is_some_and(|s| wyvrn_ring_ready(s.chroma_shm.as_ref()))
+}
+
 #[cfg(not(windows))]
 fn native_chroma_status(
     _chroma_shm: Option<&ChromaShm>,
@@ -1823,12 +1857,32 @@ fn status_of(g: Option<&HostState>) -> Status {
                 .unwrap_or_default();
             let (chroma_native_serving, chroma_native_game) =
                 native_chroma_status(s.chroma_shm.as_ref(), &s.handle, s.base_owner, now);
+            let wyvrn_ready = wyvrn_ring_ready(s.chroma_shm.as_ref());
+            let mut remote_entries: Vec<(String, String)> = s
+                .handle
+                .clone()
+                .surfaces()
+                .into_iter()
+                .filter(|i| i.key.starts_with(REMOTE_SURFACE_PREFIX))
+                .map(|i| {
+                    let label = if i.name.trim().is_empty() {
+                        i.key.clone()
+                    } else {
+                        i.name
+                    };
+                    let noun = if i.leds == 1 { "led" } else { "leds" };
+                    (i.key, format!("{label} · {} {noun}", i.leds))
+                })
+                .collect();
+            remote_entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let openrgb_remote_devices = remote_entries.into_iter().map(|(_, d)| d).collect();
             Status {
                 active: true,
                 devices: s.bridge.surfaces.len(),
                 game_devices: game_device_scope(&s.bridge),
                 chroma_serving: s.chroma.is_some(),
                 chroma_native_serving,
+                wyvrn_ready,
                 chroma_native_game,
                 // Only meaningful WHILE the native face isn't serving; cleared once it is.
                 chroma_native_error: if chroma_native_serving {
@@ -1850,6 +1904,8 @@ fn status_of(g: Option<&HostState>) -> Status {
                     .as_ref()
                     .map(OrgbClientConn::last_error)
                     .unwrap_or_default(),
+                openrgb_remote_devices,
+                openrgb_remote_explicit: s.explicit_remote_scene,
                 obs_connected: s.obs.as_ref().is_some_and(neuron_host::net::ObsConnection::is_connected),
                 obs_scene: obs.scene,
                 obs_streaming: obs.streaming,

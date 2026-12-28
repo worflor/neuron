@@ -51,6 +51,7 @@ pub fn register() {
 /// An open rumble target: its write handle, its parsed descriptor and where its magnitudes sit.
 struct Motors {
     transport: Box<dyn crate::transport::Transport>,
+    vid: Option<u16>,
     pp: isize,
     len: usize,
     report_id: u8,
@@ -117,7 +118,8 @@ impl Motors {
             let transport = if mag.is_some() { crate::transport::open_path(path).ok() } else { None };
             match (mag, transport) {
                 (Some((count, max, report_id)), Some(transport)) => {
-                    Some(Motors { transport, pp, len: usize::from(caps.OutputReportByteLength), report_id, count, max })
+                    let vid = crate::transport::path_vid(path);
+                    Some(Motors { transport, vid, pp, len: usize::from(caps.OutputReportByteLength), report_id, count, max })
                 }
                 _ => {
                     HidD_FreePreparsedData(pp);
@@ -131,6 +133,15 @@ impl Motors {
     /// (SDL_hidapi_xboxone.c, zlib): left trigger, right trigger, low, high; a device with fewer
     /// takes the body motors first.
     fn send(&self, r: Rumble) -> bool {
+        let on_req = r.left_trigger > 0.0 || r.right_trigger > 0.0 || r.low > 0.0 || r.high > 0.0;
+        let class = if on_req {
+            crate::safety::WriteClass::HardwareConfig
+        } else {
+            crate::safety::WriteClass::BlackoutOrRelease
+        };
+        if crate::safety::gate_write(class, self.vid).is_err() {
+            return false;
+        }
         let scale = |x: f32| (x.clamp(0.0, 1.0) * self.max as f32).round() as u8;
         let values: Vec<u8> = match self.count {
             4 => vec![scale(r.left_trigger), scale(r.right_trigger), scale(r.low), scale(r.high)],

@@ -2636,6 +2636,56 @@ pub fn install(app: &AppWindow) -> SharedRt {
     bind(app, &shared, |app, sh| {
         let w = app.as_weak();
         let sh = sh.clone();
+        app.global::<State>().on_set_fan_rpm(move |rpm| {
+            let Some(app) = w.upgrade() else { return };
+            let st = app.global::<State>();
+            let target_rpm = (rpm.round() as i32).clamp(500, 3200) as u16;
+            let target = sh.borrow().rt.target();
+            let w2 = w.clone();
+            if let Err(e) = runtime::submit_device_io(
+                move || runtime::apply_fan_rpm_target(&target, target_rpm),
+                move |res| {
+                    if let Some(app) = w2.upgrade() {
+                        let st = app.global::<State>();
+                        let (msg, applied) = res.unwrap_or_else(|e| (e.into(), None));
+                        if let Some(v) = applied {
+                            st.set_fan_rpm(f32::from(v));
+                        }
+                        st.set_fan_status(msg.clone().into());
+                        st.set_status_line(msg.into());
+                    }
+                },
+            ) {
+                st.set_fan_status(e.into());
+            }
+        });
+    });
+    bind(app, &shared, |app, sh| {
+        let w = app.as_weak();
+        let sh = sh.clone();
+        app.global::<State>().on_set_fan_off(move || {
+            let Some(app) = w.upgrade() else { return };
+            let st = app.global::<State>();
+            let target = sh.borrow().rt.target();
+            let w2 = w.clone();
+            if let Err(e) = runtime::submit_device_io(
+                move || runtime::apply_fan_off_target(&target),
+                move |res| {
+                    if let Some(app) = w2.upgrade() {
+                        let st = app.global::<State>();
+                        let msg = res.unwrap_or_else(Into::into);
+                        st.set_fan_status(msg.clone().into());
+                        st.set_status_line(msg.into());
+                    }
+                },
+            ) {
+                st.set_fan_status(e.into());
+            }
+        });
+    });
+    bind(app, &shared, |app, sh| {
+        let w = app.as_weak();
+        let sh = sh.clone();
         app.global::<State>().on_stop_animation(move || {
             if let Some(app) = w.upgrade() {
                 let (pid, unit) = {
@@ -3962,6 +4012,10 @@ pub fn install(app: &AppWindow) -> SharedRt {
             app.global::<State>().on_push_painted(move || {
                 if let Some(app) = w.upgrade() {
                     let st = app.global::<State>();
+                    if st.get_sel_native_only() {
+                        st.set_status_line("native firmware effects only — pick a native effect below".into());
+                        return;
+                    }
                     let model = st.get_grid_px();
                     let mut frame = Vec::with_capacity(model.row_count());
                     for c in model.iter() {
@@ -7220,6 +7274,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
     st.set_launch_mode(launch_mode_now());
     st.set_writes_paused(neuron::writes::writes_paused());
     st.set_input_armed(neuron::action::input_armed());
+    st.set_safety_notice(safety_notice_line().into());
     refresh_app_prefs(app);
     st.set_pad_haptics_connected(!neuron::haptics::devices().is_empty());
     refresh_undo_state(app);
@@ -8515,6 +8570,8 @@ fn audio_rows() -> Vec<DeviceRow> {
                 cap_idle: false,
                 cap_plate: false,
                 cap_game_mode: false, // audio endpoints have no firmware game mode
+                native_only: false,
+                cap_fan: false,
                 plate: "".into(), // audio endpoints have no plate
                 adopting: false,  // audio endpoints are never HID-adopted
                 learned: false,
@@ -8621,6 +8678,10 @@ fn select_device_at(app: &AppWindow, sh: &SharedRt, idx: i32) {
         // (the round-8 rule) so a cleared panel can't keep showing the previous keyboard's row.
         st.set_sel_can_game_mode(false);
         st.set_game_mode_on(false);
+        st.set_sel_native_only(false);
+        st.set_sel_can_fan(false);
+        st.set_fan_write_enabled(false);
+        st.set_fan_status("".into());
         // MECHANICAL ADVANTAGES is per-SELECTED-device: nothing selected → the whole section is gone,
         // never a stray "GATED" card under no device.
         st.set_snap_tap_supported(false);
@@ -8671,6 +8732,10 @@ fn select_device_at(app: &AppWindow, sh: &SharedRt, idx: i32) {
     // the KEY GUARD's firmware sibling — the keyboard's device-side Win-key kill. Its live state
     // (game-mode-on) is seeded from the perf-snapshot sweep's completion (see seed_perf_async).
     st.set_sel_can_game_mode(row.cap_game_mode);
+    st.set_sel_native_only(row.native_only);
+    st.set_sel_can_fan(row.cap_fan);
+    st.set_fan_write_enabled(row.cap_fan && neuron::writes::cooling_pad_fan_write_enabled());
+    st.set_fan_status("".into());
     st.set_selected_plate(if row.cap_plate {
         neuron::confirm::last_plate(pid).unwrap_or_default().into()
     } else {
@@ -9469,6 +9534,8 @@ fn apply_scanned_devices(
             cap_idle: d.cap_idle,
             cap_plate: d.cap_plate,
             cap_game_mode: d.cap_game_mode,
+            native_only: d.native_only,
+            cap_fan: d.cap_fan,
             // SIDE PLATE (push-only, no getter): seed the row from THIS device's last pushed plate
             // (per-pid). A device-pushed swap patches it in place after this, via
             // `post_observation`. Non-plated devices show nothing.
@@ -13137,7 +13204,7 @@ fn refresh_host_paint_devices(app: &AppWindow) {
         let rows = st.get_devices();
         (0..rows.row_count())
             .filter_map(|i| rows.row_data(i))
-            .filter(|d| d.cap_light && d.kind != "mic" && d.kind != "output")
+            .filter(|d| d.cap_light && !d.native_only && d.kind != "mic" && d.kind != "output")
             .map(|d| ChromaDeviceRow {
                 id: d.id.clone(),
                 name: d.name.clone(),
@@ -13268,19 +13335,27 @@ pub fn refresh_host_status(app: &AppWindow) {
     } else {
         client_line(&s.chroma_clients).unwrap_or_else(|| {
             if s.chroma_native_serving {
+                let wyvrn_suffix = if s.wyvrn_ready {
+                    ""
+                } else {
+                    " · update broker for wyvrn"
+                };
                 if s.chroma_serving {
-                    "native sdk · rest :54235".to_string()
+                    format!("native sdk · rest :54235{wyvrn_suffix}")
                 } else {
                     // native up, REST port taken (usually real Synapse) — say so, don't imply :54235 is ours.
-                    "native sdk · rest :54235 busy".to_string()
+                    format!("native sdk · rest :54235 busy{wyvrn_suffix}")
                 }
             } else if let Some(reason) = &s.chroma_native_error {
                 // The native (SHM) face declined and we know why — surface the fix (elevation) or
                 // the honest "Razer already owns it", alongside the REST face's own bind truth.
+                let setup_suffix = crate::chroma_setup::last_error()
+                    .map(|e| format!(" · {e}"))
+                    .unwrap_or_default();
                 if s.chroma_serving {
-                    format!("rest :54235 · native {reason}")
+                    format!("rest :54235 · native {reason}{setup_suffix}")
                 } else {
-                    format!("native {reason}")
+                    format!("native {reason}{setup_suffix}")
                 }
             } else {
                 line(crate::prefs::host_chroma(), s.chroma_serving, 54235)
@@ -13349,10 +13424,31 @@ pub fn refresh_host_status(app: &AppWindow) {
         }
         .into(),
     );
+    st.set_host_openrgb_devices(ModelRc::new(VecModel::from(
+        s.openrgb_remote_devices
+            .iter()
+            .map(|d| d.clone().into())
+            .collect::<Vec<slint::SharedString>>(),
+    )));
+    st.set_host_openrgb_mirror_note(
+        if s.openrgb_remote_devices.is_empty() {
+            ""
+        } else if s.openrgb_remote_explicit {
+            "override: [lighting.remote]"
+        } else {
+            "mirroring local edits · [lighting.remote] overrides"
+        }
+        .into(),
+    );
     st.set_host_devices_line(
         if s.active {
             let n = s.devices;
-            format!("Neuron is sharing {n} {}.", if n == 1 { "device" } else { "devices" })
+            let local = format!("Neuron is sharing {n} {}", if n == 1 { "device" } else { "devices" });
+            if s.openrgb_client_devices > 0 {
+                format!("{local} · driving {} remote.", s.openrgb_client_devices)
+            } else {
+                format!("{local}.")
+            }
         } else {
             String::new()
         }
@@ -13360,9 +13456,73 @@ pub fn refresh_host_status(app: &AppWindow) {
     );
 }
 
+fn safety_notice_line() -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let policy = neuron::ambient_workplace::active_workplace_policy();
+    let mut restrictions: Vec<String> = Vec::new();
+    if !policy.allow_script_macros {
+        restrictions.push("macros blocked".into());
+    }
+    if !policy.allow_hardware_writes {
+        restrictions.push("hw writes blocked".into());
+    }
+    if !policy.allow_lighting {
+        restrictions.push("lighting blocked".into());
+    }
+    if policy.require_signed_bundles {
+        restrictions.push("signed bundles only".into());
+    }
+    if let neuron::ambient_workplace::VidPolicy::AllowList(vids) = &policy.vid_policy {
+        restrictions.push(format!("vid allowlist ({})", vids.len()));
+    }
+    if !restrictions.is_empty() {
+        parts.push(format!("policy: {}", restrictions.join(", ")));
+    }
+    let env_on = |name: &str| {
+        std::env::var_os(name)
+            .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+    };
+    let mut gates: Vec<&'static str> = Vec::new();
+    if neuron::writes::cooling_pad_fan_write_enabled() {
+        gates.push("cooling pad fan");
+    }
+    if neuron::writes::idle_write_enabled() {
+        gates.push("idle");
+    }
+    if neuron::writes::ingame_poll_write_enabled() {
+        gates.push("ingame poll");
+    }
+    if neuron::writes::snap_tap_write_enabled() {
+        gates.push("snap tap");
+    }
+    if std::env::var_os("NEURON_HYPERSCROLL_WRITE").is_some() {
+        gates.push("hyperscroll");
+    }
+    if env_on("NEURON_LOD_WRITE") {
+        gates.push("lod");
+    }
+    if env_on("NEURON_LOD_ASYNC_WRITE") {
+        gates.push("lod async");
+    }
+    if std::env::var("NEURON_HAPTICS_WRITE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1") || v.trim().eq_ignore_ascii_case("true"))
+    {
+        gates.push("haptics");
+    }
+    if neuron::sensa::sensa_writes_enabled() {
+        gates.push("sensa");
+    }
+    if !gates.is_empty() {
+        parts.push(format!("experimental gates open: {}", gates.join(", ")));
+    }
+    parts.join(" · ")
+}
+
 pub fn refresh_reliability(app: &AppWindow) {
     let respawned = std::env::args().any(|a| a == "--respawned");
     let st = app.global::<State>();
+    st.set_safety_notice(safety_notice_line().into());
     st.set_uptime(fmt_uptime(crate::flight::uptime_ms()).into());
     let rows: Vec<OrganRow> = crate::flight::organ_status()
         .into_iter()

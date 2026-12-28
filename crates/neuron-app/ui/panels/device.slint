@@ -16,7 +16,7 @@ import { DeviceRow } from "../models.slint";
 
 // A hairline device silhouette — the channel's strongest spatial identifier, drawn (stroke-only
 // Path), monochrome ink, never accent. Every silhouette is drawn centred in the 26×26 box so the
-// glyph column reads as one consistent stack. kind: mouse | keyboard | mic | output | (else).
+// glyph column reads as one consistent stack. kind: mouse | keyboard | headset | fan | mic | output | (else).
 component DeviceGlyph inherits Path {
     in property <string> kind;
     in property <color> ink: Theme.text-faint;
@@ -25,7 +25,7 @@ component DeviceGlyph inherits Path {
     // one SHARED authored coordinate space — every command set below is drawn on a 0..24 grid. Without a
     // pinned viewbox each Path stretched to its OWN command bounding-box, so a narrow glyph (the mouse,
     // x 8..18) fattened its stroke + drifted in optical scale versus a wide one (the keyboard, x 2..24).
-    // Fixing the viewbox to the design grid makes all five silhouettes scale identically and sit centred.
+    // Fixing the viewbox to the design grid makes all silhouettes scale identically and sit centred.
     viewbox-width: 24;
     viewbox-height: 24;
     stroke: root.ink;
@@ -37,6 +37,12 @@ component DeviceGlyph inherits Path {
         : root.kind == "keyboard"
         // bezel + key ticks + spacebar
         ? "M 2 8 L 24 8 L 24 19 L 2 19 Z M 5 11.5 L 7 11.5 M 9 11.5 L 11 11.5 M 13 11.5 L 15 11.5 M 17 11.5 L 19 11.5 M 7 15.5 L 19 15.5"
+        : root.kind == "headset"
+        // headband arc + ear cups
+        ? "M4.5 14 V12 Q4.5 4 12 4 Q19.5 4 19.5 12 V14 M3 13 H6.5 V20 H3 Z M17.5 13 H21 V20 H17.5 Z"
+        : root.kind == "fan"
+        // cooling pad ring + hub + 3 blades (matches DeviceEmblem)
+        ? "M12 3 A9 9 0 1 0 12 21 A9 9 0 1 0 12 3 Z M12 10.5 A1.5 1.5 0 1 0 12 13.5 A1.5 1.5 0 1 0 12 10.5 Z M12 10.5 Q10.5 6 14 5 Q15.5 7.5 13.2 11.1 M13.3 12.8 Q18 14 17.2 17 Q14.3 16.8 12.3 13.4 M10.7 12.8 Q7.2 16.6 5.2 14.2 Q6.6 11.8 10.6 11.5"
         : root.kind == "mic"
         // a microphone: pill capsule, the cradle arc, stem + base — centred on x=13
         ? "M 10 5 A 3 3 0 0 1 16 5 L 16 12 A 3 3 0 0 1 10 12 Z M 7 11 A 6 6 0 0 0 19 11 M 13 17 L 13 21 M 9 21 L 17 21"
@@ -1315,7 +1321,7 @@ export component DevicePanel inherits VerticalLayout {
             // the controls act on a SELECTED channel — with none, don't present live-looking controls
             if State.devices.length == 0 : VerticalLayout {
                 padding-top: 24px;
-                Mono { text: "no channel · plug in a Razer device to tune it"; color: Theme.text-faint; }
+                Mono { text: "no channel · plug in a device to tune it"; color: Theme.text-faint; }
             }
             // AUDIO endpoint (mic / output) selected — its own volume + mute card (acts on THIS
             // endpoint, not the system default).
@@ -1534,6 +1540,40 @@ export component DevicePanel inherits VerticalLayout {
                                     }
                                 }
                             }
+                            if State.sel-can-fan : FeelTile {
+                                term: "FAN";
+                                readout: round(State.fan-rpm) + " RPM";
+                                readout-ink: State.fan-write-enabled ? Theme.text-mid : Theme.text-faint;
+                                Slider {
+                                    compact: true;
+                                    minimum: 500; maximum: 3200; value: State.fan-rpm;
+                                    step: 50;
+                                    enabled: !State.writes-paused;
+                                    changed(v) => { State.fan-rpm = v; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Button {
+                                        text: "set rpm";
+                                        enabled: State.fan-write-enabled && !State.writes-paused;
+                                        clicked => { State.set-fan-rpm(State.fan-rpm); }
+                                    }
+                                    Button {
+                                        text: "release / off";
+                                        enabled: State.fan-write-enabled && !State.writes-paused;
+                                        clicked => { State.set-fan-off(); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                                Mono {
+                                    text: State.fan-status != "" ? State.fan-status
+                                        : State.fan-write-enabled ? "no tachometer · last commanded setpoint only"
+                                        : "gated · set NEURON_COOLING_PAD_FAN_WRITE=1 to enable writes";
+                                    color: Theme.text-faint;
+                                    font-size: Theme.fs-small;
+                                    wrap: word-wrap;
+                                }
+                            }
                             // SNIPER — capture + precision DPI + presets, full-width (the tallest tile). A
                             // CONFIG write (auto-saves on release), NOT part of the global apply.
                             if State.sel-can-dpi : FeelTile {
@@ -1730,7 +1770,7 @@ export component DevicePanel inherits VerticalLayout {
                                 }
                                 Mono { text: "kept on the mouse · holds with neuron closed"; color: Theme.text-faint; wrap: word-wrap; }
                             }
-                            Mono {
+                            if State.sel-can-dpi || State.sel-can-store : Mono {
                                 text: "SNIPER auto-saves · PERSIST immediate · FEEL drafts wait for apply";
                                 color: Theme.text-faint;
                                 font-size: Theme.fs-small;
@@ -1744,7 +1784,7 @@ export component DevicePanel inherits VerticalLayout {
                 // KEYBOARD chords, so it lives under the keyboard channel (and generic HIDs — a
                 // keypad is a keyboard at heart), never under a mouse: a page that shows Alt+Tab
                 // lockout on a Naga reads as a bug. Grows by chord.
-                if State.selected-device-kind != "mouse" : Card {
+                if State.selected-device-kind == "keyboard" || State.selected-device-kind == "keypad" || State.sel-can-game-mode : Card {
                     VerticalLayout {
                         padding: 12px;
                         spacing: 13px;

@@ -182,10 +182,10 @@ pub fn export_profile(name: &str) -> Result<ProfileBundle, String> {
 /// Write a bundle as a profile. An existing profile of that name is replaced only with `replace`.
 /// Binds that run code and onboard-memory writes it adds are refused unless `allow_code`; see
 /// [`crate::setup::code_it_adds`]. Returns the name it landed under.
-    pub fn import_bundle(b: &ProfileBundle, replace: bool, allow_code: bool) -> Result<String, String> {
-        crate::ambient_workplace::active_workplace_policy_arc()
-            .enforce_signed_bundle(false)
-            .map_err(|d| d.to_string())?;
+pub fn import_bundle(b: &ProfileBundle, replace: bool, allow_code: bool) -> Result<String, String> {
+    crate::ambient_workplace::active_workplace_policy_arc()
+        .enforce_signed_bundle(false)
+        .map_err(|d| d.to_string())?;
     let name = b.profile.name.trim();
     if let Some(why) = crate::profile::name_conflict(name) {
         return Err(why);

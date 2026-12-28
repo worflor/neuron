@@ -3716,8 +3716,15 @@ note = "Guitar Hero Live dongle, USB HID scale, and PCsensor footswitch backends
 file = "retro_adapters.rs"
 risk = "hardware-config"
 status = "experimental"
-ungated_debt = "DualShock 3 rumble/LED writes gated by safety::gate_write (Lighting for LED-only, HardwareConfig when motors enabled); spec-derived."
+ungated_debt = "DualShock 3 pairing/rumble/LED writes gated by safety::gate_write (Lighting for LED-only, HardwareConfig when pairing or motors enabled); spec-derived."
 note = "GameCube adapter and Sony DualShock 3 backends."
+
+[[experimental_module]]
+file = "sensa.rs"
+risk = "actuator"
+status = "experimental"
+gate = "NEURON_SENSA_WRITE"
+note = "Kraken V4 Pro wideband haptic packet sink gated by NEURON_SENSA_WRITE and safety::gate_write (not yet registered via haptics::register_wideband)."
 
 [[experimental_module]]
 file = "status_beacon.rs"

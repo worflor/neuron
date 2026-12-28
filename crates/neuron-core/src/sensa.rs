@@ -456,6 +456,16 @@ where
             sample.transient,
         );
         let is_disable = !next.active;
+        if !self.allow_unchecked_for_test {
+            let class = if is_disable {
+                crate::safety::WriteClass::BlackoutOrRelease
+            } else {
+                crate::safety::WriteClass::HardwareConfig
+            };
+            if crate::safety::gate_write(class, Some(crate::dialect::RAZER_VID)).is_err() {
+                return false;
+            }
+        }
         // Always permit disabling an already-active/dirty actuator even if NEURON_SENSA_WRITE
         // was cleared mid-session, so stop_all() and teardown can never leave hardware buzzing.
         if !self.allow_unchecked_for_test

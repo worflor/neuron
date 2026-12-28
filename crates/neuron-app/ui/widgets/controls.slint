@@ -3067,6 +3067,7 @@ export component DeviceEmblem inherits Rectangle {
         : root.kind == "headset" ? "M4.5 14 V12 Q4.5 4 12 4 Q19.5 4 19.5 12 V14 M3 13 H6.5 V20 H3 Z M17.5 13 H21 V20 H17.5 Z"
         : root.kind == "mic" ? "M9 5 Q9 2 12 2 Q15 2 15 5 V11 Q15 14 12 14 Q9 14 9 11 Z M6 10 Q6 17 12 17 Q18 17 18 10 M12 17 V21 M8 21 H16"
         : root.kind == "dial" ? "M7 13 A5 5 0 1 0 17 13 A5 5 0 1 0 7 13 Z M12 13 L14.5 10.5 M3 13 H4.5 M19.5 13 H21 M5.6 6.6 L6.7 7.7 M18.4 6.6 L17.3 7.7 M12 4 V5.5"
+        : root.kind == "fan" ? "M12 3 A9 9 0 1 0 12 21 A9 9 0 1 0 12 3 Z M12 10.5 A1.5 1.5 0 1 0 12 13.5 A1.5 1.5 0 1 0 12 10.5 Z M12 10.5 Q10.5 6 14 5 Q15.5 7.5 13.2 11.1 M13.3 12.8 Q18 14 17.2 17 Q14.3 16.8 12.3 13.4 M10.7 12.8 Q7.2 16.6 5.2 14.2 Q6.6 11.8 10.6 11.5"
         : root.kind == "device" ? "M7 7 H17 V17 H7 Z M10 3 V7 M14 3 V7 M10 17 V21 M14 17 V21 M3 10 H7 M3 14 H7 M17 10 H21 M17 14 H21" : "";
     if root.shape != "" : Path {
         width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;

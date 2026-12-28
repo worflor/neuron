@@ -4,7 +4,7 @@
 draft notes (not cut as a release yet).
 
 ### note
-- **update the Chroma broker for WYVRN.** WYVRN uses a new 15th broker shared-memory slot. older 14-slot brokers still run Chroma lighting fine, just restart/update `neuron-chroma-broker` to turn on native WYVRN events.
+- **update the Chroma broker for WYVRN.** WYVRN uses a new 15th broker shared-memory slot. older 14-slot brokers still run Chroma lighting fine, just update/reinstall `neuron-chroma-broker` (restarting the old binary won't add the 15th slot) to turn on native WYVRN events.
 
 ### new
 - **more desks, more gadgets.** `neuron universal` brings one shared path for HID, MIDI, and LAN gear: `list [--live]`, `protocols`, `midi`, `watch`, `capture`, `pair-wiimote`, and `pair-ds3`, plus lights across WLED, Art-Net, Elgato Key Light, LIFX, Govee, NZXT Hue 2, status beacons, DualSense, and Launchpad X. (#46)
