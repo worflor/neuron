@@ -99,6 +99,15 @@ pub const SWITCH_SPI_FACTORY_LEFT_STICK_CAL: u32 = 0x603D;
 pub const SWITCH_SPI_FACTORY_RIGHT_STICK_CAL: u32 = 0x6046;
 pub const SWITCH_SPI_USER_LEFT_STICK_CAL: u32 = 0x8010;
 pub const SWITCH_SPI_USER_RIGHT_STICK_CAL: u32 = 0x801B;
+pub const SWITCH_SPI_USER_IMU_CAL: u32 = 0x8026;
+/// 2-byte magic prefix indicating populated Switch user SPI calibration (`0xB2, 0xA1`).
+pub const SWITCH_SPI_USER_MAGIC: [u8; 2] = [0xB2, 0xA1];
+/// Maximum payload bytes returned by a single Switch `0x10` read-only SPI flash read.
+pub const SWITCH_SPI_MAX_READ: u8 = 0x1D;
+/// Official Switch Bluetooth HID subcommand output report length (`0x01` + 48 bytes).
+pub const SWITCH_BT_SUBCMD_LEN: usize = 49;
+/// Official Switch USB HID subcommand output report length (`0x01` + 63 bytes).
+pub const SWITCH_USB_SUBCMD_LEN: usize = 64;
 
 /// Neutral 8-byte HD Rumble frame (left 320/160 Hz @ 0.0 + right 320/160 Hz @ 0.0).
 pub const SWITCH_NEUTRAL_RUMBLE: [u8; 8] = [0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40];
@@ -246,6 +255,10 @@ pub struct WiimotePairOutcome {
     pub device_mac_msb: [u8; 6],
     pub bonded: bool,
     pub hid_service_enabled: bool,
+    /// Raw Win32 error code from `BluetoothAuthenticateDeviceEx` when bonding did not succeed.
+    pub auth_error: Option<u32>,
+    /// Raw Win32 error code from `BluetoothSetServiceState(HID)` when HID activation failed.
+    pub service_error: Option<u32>,
 }
 
 /// Headless legacy Bluetooth pairing entry point for Wii/Wii U controllers.
@@ -433,6 +446,7 @@ pub mod win_bt_pair {
         unsafe extern "system" fn(HANDLE, *const BluetoothAuthenticateResponse) -> u32;
     type FnSetServiceState =
         unsafe extern "system" fn(HANDLE, *const BluetoothDeviceInfo, *const Guid, u32) -> u32;
+    type FnRemoveDevice = unsafe extern "system" fn(*const BluetoothAddress) -> u32;
     type FnAuthenticateDeviceEx = unsafe extern "system" fn(
         HWND,
         HANDLE,
@@ -600,6 +614,11 @@ pub mod win_bt_pair {
             load_fn!(h_bt.0, "BluetoothSendAuthenticationResponseEx", FnSendAuthResponseEx);
         let set_service_state: FnSetServiceState =
             load_fn!(h_bt.0, "BluetoothSetServiceState", FnSetServiceState);
+        let remove_device: Option<FnRemoveDevice> = unsafe {
+            GetProcAddress(h_bt.0, c"BluetoothRemoveDevice".as_ptr().cast::<u8>()).map(|p| {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, FnRemoveDevice>(p)
+            })
+        };
         let authenticate_dev: FnAuthenticateDeviceEx =
             load_fn!(h_bthprops.0, "BluetoothAuthenticateDeviceEx", FnAuthenticateDeviceEx);
 
@@ -678,6 +697,13 @@ pub mod win_bt_pair {
                     && !(mode == WiimotePairMode::GuestOneTwo && name.contains("RVL-CNT-01-UC"))
                 {
                     seen_macs.push(device_mac_msb);
+                    // Purge stale unauthenticated ghost records before re-bonding so Windows'
+                    // cached failed link state does not reject a fresh Sync handshake.
+                    if dev_info.f_remembered != 0 && dev_info.f_authenticated == 0 {
+                        if let Some(rm) = remove_device {
+                            let _ = unsafe { rm(&dev_info.address) };
+                        }
+                    }
                     let pin_bytes = match mode {
                         WiimotePairMode::BondSync => host_rg_bytes,
                         WiimotePairMode::GuestOneTwo => dev_rg_bytes,
@@ -699,6 +725,7 @@ pub mod win_bt_pair {
                             null(),
                         )
                     };
+                    let mut auth_error = None;
                     let bonded = if reg_err == ERROR_SUCCESS {
                         let _auth_guard = AuthRegGuard(reg_handle, unregister_auth);
                         let auth_err = unsafe {
@@ -710,24 +737,50 @@ pub mod win_bt_pair {
                                 MITM_PROTECTION_NOT_REQUIRED,
                             )
                         };
-                        auth_err == ERROR_SUCCESS
+                        let ok = auth_err == ERROR_SUCCESS
                             || auth_err == ERROR_NO_MORE_ITEMS
-                            || dev_info.f_authenticated != 0
+                            || dev_info.f_authenticated != 0;
+                        if !ok {
+                            auth_error = Some(auth_err);
+                        }
+                        ok
                     } else {
                         if let Ok(mut slot) = ACTIVE_AUTH_CTX.lock() {
                             *slot = None;
                         }
-                        dev_info.f_authenticated != 0
-                    };
-                    let hid_ok = if bonded {
-                        unsafe {
-                            set_service_state(
-                                h_radio,
-                                &dev_info,
-                                &HID_SERVICE_GUID,
-                                BLUETOOTH_SERVICE_ENABLE,
-                            ) == ERROR_SUCCESS
+                        let ok = dev_info.f_authenticated != 0;
+                        if !ok {
+                            auth_error = Some(reg_err);
                         }
+                        ok
+                    };
+                    let mut service_error = None;
+                    let hid_ok = if bonded {
+                        // Windows BTHPORT SDP enumeration can lag briefly behind legacy PIN
+                        // bonding; retry enabling HID_SERVICE_GUID before declaring failure.
+                        let mut enabled = false;
+                        let mut last_err = 0u32;
+                        for attempt in 0..3 {
+                            if attempt > 0 {
+                                std::thread::sleep(std::time::Duration::from_millis(250));
+                            }
+                            last_err = unsafe {
+                                set_service_state(
+                                    h_radio,
+                                    &dev_info,
+                                    &HID_SERVICE_GUID,
+                                    BLUETOOTH_SERVICE_ENABLE,
+                                )
+                            };
+                            if last_err == ERROR_SUCCESS {
+                                enabled = true;
+                                break;
+                            }
+                        }
+                        if !enabled {
+                            service_error = Some(last_err);
+                        }
+                        enabled
                     } else {
                         false
                     };
@@ -736,6 +789,8 @@ pub mod win_bt_pair {
                         device_mac_msb,
                         bonded,
                         hid_service_enabled: hid_ok,
+                        auth_error,
+                        service_error,
                     });
                 }
                 dev_info = unsafe { zeroed() };
@@ -1152,6 +1207,7 @@ impl WiimoteBackend {
 
     /// Initialize attached extension controller in unencrypted mode (`0x55` -> `0xF0`, `0x00` -> `0xFB`).
     pub fn init_extension_unencrypted(&self) -> Result<()> {
+        crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(VID_NINTENDO))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         let rumble = self.rumble_active.load(Ordering::Relaxed);
@@ -1164,6 +1220,7 @@ impl WiimoteBackend {
     }
 
     pub fn set_data_reporting_mode(&self, continuous: bool, mode: u8) -> Result<()> {
+        crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(VID_NINTENDO))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         let pkt = wiimote_data_mode_report(
@@ -1223,12 +1280,15 @@ impl CapabilityBackend for WiimoteBackend {
 // Nintendo Switch Pro / Joy-Con / NSO HID Codec & Backend
 // ============================================================================
 
-/// USB-only initialization handshake packets (`0x80` output report).
-pub const SWITCH_USB_HANDSHAKE_SEQ: [[u8; 2]; 4] = [
+/// USB-only initialization handshake packets (`0x80` output report, matching SDL's
+/// `HIDAPI_DriverSwitch_OpenJoystick`: MAC query, initial handshake, 3 Mbit baud switch,
+/// post-baud handshake, and disable-Bluetooth-timeout / ForceUSB).
+pub const SWITCH_USB_HANDSHAKE_SEQ: [[u8; 2]; 5] = [
     [SWITCH_OUT_USB_CMD, 0x01], // Request MAC
-    [SWITCH_OUT_USB_CMD, 0x02], // Handshake
+    [SWITCH_OUT_USB_CMD, 0x02], // Handshake (1 Mbit)
     [SWITCH_OUT_USB_CMD, 0x03], // 3 Mbit baud switch
-    [SWITCH_OUT_USB_CMD, 0x04], // Disable USB timeout
+    [SWITCH_OUT_USB_CMD, 0x02], // Handshake (3 Mbit)
+    [SWITCH_OUT_USB_CMD, 0x04], // Disable USB timeout (ForceUSB)
 ];
 
 /// Encode one side (4 bytes) of Nintendo Switch HD Rumble from `(freq_hz, amp)`.
@@ -1295,7 +1355,213 @@ pub fn build_switch_rumble_only(packet_counter: u8, rumble: [u8; 8]) -> [u8; 10]
 /// Build SPI flash read subcommand arguments (`addr: u32le`, `len: u8`, max 29 bytes).
 pub fn switch_spi_read_args(addr: u32, len: u8) -> [u8; 5] {
     let a = addr.to_le_bytes();
-    [a[0], a[1], a[2], a[3], len.min(0x1D)]
+    [a[0], a[1], a[2], a[3], len.min(SWITCH_SPI_MAX_READ)]
+}
+
+/// Extract payload bytes from a Switch `0x21` reply to a read-only `0x10` SPI flash read.
+pub fn parse_switch_spi_reply(
+    report: &[u8],
+    expected_addr: u32,
+    expected_len: u8,
+) -> Option<&[u8]> {
+    let want_len = usize::from(expected_len);
+    if want_len == 0 || want_len > usize::from(SWITCH_SPI_MAX_READ) {
+        return None;
+    }
+    if report.len() < 20 + want_len
+        || report[0] != SWITCH_IN_SUBCMD_REPLY
+        || (report[13] & 0x80) == 0
+        || report[14] != SWITCH_SUBCMD_SPI_READ
+    {
+        return None;
+    }
+    let addr = u32::from_le_bytes([report[15], report[16], report[17], report[18]]);
+    if addr != expected_addr || usize::from(report[19]) < want_len {
+        return None;
+    }
+    Some(&report[20..20 + want_len])
+}
+
+/// Per-unit 12-bit analog stick calibration read from Switch SPI flash (`0x603D`/`0x6046` or `0x8010`/`0x801B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchStickCalibration {
+    pub x_center: u16,
+    pub x_max_above: u16,
+    pub x_min_below: u16,
+    pub y_center: u16,
+    pub y_max_above: u16,
+    pub y_min_below: u16,
+}
+
+impl SwitchStickCalibration {
+    fn unpack_6x12(b: &[u8]) -> Option<[u16; 6]> {
+        if b.len() < 9 || b[..9].iter().all(|&v| v == 0xFF) {
+            return None;
+        }
+        Some([
+            u16::from(b[0]) | ((u16::from(b[1]) & 0x0F) << 8),
+            (u16::from(b[1]) >> 4) | (u16::from(b[2]) << 4),
+            u16::from(b[3]) | ((u16::from(b[4]) & 0x0F) << 8),
+            (u16::from(b[4]) >> 4) | (u16::from(b[5]) << 4),
+            u16::from(b[6]) | ((u16::from(b[7]) & 0x0F) << 8),
+            (u16::from(b[7]) >> 4) | (u16::from(b[8]) << 4),
+        ])
+    }
+
+    fn validated(self) -> Option<Self> {
+        let valid_axis = |center: u16, max_above: u16, min_below: u16| {
+            (1..=4094).contains(&center)
+                && max_above > 0
+                && max_above < 4095
+                && min_below > 0
+                && min_below < 4095
+        };
+        (valid_axis(self.x_center, self.x_max_above, self.x_min_below)
+            && valid_axis(self.y_center, self.y_max_above, self.y_min_below))
+        .then_some(self)
+    }
+
+    /// Parse 9-byte left stick calibration (`0x603D` or `0x8012`): `[x_max, y_max, x_ctr, y_ctr, x_min, y_min]`.
+    pub fn from_left_bytes(cal9: &[u8]) -> Option<Self> {
+        let [x_max_above, y_max_above, x_center, y_center, x_min_below, y_min_below] =
+            Self::unpack_6x12(cal9)?;
+        Self {
+            x_center,
+            x_max_above,
+            x_min_below,
+            y_center,
+            y_max_above,
+            y_min_below,
+        }
+        .validated()
+    }
+
+    /// Parse 9-byte right stick calibration (`0x6046` or `0x801D`): `[x_ctr, y_ctr, x_min, y_min, x_max, y_max]`.
+    pub fn from_right_bytes(cal9: &[u8]) -> Option<Self> {
+        let [x_center, y_center, x_min_below, y_min_below, x_max_above, y_max_above] =
+            Self::unpack_6x12(cal9)?;
+        Self {
+            x_center,
+            x_max_above,
+            x_min_below,
+            y_center,
+            y_max_above,
+            y_min_below,
+        }
+        .validated()
+    }
+
+    /// Parse 11-byte user left stick calibration (`0x8010`: `0xB2 0xA1` magic + 9B payload).
+    pub fn from_user_left_bytes(cal11: &[u8]) -> Option<Self> {
+        if cal11.len() < 11 || cal11[..2] != SWITCH_SPI_USER_MAGIC {
+            return None;
+        }
+        Self::from_left_bytes(&cal11[2..11])
+    }
+
+    /// Parse 11-byte user right stick calibration (`0x801B`: `0xB2 0xA1` magic + 9B payload).
+    pub fn from_user_right_bytes(cal11: &[u8]) -> Option<Self> {
+        if cal11.len() < 11 || cal11[..2] != SWITCH_SPI_USER_MAGIC {
+            return None;
+        }
+        Self::from_right_bytes(&cal11[2..11])
+    }
+
+    /// Normalize a raw 12-bit `(x, y)` reading to `[-1.0, 1.0]` using per-axis asymmetric throw bounds.
+    pub fn normalize(self, raw_x: u16, raw_y: u16) -> (f32, f32) {
+        let axis = |raw: u16, center: u16, max_above: u16, min_below: u16| -> f32 {
+            let d = i32::from(raw) - i32::from(center);
+            if d >= 0 {
+                (d as f32 / f32::from(max_above.max(1))).clamp(0.0, 1.0)
+            } else {
+                (d as f32 / f32::from(min_below.max(1))).clamp(-1.0, 0.0)
+            }
+        };
+        (
+            axis(raw_x, self.x_center, self.x_max_above, self.x_min_below),
+            axis(raw_y, self.y_center, self.y_max_above, self.y_min_below),
+        )
+    }
+}
+
+/// Per-unit 6-axis LSM6DS3 IMU calibration read from Switch SPI flash (`0x6020` or `0x8026`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchImuCalibration {
+    pub accel_origin: [i16; 3],
+    pub accel_sens: [i16; 3],
+    pub gyro_origin: [i16; 3],
+    pub gyro_sens: [i16; 3],
+}
+
+impl SwitchImuCalibration {
+    /// Parse 24-byte factory/user IMU calibration (`accel_origin[3], accel_sens[3], gyro_origin[3], gyro_sens[3]`).
+    pub fn from_bytes(cal24: &[u8]) -> Option<Self> {
+        if cal24.len() < 24 || cal24[..24].iter().all(|&v| v == 0xFF) {
+            return None;
+        }
+        let read3 = |off: usize| -> [i16; 3] {
+            [
+                i16::from_le_bytes([cal24[off], cal24[off + 1]]),
+                i16::from_le_bytes([cal24[off + 2], cal24[off + 3]]),
+                i16::from_le_bytes([cal24[off + 4], cal24[off + 5]]),
+            ]
+        };
+        let accel_origin = read3(0);
+        let accel_sens = read3(6);
+        let gyro_origin = read3(12);
+        let gyro_sens = read3(18);
+        for i in 0..3 {
+            let a_den = i32::from(accel_sens[i]) - i32::from(accel_origin[i]);
+            let g_den = i32::from(gyro_sens[i]) - i32::from(gyro_origin[i]);
+            if a_den.abs() < 100 || g_den.abs() < 100 {
+                return None;
+            }
+        }
+        Some(Self {
+            accel_origin,
+            accel_sens,
+            gyro_origin,
+            gyro_sens,
+        })
+    }
+
+    /// Parse 26-byte user IMU calibration (`0x8026`: `0xB2 0xA1` magic + 24B payload).
+    pub fn from_user_bytes(cal26: &[u8]) -> Option<Self> {
+        if cal26.len() < 26 || cal26[..2] != SWITCH_SPI_USER_MAGIC {
+            return None;
+        }
+        Self::from_bytes(&cal26[2..26])
+    }
+
+    /// Convert raw accel to G using per-unit calibration (`4.0 G / (sens - origin)` per LSM6DS3 ±8G scale).
+    pub fn accel_g(self, raw: SwitchImuRaw) -> [f32; 3] {
+        let vals = [raw.accel_x, raw.accel_y, raw.accel_z];
+        let mut out = [0.0f32; 3];
+        for i in 0..3 {
+            let denom = f32::from(self.accel_sens[i]) - f32::from(self.accel_origin[i]);
+            out[i] = f32::from(vals[i]) * (4.0 / denom);
+        }
+        out
+    }
+
+    /// Convert raw gyro to deg/sec using per-unit zero-rate bias and LSM6DS3 `936.0 dps` calibration scale.
+    pub fn gyro_dps(self, raw: SwitchImuRaw) -> [f32; 3] {
+        let vals = [raw.gyro_x, raw.gyro_y, raw.gyro_z];
+        let mut out = [0.0f32; 3];
+        for i in 0..3 {
+            let denom = f32::from(self.gyro_sens[i]) - f32::from(self.gyro_origin[i]);
+            out[i] = (f32::from(vals[i]) - f32::from(self.gyro_origin[i])) * (936.0 / denom);
+        }
+        out
+    }
+}
+
+/// Combined per-unit calibration snapshot loaded read-only from Switch SPI flash.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SwitchCalibration {
+    pub left_stick: Option<SwitchStickCalibration>,
+    pub right_stick: Option<SwitchStickCalibration>,
+    pub imu: Option<SwitchImuCalibration>,
 }
 
 /// Single 6-axis IMU sample from a Switch `0x30` report (raw signed 16-bit).
@@ -1417,13 +1683,101 @@ impl SwitchControllerBackend {
         self.pkt_counter.fetch_add(1, Ordering::Relaxed) & 0x0F
     }
 
-    /// Run the 4-step USB `0x80` init handshake (for USB-connected Switch Pro / NSO controllers).
+    /// Match the collection's declared `0x01` output report length (49B over Bluetooth, 64B over USB)
+    /// so Bluetooth HID handles never reject oversized 64-byte packets.
+    fn subcommand_wire_len(&self, arg_len: usize) -> usize {
+        let min_len = (11 + arg_len.min(38)).min(SWITCH_BT_SUBCMD_LEN);
+        match self.transport.output_report_len(SWITCH_OUT_SUBCMD) {
+            Some(n) if n >= min_len => n.min(SWITCH_USB_SUBCMD_LEN),
+            _ => SWITCH_BT_SUBCMD_LEN,
+        }
+    }
+
+    fn write_subcommand_unlocked(&self, subcmd: u8, args: &[u8]) -> Result<()> {
+        let pkt = build_switch_subcommand(self.next_counter(), SWITCH_NEUTRAL_RUMBLE, subcmd, args);
+        let wire_len = self.subcommand_wire_len(args.len());
+        self.transport.write_output(&pkt[..wire_len])
+    }
+
+    /// Read `1..=29` bytes read-only from Switch controller SPI flash via subcommand `0x10`.
+    /// Never issues SPI write (`0x11`) or erase (`0x12`) opcodes.
+    pub fn read_spi_flash(&self, addr: u32, len: u8) -> Result<Vec<u8>> {
+        if len == 0 || len > SWITCH_SPI_MAX_READ {
+            bail!(
+                "Switch SPI read length must be 1..={SWITCH_SPI_MAX_READ}, got {len}"
+            );
+        }
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
+        let args = switch_spi_read_args(addr, len);
+        self.write_subcommand_unlocked(SWITCH_SUBCMD_SPI_READ, &args)?;
+        let mut buf = [0u8; 64];
+        for _ in 0..12 {
+            let n = self.transport.read_input(&mut buf, 40)?.min(buf.len());
+            if let Some(payload) = parse_switch_spi_reply(&buf[..n], addr, len) {
+                return Ok(payload.to_vec());
+            }
+        }
+        bail!("timed out waiting for Switch SPI read reply at {addr:#06x} ({len}B)")
+    }
+
+    /// Load per-unit stick and 6-axis IMU calibration read-only from SPI flash, preferring
+    /// populated user calibration (`0x8010`/`0x801B`/`0x8026`) over factory blocks (`0x603D`/`0x6046`/`0x6020`).
+    pub fn read_calibration(&self) -> SwitchCalibration {
+        let mut left_stick = None;
+        let mut right_stick = None;
+        if let Ok(user_sticks) = self.read_spi_flash(SWITCH_SPI_USER_LEFT_STICK_CAL, 22) {
+            left_stick = SwitchStickCalibration::from_user_left_bytes(&user_sticks[..11]);
+            right_stick = SwitchStickCalibration::from_user_right_bytes(&user_sticks[11..22]);
+        }
+        if left_stick.is_none() || right_stick.is_none() {
+            if let Ok(fct_sticks) = self.read_spi_flash(SWITCH_SPI_FACTORY_LEFT_STICK_CAL, 18) {
+                if left_stick.is_none() {
+                    left_stick = SwitchStickCalibration::from_left_bytes(&fct_sticks[..9]);
+                }
+                if right_stick.is_none() {
+                    right_stick = SwitchStickCalibration::from_right_bytes(&fct_sticks[9..18]);
+                }
+            }
+        }
+        let imu = self
+            .read_spi_flash(SWITCH_SPI_USER_IMU_CAL, 26)
+            .ok()
+            .and_then(|b| SwitchImuCalibration::from_user_bytes(&b))
+            .or_else(|| {
+                self.read_spi_flash(SWITCH_SPI_FACTORY_IMU_CAL, 24)
+                    .ok()
+                    .and_then(|b| SwitchImuCalibration::from_bytes(&b))
+            });
+        SwitchCalibration {
+            left_stick,
+            right_stick,
+            imu,
+        }
+    }
+
+    /// Run the 5-step USB `0x80` init handshake (for USB-connected Switch Pro / NSO controllers),
+    /// draining each `[0x81, subcmd]` reply before advancing across the `0x03` 3 Mbit baud switch.
     pub fn usb_handshake(&self) -> Result<()> {
         crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(VID_NINTENDO))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
+        let mut reply = [0u8; 64];
         for pkt in SWITCH_USB_HANDSHAKE_SEQ {
             self.transport.write_output(&pkt)?;
+            // `0x80 0x04` (ForceUSB) starts streaming and does not emit an `0x81` ACK.
+            if pkt[1] == 0x04 {
+                continue;
+            }
+            for _ in 0..4 {
+                match self.transport.read_input(&mut reply, 25) {
+                    Ok(n) if n >= 2 && reply[0] == SWITCH_IN_USB_REPLY && reply[1] == pkt[1] => {
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
         }
         Ok(())
     }
@@ -1432,13 +1786,7 @@ impl SwitchControllerBackend {
         crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(VID_NINTENDO))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
-        let pkt = build_switch_subcommand(
-            self.next_counter(),
-            SWITCH_NEUTRAL_RUMBLE,
-            SWITCH_SUBCMD_SET_INPUT_MODE,
-            &[SWITCH_IN_STANDARD_FULL],
-        );
-        self.transport.write_output(&pkt)
+        self.write_subcommand_unlocked(SWITCH_SUBCMD_SET_INPUT_MODE, &[SWITCH_IN_STANDARD_FULL])
     }
 
     pub fn set_imu_enabled(&self, enabled: bool) -> Result<()> {
@@ -1450,13 +1798,7 @@ impl SwitchControllerBackend {
         crate::safety::gate_write(class, Some(VID_NINTENDO))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
-        let pkt = build_switch_subcommand(
-            self.next_counter(),
-            SWITCH_NEUTRAL_RUMBLE,
-            SWITCH_SUBCMD_ENABLE_IMU,
-            &[u8::from(enabled)],
-        );
-        self.transport.write_output(&pkt)
+        self.write_subcommand_unlocked(SWITCH_SUBCMD_ENABLE_IMU, &[u8::from(enabled)])
     }
 
     pub fn set_vibration_enabled(&self, enabled: bool) -> Result<()> {
@@ -1468,13 +1810,7 @@ impl SwitchControllerBackend {
         crate::safety::gate_write(class, Some(VID_NINTENDO))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
-        let pkt = build_switch_subcommand(
-            self.next_counter(),
-            SWITCH_NEUTRAL_RUMBLE,
-            SWITCH_SUBCMD_ENABLE_VIBRATION,
-            &[u8::from(enabled)],
-        );
-        self.transport.write_output(&pkt)
+        self.write_subcommand_unlocked(SWITCH_SUBCMD_ENABLE_VIBRATION, &[u8::from(enabled)])
     }
 
     pub fn set_player_leds(&self, solid_mask: u8, flash_mask: u8) -> Result<()> {
@@ -1482,16 +1818,18 @@ impl SwitchControllerBackend {
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         let byte = (solid_mask & 0x0F) | ((flash_mask & 0x0F) << 4);
-        let pkt = build_switch_subcommand(
-            self.next_counter(),
-            SWITCH_NEUTRAL_RUMBLE,
-            SWITCH_SUBCMD_SET_PLAYER_LEDS,
-            &[byte],
-        );
-        self.transport.write_output(&pkt)
+        self.write_subcommand_unlocked(SWITCH_SUBCMD_SET_PLAYER_LEDS, &[byte])
     }
 
     pub fn send_hd_rumble(&self, left_hz: f32, left_amp: f32, right_hz: f32, right_amp: f32) -> Result<()> {
+        let active = (left_amp.is_finite() && left_amp > 0.0)
+            || (right_amp.is_finite() && right_amp > 0.0);
+        let class = if active {
+            crate::safety::WriteClass::HardwareConfig
+        } else {
+            crate::safety::WriteClass::BlackoutOrRelease
+        };
+        crate::safety::gate_write(class, Some(VID_NINTENDO))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         let l = encode_hd_rumble_side(left_hz, left_amp);
@@ -1646,5 +1984,187 @@ mod tests {
         bad[8..10].copy_from_slice(&1000u16.to_be_bytes());
         bad[16..18].copy_from_slice(&3000u16.to_be_bytes());
         assert!(BalanceBoardCalibration::from_bytes(&bad, None).is_none());
+    }
+
+    #[test]
+    fn switch_usb_handshake_sends_post_baud_handshake_and_hd_rumble_honors_write_gate() {
+        use std::sync::Mutex;
+        struct RecordingTransport {
+            writes: Mutex<Vec<Vec<u8>>>,
+        }
+        impl Transport for RecordingTransport {
+            fn set_feature(&self, _buf: &[u8]) -> Result<()> { Ok(()) }
+            fn get_feature(&self, _buf: &mut [u8]) -> Result<usize> { Ok(0) }
+            fn write_output(&self, buf: &[u8]) -> Result<()> {
+                self.writes.lock().unwrap().push(buf.to_vec());
+                Ok(())
+            }
+            fn read_input(&self, buf: &mut [u8], _timeout_ms: u32) -> Result<usize> {
+                let last = self.writes.lock().unwrap().last().cloned();
+                if let Some(w) = last {
+                    if w.len() >= 2 && w[0] == SWITCH_OUT_USB_CMD && buf.len() >= 2 {
+                        buf[0] = SWITCH_IN_USB_REPLY;
+                        buf[1] = w[1];
+                        return Ok(2);
+                    }
+                }
+                bail!("no reply")
+            }
+        }
+        let rec = Arc::new(RecordingTransport {
+            writes: Mutex::new(Vec::new()),
+        });
+        let sw = SwitchControllerBackend::new(rec.clone(), NintendoModel::SwitchPro);
+        sw.usb_handshake().unwrap();
+        let sent: Vec<Vec<u8>> = rec.writes.lock().unwrap().clone();
+        assert_eq!(
+            sent,
+            vec![
+                vec![0x80, 0x01],
+                vec![0x80, 0x02],
+                vec![0x80, 0x03],
+                vec![0x80, 0x02],
+                vec![0x80, 0x04],
+            ]
+        );
+        // Zero-amplitude HD rumble is classified as BlackoutOrRelease and succeeds cleanly.
+        sw.send_hd_rumble(320.0, 0.0, 160.0, 0.0).unwrap();
+        let last = rec.writes.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last[0], SWITCH_OUT_RUMBLE);
+        assert_eq!(&last[2..10], &SWITCH_NEUTRAL_RUMBLE);
+    }
+
+    fn pack_6x12(v: [u16; 6]) -> [u8; 9] {
+        [
+            (v[0] & 0xFF) as u8,
+            (((v[0] >> 8) & 0x0F) | ((v[1] & 0x0F) << 4)) as u8,
+            ((v[1] >> 4) & 0xFF) as u8,
+            (v[2] & 0xFF) as u8,
+            (((v[2] >> 8) & 0x0F) | ((v[3] & 0x0F) << 4)) as u8,
+            ((v[3] >> 4) & 0xFF) as u8,
+            (v[4] & 0xFF) as u8,
+            (((v[4] >> 8) & 0x0F) | ((v[5] & 0x0F) << 4)) as u8,
+            ((v[5] >> 4) & 0xFF) as u8,
+        ]
+    }
+
+    #[test]
+    fn switch_spi_stick_and_imu_calibration_parse_normalize_and_reject_erased_flash() {
+        // Left stick order: [x_max, y_max, x_center, y_center, x_min, y_min].
+        let left_raw = pack_6x12([1700, 1650, 2094, 2039, 1750, 1600]);
+        let left = SwitchStickCalibration::from_left_bytes(&left_raw).unwrap();
+        assert_eq!((left.x_center, left.y_center), (2094, 2039));
+        let (nx, ny) = left.normalize(2094, 2039);
+        assert!(nx.abs() < 1e-6 && ny.abs() < 1e-6);
+        let (nx_hi, ny_lo) = left.normalize(2094 + 850, 2039 - 800);
+        assert!((nx_hi - 0.5).abs() < 0.01 && (ny_lo + 0.5).abs() < 0.01);
+
+        // Right stick order: [x_center, y_center, x_min, y_min, x_max, y_max].
+        let right_raw = pack_6x12([1977, 1983, 1620, 1640, 1710, 1690]);
+        let right = SwitchStickCalibration::from_right_bytes(&right_raw).unwrap();
+        assert_eq!((right.x_center, right.y_center), (1977, 1983));
+        assert_eq!((right.x_min_below, right.x_max_above), (1620, 1710));
+        assert!(SwitchStickCalibration::from_left_bytes(&[0xFF; 9]).is_none());
+        assert!(SwitchStickCalibration::from_user_left_bytes(&[0xFF; 11]).is_none());
+
+        let mut imu_bytes = [0u8; 24];
+        let vals: [i16; 12] = [0, 0, 0, 16384, 16384, 16384, 50, -30, 10, 13421, 13341, 13381];
+        for (i, v) in vals.into_iter().enumerate() {
+            imu_bytes[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        let imu = SwitchImuCalibration::from_bytes(&imu_bytes).unwrap();
+        let raw = SwitchImuRaw {
+            accel_x: 4096,
+            accel_y: 0,
+            accel_z: -4096,
+            gyro_x: 50,
+            gyro_y: -30,
+            gyro_z: 13381,
+        };
+        let g = imu.accel_g(raw);
+        assert!((g[0] - 1.0).abs() < 0.001 && (g[2] + 1.0).abs() < 0.001);
+        let dps = imu.gyro_dps(raw);
+        assert!(dps[0].abs() < 0.001 && dps[1].abs() < 0.001 && (dps[2] - 936.0).abs() < 0.01);
+        assert!(SwitchImuCalibration::from_bytes(&[0xFF; 24]).is_none());
+    }
+
+    #[test]
+    fn switch_backend_reads_spi_calibration_and_respects_bluetooth_49_byte_subcommand_limit() {
+        use std::sync::Mutex;
+        struct BtSwitchTransport {
+            pending_reply: Mutex<Option<Vec<u8>>>,
+            max_write_seen: Mutex<usize>,
+            fct_sticks: [u8; 18],
+            user_imu: [u8; 26],
+        }
+        impl Transport for BtSwitchTransport {
+            fn output_report_len(&self, report_id: u8) -> Option<usize> {
+                (report_id == SWITCH_OUT_SUBCMD).then_some(SWITCH_BT_SUBCMD_LEN)
+            }
+            fn set_feature(&self, _buf: &[u8]) -> Result<()> { Ok(()) }
+            fn get_feature(&self, _buf: &mut [u8]) -> Result<usize> { Ok(0) }
+            fn write_output(&self, buf: &[u8]) -> Result<()> {
+                if buf.len() > SWITCH_BT_SUBCMD_LEN {
+                    bail!("oversized BT write: {} > {SWITCH_BT_SUBCMD_LEN}", buf.len());
+                }
+                let mut m = self.max_write_seen.lock().unwrap();
+                *m = (*m).max(buf.len());
+                if buf.len() >= 16 && buf[0] == SWITCH_OUT_SUBCMD && buf[10] == SWITCH_SUBCMD_SPI_READ {
+                    let addr = u32::from_le_bytes([buf[11], buf[12], buf[13], buf[14]]);
+                    let len = buf[15];
+                    let mut rep = vec![0u8; 20 + usize::from(len)];
+                    rep[0] = SWITCH_IN_SUBCMD_REPLY;
+                    rep[13] = 0x90;
+                    rep[14] = SWITCH_SUBCMD_SPI_READ;
+                    rep[15..19].copy_from_slice(&addr.to_le_bytes());
+                    rep[19] = len;
+                    match addr {
+                        SWITCH_SPI_USER_LEFT_STICK_CAL => {
+                            rep[20..].fill(0xFF); // Uncalibrated user sticks -> fall back to factory.
+                        }
+                        SWITCH_SPI_FACTORY_LEFT_STICK_CAL => {
+                            rep[20..20 + 18].copy_from_slice(&self.fct_sticks);
+                        }
+                        SWITCH_SPI_USER_IMU_CAL => {
+                            rep[20..20 + 26].copy_from_slice(&self.user_imu);
+                        }
+                        _ => rep[20..].fill(0xFF),
+                    }
+                    *self.pending_reply.lock().unwrap() = Some(rep);
+                }
+                Ok(())
+            }
+            fn read_input(&self, buf: &mut [u8], _timeout_ms: u32) -> Result<usize> {
+                if let Some(rep) = self.pending_reply.lock().unwrap().take() {
+                    let n = rep.len().min(buf.len());
+                    buf[..n].copy_from_slice(&rep[..n]);
+                    return Ok(n);
+                }
+                bail!("no reply")
+            }
+        }
+
+        let mut fct_sticks = [0u8; 18];
+        fct_sticks[..9].copy_from_slice(&pack_6x12([1700, 1650, 2094, 2039, 1750, 1600]));
+        fct_sticks[9..18].copy_from_slice(&pack_6x12([1977, 1983, 1620, 1640, 1710, 1690]));
+        let mut user_imu = [0u8; 26];
+        user_imu[..2].copy_from_slice(&SWITCH_SPI_USER_MAGIC);
+        let vals: [i16; 12] = [0, 0, 0, 16384, 16384, 16384, 10, 20, 30, 13381, 13391, 13401];
+        for (i, v) in vals.into_iter().enumerate() {
+            user_imu[2 + i * 2..4 + i * 2].copy_from_slice(&v.to_le_bytes());
+        }
+
+        let tx = Arc::new(BtSwitchTransport {
+            pending_reply: Mutex::new(None),
+            max_write_seen: Mutex::new(0),
+            fct_sticks,
+            user_imu,
+        });
+        let sw = SwitchControllerBackend::new(tx.clone(), NintendoModel::SwitchPro);
+        let cal = sw.read_calibration();
+        assert_eq!(cal.left_stick.unwrap().x_center, 2094);
+        assert_eq!(cal.right_stick.unwrap().x_center, 1977);
+        assert_eq!(cal.imu.unwrap().gyro_origin, [10, 20, 30]);
+        assert_eq!(*tx.max_write_seen.lock().unwrap(), SWITCH_BT_SUBCMD_LEN);
     }
 }

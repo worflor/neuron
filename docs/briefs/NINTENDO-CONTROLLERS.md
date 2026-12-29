@@ -43,6 +43,21 @@ Tested on Windows 11 (`ASUSTeK ROG STRIX G10CE`, Intel Wireless-AC 9560 `USB\VID
   2. **Intel `9560` driver age (`22.220.0.3`, March 2023) & radio link-key state:** `BTHUSB Event 18` also logged *"Windows cannot store Bluetooth authentication codes (link keys) on the local adapter."* Updating Intel Wireless Bluetooth to a current `23.x` driver + cold-power-cycling the tower (unplug AC 30s to reset Intel `9560` volatile state) tests the driver/firmware layer cleanly.
   3. **USB subcommand `0x01` caveat on Windows:** writing the PC's BT MAC via USB subcommand `0x01` only programs the *controller's* SPI flash (`0x2000`). Windows' `BTHPORT.SYS` does not expose a user-mode API to inject an arbitrary link key/LTK into the host radio without a kernel driver or privileged `BTHPORT\Parameters\Keys` mutation — so USB `0x01` alone cannot replace Windows-side Bluetooth bonding without violating neuron's zero-kernel-driver invariant.
 
+### 2026-12-29 (Phase 2) — Live USB xHCI Root-Hub & Host Stack Forensics
+Follow-up inspection on the same ROG Strix G10CE desktop (`PCI\VEN_8086&DEV_43ED` Intel USB 3.20 xHCI Root Hub, 22 ports) with both the Switch Pro Controller (charging on USB-C, orange LED lit) and an AmazonBasics / PowerA Xbox One wired controller (`1500527-01`, previously `24C6:543A`) plugged in:
+
+- **Physical xHCI port state (`IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX`):**
+  - 7 ports carried normal enumerated PnP devices (`Port 05` Naga V2 Pro, `Port 06` Razer USB Sound Card, `Port 08` ASUS `0B05:1866`, `Port 09` BlackWidow Chroma V2, `Port 10` Seiren V3 Mini, `Port 14` Intel Bluetooth `8087:0AAA`, `Port 18` Toshiba USB 3.0 Drive `0480:0825`).
+  - **`Port 03`** (external USB 2.0 port paired with SuperSpeed companion `Port 19`) reported `ConnectionStatus = 1 (DeviceConnected)` with `VID=0000 PID=0000`, `GET_DESCRIPTOR` failing with Win32 `err=433 (ERROR_NO_SUCH_DEVICE)`, and **zero PnP child node** under `USB\ROOT_HUB30` (neither in Device Manager nor `usbipd list`). All other 14 external ports reported `ConnectionStatus = 0 (NoDeviceConnected)`.
+  - This separates the two plugged-in controllers electrically: one is invisible on `D+`/`D-` (charge-only cable or broken wire), while the other is asserting a USB connection on `Port 03` and failing descriptor enumeration before Windows creates a device node.
+- **USB & Bluetooth host-stack hazards observed on this machine:**
+  - `USBPcap.sys 1.5.4.0` (2020-05-22) is installed as `LowerFilters = {USBPcap}` on `{36fc9e60-c465-11cf-8056-444553540000}` alongside `usbipd-win`'s `VBoxUSBMon.sys` (`usbipd list` flags `USBPcap` as incompatible on Windows 11).
+  - `Intel(R) Wireless Bluetooth(R)` (`8087:0AAA`, driver `22.220.0.3`, 2023-03-29) had `DeviceSelectiveSuspended = 1`, `CurrentPowerState = D2`, and the co-located `Intel Wireless-AC 9560` Wi-Fi radio saw zero networks (`Disconnected 0 bps`) — strongly pointing to a missing/loose rear external 2.4 GHz antenna + stale CNVi Bluetooth driver/firmware state behind `BTHUSB Event 18` + `Event 16`.
+- **Hardening applied to `nintendo.rs` & `universal pair-wiimote`:**
+  - `win_bt_pair::pair_wiimote_headless` now purges stale unauthenticated ghost records via `BluetoothRemoveDevice` before bonding, retries `BluetoothSetServiceState(HID_SERVICE_GUID)` up to 3 times across post-bond SDP lag, and surfaces exact Win32 `auth_error` / `service_error` codes.
+  - `SwitchControllerBackend::usb_handshake` now sends the complete 5-step SDL sequence including the post-`0x03` 3 Mbit second `[0x80, 0x02]` handshake with `0x81` reply draining, and `send_hd_rumble` / `WiimoteBackend` extension init now enforce `safety::gate_write`.
+  - `SwitchControllerBackend` now honors per-transport `0x01` output report sizing (`49B` over Bluetooth vs `64B` over USB so Windows/Linux BT HID handles never reject oversized 64-byte subcommands), and adds read-only `0x10` SPI flash calibration loading (`read_spi_flash`, `read_calibration`, `SwitchStickCalibration`, `SwitchImuCalibration`) with user (`0x8010`/`0x801B`/`0x8026`) → factory (`0x603D`/`0x6046`/`0x6020`) fallback and erased-flash (`0xFF`) rejection.
+
 ### 2026-09-30 — Switch Pro Controller USB Handshake Observation
 Recorded in [`layouts/nintendo-switch-pro.toml`](../../crates/neuron-core/layouts/nintendo-switch-pro.toml#L116-L137):
 - Running the 6-step SDL USB sequence (`0x80 0x02`, `0x80 0x03`, `0x80 0x02`, `0x80 0x04`, `0x01 ... 0x03 0x30`, `0x80 0x04`) answered on every step, yet the `0x30` input stream was not observed through neuron.
@@ -75,3 +90,33 @@ Neuron's advantage over BetterJoy / DS4Windows / Steam Input is that **neuron do
    - Feed calibrated `0x30` 3-sample accel/gyro into neuron's existing analog/motion trigger pipeline (gyro aim/tilt gestures, shake-to-clear, radial fine-tune) without introducing a second dispatch path.
 7. **Graceful coexistence with Steam:**
    - If another app (e.g. Steam Input) is already streaming `0x30` reports from a Switch Pro, `layout::note_report` sees live frames and skips re-running USB init so neuron never fights Steam over the pipe.
+
+---
+
+## 4. Hardware "Jailbreaks", Custom Firmware & Right-to-Repair — Silicon Reality Check
+
+A recurring question when fighting locked-down vendor protocols is: *could we "jailbreak" controllers or $200 gaming mice the way iOS jailbreaks or Wii Homebrew work — flashing custom firmware so they behave like normal open Bluetooth/USB HID devices forever?*
+
+The answer splits sharply by silicon era:
+
+| Hardware Family | MCU / Radio Silicon | Flash / Signature Security | Custom Firmware Feasibility | Real Brick / Maintenance Tradeoff |
+|---|---|---|---|---|
+| **Switch Pro / Joy-Con (2017+)** | Broadcom `BCM20734` / `CYW20734` | **800 KB unmodifiable mask ROM** + external **512 KB Macronix SPI flash (`MX25U4033E`)**. Dual OTA Dynamic Sections (`0x10000` / `0x28000`) use header magic (`0x1FF4`) + CRC rather than Apple Secure Enclave–style asymmetric signing. | **Technically possible via Broadcom PatchRAM.** The Switch homebrew community (`dekuNukem`, `CTCaer`'s `jc_toolkit`) has dumped the ROM + SPI flash and proven PatchRAM hooks can execute from SPI flash. | **High brick risk.** Base BT/HID stack stays in mask ROM (so CFW is hooking ROM symbols via PatchRAM, not running clean QMK/Zephyr). Corrupting `0x0000` (BD_ADDR), `0x1000` (failsafe magic), or dropping power mid-OTA requires opening the shell and clipping an external SOIC-8 SPI programmer directly to `MX25U4033E` to recover. |
+| **Wii Remote (2006) & Wii U Pro (2012)** | Broadcom `BCM2042` / `BCM20730` | Banked 8051 core + internal mask ROM + tiny external **16 KB I²C EEPROM** (`ST M24128`, with hardware `WC#` write-protect on calibration regions). | **Research-grade only.** A 2009 exploit (*Beeloot*) dumped the `BCM2042` mask ROM via EEPROM tricks, and WiiBrew mapped the EEPROM/bus, but 16 KB leaves almost no space for a replacement Bluetooth/HID stack. | Unnecessary on PC: host-side reversed-MAC binary PIN bonding (`BluetoothAPIs` on Windows, BlueZ `wiimote` plugin on Linux) already unlocks 100% of stock hardware with zero flash writes. |
+| **Modern High-End Mice (Razer Naga V2 Pro, Logitech Lightspeed, etc.)** | Nordic `nRF52`/`nRF53`, NXP `LPC55`, or STM32 + proprietary 2.4 GHz RF stack | **Signed bootloaders** (vendor cryptographic signature check before flashing/booting) + hardware flash readout lock (`APPROTECT` / CRP). Official updaters work only because the vendor signs the image with a private key. | **Practically blocked without hardware glitching** (e.g., voltage fault injection on older `nRF52` silicon revisions) — and even after unlocking, you would have to re-implement proprietary 2.4 GHz dongles, optical sensor SROM calibration, and magnetic scroll actuators from scratch. | Flashing custom mouse firmware would discard the exact sensor/RF/actuator engineering users paid $200 for, whereas stock firmware already exposes rich HID control pipes once reverse-engineered. |
+
+### Switch SPI Flash Map (`0x10` Read-Only vs `0x11`/`0x12` Dangerous)
+On `BCM20734` controllers, HID subcommand `0x10` performs **read-only** SPI flash reads (up to 29 bytes per packet) with zero write risk:
+- `0x0000` — static metadata & Bluetooth MAC (`BD_ADDR`)
+- `0x1000` — OTA / failsafe header (`0x1FF4` magic)
+- `0x2000` — Bluetooth pairing records (host MAC + LTK)
+- `0x6000` — factory configuration (serial, body/button/grip RGB colors, 6-axis IMU calibration at `0x6020`, left/right stick calibration at `0x603D` / `0x6046`)
+- `0x8000` — user stick & IMU calibration (`0x8010` / `0x801B` guarded by `0xB2A1` magic)
+- `0x10000` / `0x28000` — dual OTA Dynamic Sections (DS1 / DS2) containing Broadcom PatchRAM
+
+### Neuron's Architectural Stance: Zero-Risk "Host-Side Virtual Jailbreak" + Read-Only Archival
+What people actually want from a peripheral jailbreak is **freedom from vendor software lock-in, forced accounts, telemetry, and premature obsolescence** — not risking a bricked $200 mouse or soldering an SOIC-8 clip onto a Pro Controller:
+
+1. **Speak native wire protocols directly in open, local code:** Keep stock factory firmware untouched (preserving calibrated optical sensors, 2.4 GHz RF tuning, ALPS HD Rumble safety limits, and battery management), while neuron replaces the proprietary host software completely on a single `Trigger -> Action` spine.
+2. **Read-only calibration & hardware archival first:** Use Switch subcommand `0x10` strictly read-only to load per-unit stick/IMU calibration (`0x6020`, `0x603D`, `0x6046`, `0x8010`, `0x801B`) — and optionally support a non-destructive 512 KB SPI backup dump for preservation — without ever exposing SPI write (`0x11`) or erase (`0x12`) in neuron.
+3. **Never silently flash hardware:** Custom firmware / PatchRAM experimentation stays strictly out-of-band as documented hardware research, never an automated write path inside neuron.

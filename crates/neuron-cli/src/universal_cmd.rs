@@ -894,6 +894,10 @@ struct PairWiimoteRow {
     mac: String,
     bonded: bool,
     hid_service_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_error: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_error: Option<u32>,
 }
 
 fn run_pair_wiimote(guest: bool) -> Result<()> {
@@ -918,6 +922,8 @@ fn run_pair_wiimote(guest: bool) -> Result<()> {
             ),
             bonded: o.bonded,
             hid_service_enabled: o.hid_service_enabled,
+            auth_error: o.auth_error,
+            service_error: o.service_error,
         })
         .collect();
     out::emit(&rows, || {
@@ -926,9 +932,17 @@ fn run_pair_wiimote(guest: bool) -> Result<()> {
             return;
         }
         for r in &rows {
+            use std::fmt::Write as _;
+            let mut detail = String::new();
+            if let Some(code) = r.auth_error {
+                let _ = write!(detail, " auth_err={code}");
+            }
+            if let Some(code) = r.service_error {
+                let _ = write!(detail, " hid_service_err={code}");
+            }
             println!(
-                "{} ({}) bonded={} hid_service={}",
-                r.device_name, r.mac, r.bonded, r.hid_service_enabled
+                "{} ({}) bonded={} hid_service={}{}",
+                r.device_name, r.mac, r.bonded, r.hid_service_enabled, detail
             );
         }
     })?;
