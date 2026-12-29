@@ -243,28 +243,87 @@ fn known_capabilities_for(vid: u16, pid: u16) -> Vec<&'static str> {
         .unwrap_or_default()
 }
 
+/// Resolve the exact OS [`transport::HidDeviceInfo`] for a routed [`neuron::router::CandidateEndpoint`].
+///
+/// Prefers `cand.device_path` (exact per-TLC path on both Windows and Linux), then an exact
+/// `path == os_unit_key` match, and finally a unique per-unit + per-collection shape match —
+/// never matching bare `path_instance(&path) == os_unit_key` across arbitrary sibling collections.
+fn select_os_device_for_candidate<'a>(
+    cand: &neuron::router::CandidateEndpoint,
+    os_devices: &'a [transport::HidDeviceInfo],
+) -> Option<&'a transport::HidDeviceInfo> {
+    if let Some(target_path) = cand.device_path.as_ref() {
+        if let Some(hit) = os_devices.iter().find(|d| &d.path == target_path) {
+            return Some(hit);
+        }
+    }
+    if let Some(hit) = os_devices
+        .iter()
+        .find(|d| d.path.as_os_str().to_string_lossy() == cand.link.os_unit_key)
+    {
+        return Some(hit);
+    }
+    let shape_matches = |d: &&transport::HidDeviceInfo| {
+        d.vid == cand.link.vid
+            && d.pid == cand.link.pid
+            && d.usage_page == cand.usage_page
+            && d.usage == cand.usage
+            && d.feature_len == cand.feature_len
+            && d.output_len == cand.output_len
+    };
+    let mut unit_scoped = os_devices.iter().filter(|d| {
+        shape_matches(d)
+            && neuron::transport::path_instance(&d.path.as_os_str().to_string_lossy())
+                == cand.link.os_unit_key
+    });
+    if let Some(first) = unit_scoped.next() {
+        if unit_scoped.next().is_none() {
+            return Some(first);
+        }
+    }
+    let mut unique_shape = os_devices.iter().filter(shape_matches);
+    let first = unique_shape.next()?;
+    unique_shape.next().is_none().then_some(first)
+}
+
+/// Resolve the exact HID++ control-pipe path for a Logitech Bolt/Unifying/Lightspeed receiver
+/// unit without colliding across multiple receivers or non-HID++ sibling `0xFF00` collections.
+fn select_receiver_path<'a>(
+    unit: &neuron::ble_hid::ResolvedUnit,
+    primary: Option<&'a neuron::router::CandidateEndpoint>,
+    os_devices: &'a [transport::HidDeviceInfo],
+) -> Option<&'a transport::DevicePath> {
+    if let Some(path) = primary.and_then(|c| c.device_path.as_ref()) {
+        return Some(path);
+    }
+    let is_hidpp_pipe = |d: &&transport::HidDeviceInfo| {
+        d.vid == unit.active_link.vid
+            && d.pid == unit.active_link.pid
+            && (d.usage_page == 0xFF00 || d.usage_page == 0xFF43)
+            && (d.supports_output_report(0x10, 7) || d.supports_output_report(0x11, 20))
+    };
+    os_devices
+        .iter()
+        .find(|d| {
+            is_hidpp_pipe(d)
+                && neuron::transport::path_instance(&d.path.as_os_str().to_string_lossy())
+                    == unit.active_link.os_unit_key
+        })
+        .or_else(|| os_devices.iter().find(is_hidpp_pipe))
+        .map(|d| &d.path)
+}
+
 fn run_list(live: bool) -> Result<()> {
     let candidates = transport::enumerate_candidates()?;
     let mut session = UniversalSession::default();
     let probed: Vec<_> = if live {
         let os_devices = transport::enumerate().unwrap_or_default();
         let open_for_cand = |cand: &neuron::router::CandidateEndpoint| {
-            let exact = os_devices.iter().find(|d| {
-                let path_s = d.path.as_os_str().to_string_lossy();
-                path_s == cand.link.os_unit_key
-                    || neuron::transport::path_instance(&path_s) == cand.link.os_unit_key
-            });
-            let picked = exact.or_else(|| {
-                let mut matches = os_devices.iter().filter(|d| {
-                    d.vid == cand.link.vid
-                        && d.pid == cand.link.pid
-                        && d.usage_page == cand.usage_page
-                        && d.usage == cand.usage
-                });
-                let first = matches.next()?;
-                matches.next().is_none().then_some(first)
-            });
-            picked.and_then(|d| transport::open_path(&d.path).ok())
+            if let Some(path) = cand.device_path.as_ref() {
+                return transport::open_path(path).ok();
+            }
+            select_os_device_for_candidate(cand, &os_devices)
+                .and_then(|d| transport::open_path(&d.path).ok())
         };
         let mut out = Vec::new();
         let diff = session.reconcile(&candidates, |c, hints| {
@@ -307,12 +366,8 @@ fn run_list(live: bool) -> Result<()> {
             if unit.active_link.vid == neuron::hidpp::HIDPP_VID
                 && neuron::hidpp::is_receiver_pid(unit.active_link.pid)
             {
-                if let Some(d) = os_devices.iter().find(|d| {
-                    d.vid == unit.active_link.vid
-                        && d.pid == unit.active_link.pid
-                        && (d.usage_page == 0xFF00 || d.usage_page == 0xFF43)
-                }) {
-                    if let Ok(t) = transport::open_path(&d.path) {
+                if let Some(path) = select_receiver_path(unit, primary, &os_devices) {
+                    if let Ok(t) = transport::open_path(path) {
                         for child in UniversalDeviceRouter::expand_hidpp_receiver(t, unit) {
                             let cdesc = child.backend.describe();
                             let capabilities_state = capabilities_state_for(
@@ -1191,7 +1246,11 @@ fn run_light(
 
 #[cfg(test)]
 mod light_tests {
-    use super::parse_rgb_hex;
+    use super::{parse_rgb_hex, select_os_device_for_candidate, select_receiver_path};
+    use neuron::ble_hid::{ResolvedUnit, TransportLink, TransportLinkKind};
+    use neuron::router::CandidateEndpoint;
+    use neuron::transport::{DevicePath, HidDeviceInfo};
+    use std::collections::BTreeMap;
 
     #[test]
     fn parse_rgb_hex_accepts_hash_and_rejects_bad_lengths() {
@@ -1199,5 +1258,127 @@ mod light_tests {
         assert_eq!(parse_rgb_hex("0a0B0c").unwrap(), [0x0A, 0x0B, 0x0C]);
         assert!(parse_rgb_hex("#fff").is_err());
         assert!(parse_rgb_hex("zzzzzz").is_err());
+    }
+
+    #[test]
+    fn select_os_device_never_picks_wrong_sibling_collection() {
+        let mk_hid = |path: &str, up: u16, u: u16, feat: u16, out: u16| HidDeviceInfo {
+            vid: 0x0B05,
+            pid: 0x1866,
+            usage_page: up,
+            usage: u,
+            feature_len: feat,
+            input_len: 0,
+            output_len: out,
+            input_reports: BTreeMap::new(),
+            output_reports: BTreeMap::new(),
+            feature_reports: BTreeMap::new(),
+            path: DevicePath::from_str_for_tests(path),
+            product: "ASUS N-Key".into(),
+        };
+        // Linux-like shared path_instance across sibling collections + Windows-like shared ContainerId.
+        let col_5a = mk_hid("/sys/devices/usb1/1-2/1-2:1.2/hidraw/hidraw0#col01", 0xFF31, 0x0076, 64, 0);
+        let col_5d = mk_hid("/sys/devices/usb1/1-2/1-2:1.2/hidraw/hidraw0#col03", 0xFF31, 0x0079, 64, 64);
+        let unit_key = neuron::transport::path_instance("/sys/devices/usb1/1-2/1-2:1.2/hidraw/hidraw0#col01");
+
+        // Even without device_path, shared path_instance must pick col03 (0x0079) — never col01 (0x0076).
+        let cand_no_path = CandidateEndpoint {
+            link: TransportLink {
+                kind: TransportLinkKind::WiredUsb,
+                os_unit_key: unit_key,
+                vid: 0x0B05,
+                pid: 0x1866,
+                serial: None,
+                bt_mac: None,
+                pnp_id: None,
+                os_battery: None,
+            },
+            device_path: None,
+            name: None,
+            report_map: None,
+            hid_meta: None,
+            usage_page: 0xFF31,
+            usage: 0x0079,
+            input_len: 0,
+            output_len: 64,
+            feature_len: 64,
+            feature_reports: BTreeMap::new(),
+            output_reports: BTreeMap::new(),
+        };
+        let expected_5d_path = col_5d.path.clone();
+        let os = [col_5a, col_5d];
+        assert_eq!(
+            select_os_device_for_candidate(&cand_no_path, &os).map(|d| &d.path),
+            Some(&expected_5d_path)
+        );
+
+        // Two identical Windows units with identical (vid, pid, usage_page, usage): device_path disambiguates cleanly.
+        let win_a = mk_hid(r"\\?\hid#vid_0b05&pid_1866&col03#unit_a#{g}", 0xFF31, 0x0079, 64, 64);
+        let win_b = mk_hid(r"\\?\hid#vid_0b05&pid_1866&col03#unit_b#{g}", 0xFF31, 0x0079, 64, 64);
+        let expected_win_b_path = win_b.path.clone();
+        let cand_b = CandidateEndpoint {
+            link: TransportLink {
+                os_unit_key: "win-container:{unit-b}".into(),
+                ..cand_no_path.link.clone()
+            },
+            device_path: Some(expected_win_b_path.clone()),
+            ..cand_no_path
+        };
+        assert_eq!(
+            select_os_device_for_candidate(&cand_b, &[win_a, win_b]).map(|d| &d.path),
+            Some(&expected_win_b_path)
+        );
+    }
+
+    #[test]
+    fn select_receiver_path_scopes_to_unit_and_skips_non_hidpp_ff00_decoys() {
+        let decoy = HidDeviceInfo {
+            vid: 0x046D,
+            pid: 0xC548,
+            usage_page: 0xFF00,
+            usage: 0x0001,
+            feature_len: 0,
+            input_len: 64,
+            output_len: 64,
+            input_reports: BTreeMap::new(),
+            output_reports: BTreeMap::from([(0x55, 64)]),
+            feature_reports: BTreeMap::new(),
+            path: DevicePath::from_str_for_tests(r"\\?\hid#vid_046d&pid_c548&mi_02&col01#unit_b#{g}"),
+            product: "Logi Bolt".into(),
+        };
+        let real_b = HidDeviceInfo {
+            vid: 0x046D,
+            pid: 0xC548,
+            usage_page: 0xFF00,
+            usage: 0x0001,
+            feature_len: 0,
+            input_len: 64,
+            output_len: 20,
+            input_reports: BTreeMap::new(),
+            output_reports: BTreeMap::from([(0x11, 20)]),
+            feature_reports: BTreeMap::new(),
+            path: DevicePath::from_str_for_tests(r"\\?\hid#vid_046d&pid_c548&mi_02&col02#unit_b#{g}"),
+            product: "Logi Bolt".into(),
+        };
+        let expected_real_b_path = real_b.path.clone();
+        let unit_b_key = neuron::transport::path_instance(&real_b.path.as_os_str().to_string_lossy());
+        let unit = ResolvedUnit {
+            canonical_key: format!("os:{unit_b_key}"),
+            active_link: TransportLink {
+                kind: TransportLinkKind::ProprietaryDongle,
+                os_unit_key: unit_b_key,
+                vid: 0x046D,
+                pid: 0xC548,
+                serial: None,
+                bt_mac: None,
+                pnp_id: None,
+                os_battery: None,
+            },
+            standby_links: Vec::new(),
+        };
+        assert_eq!(
+            select_receiver_path(&unit, None, &[decoy, real_b]),
+            Some(&expected_real_b_path)
+        );
     }
 }

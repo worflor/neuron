@@ -745,6 +745,20 @@ impl FrameSink for OemSink {
             self.skips -= 1;
             return;
         }
+        let policy = neuron::ambient_workplace::active_workplace_policy_arc();
+        if policy.enforce_lighting(self.vid).is_err() {
+            // Black out immediately when lighting policy is revoked without dropping the handle or
+            // churning open_path() every 32 frames.
+            if self.wrote_frame {
+                if let Some(backend) = self.backend.as_ref() {
+                    let _ = backend.blackout_with_policy(&policy);
+                }
+                self.wrote_frame = false;
+                self.last = None;
+            }
+            self.skips = 32;
+            return;
+        }
         if self.backend.is_none() {
             if let Ok(t) = transport::open_path(&self.path) {
                 self.backend = Some(OemKeyboardRgbBackend::new(
@@ -772,7 +786,7 @@ impl FrameSink for OemSink {
             self.owed = false;
             return;
         }
-        if backend.push_rgb_frame(&self.px_buf).is_ok() {
+        if backend.push_rgb_frame_with_policy(&self.px_buf, &policy).is_ok() {
             let buf = self.last.get_or_insert_with(Vec::new);
             buf.clear();
             buf.extend_from_slice(&self.px_buf);
@@ -1239,6 +1253,7 @@ mod tests {
             output_len: 0,
             input_reports: std::collections::BTreeMap::new(),
             output_reports: std::collections::BTreeMap::new(),
+            feature_reports: std::collections::BTreeMap::new(),
             path: neuron::transport::DevicePath::from_str_for_tests(path),
             product: String::new(),
         }
@@ -1493,16 +1508,25 @@ mod tests {
             r"\\?\hid#vid_0b05&pid_19b6&mi_00&col01#8&1111aaaa&0&0000#{guid}",
         );
         typing.product = "ROG Keyboard".into();
+        let mut aura_5a = hid(
+            0x0B05,
+            0x19B6,
+            0xFF31,
+            0x0076,
+            64,
+            r"\\?\hid#vid_0b05&pid_19b6&mi_02&col01#8&1111aaaa&0&0000#{guid}",
+        );
+        aura_5a.product = "ROG Keyboard".into();
         let mut aura = hid(
             0x0B05,
             0x19B6,
             0xFF31,
             0x0079,
             64,
-            r"\\?\hid#vid_0b05&pid_19b6&mi_02&col01#8&1111aaaa&0&0001#{guid}",
+            r"\\?\hid#vid_0b05&pid_19b6&mi_02&col02#8&1111aaaa&0&0001#{guid}",
         );
         aura.product = "ROG Keyboard".into();
-        let out = discover_from(&[typing, aura], &reg);
+        let out = discover_from(&[typing, aura_5a, aura], &reg);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].info.key, "oem-asus-aura-0b05-19b6");
         assert_eq!(out[0].info.name, "ROG Keyboard");
@@ -1530,6 +1554,55 @@ mod tests {
         assert_eq!(dup_out.len(), 2);
         assert_ne!(dup_out[0].info.key, dup_out[1].info.key);
         assert_ne!(dup_out[0].info.key, "oem-asus-aura-0b05-19b6");
+    }
+
+    #[test]
+    fn discover_from_sibling_decoys_never_shadow_real_oem_pipe_in_any_order() {
+        let reg = Registry::load().unwrap();
+        let mut decoy_5a = hid(
+            0x0B05,
+            0x1866,
+            0xFF31,
+            0x0079,
+            64,
+            r"\\?\hid#vid_0b05&pid_1866&col01#6&7e85cf1&0&0000#{guid}",
+        );
+        decoy_5a.feature_reports.insert(0x5A, 64);
+        let mut decoy_5e = hid(
+            0x0B05,
+            0x1866,
+            0xFF31,
+            0x0080,
+            64,
+            r"\\?\hid#vid_0b05&pid_1866&col02#6&7e85cf1&0&0001#{guid}",
+        );
+        decoy_5e.feature_reports.insert(0x5E, 64);
+
+        // Decoys only (like ROG Strix G10CE desktop 0B05:1866) must produce zero false surfaces.
+        assert!(discover_from(&[decoy_5a, decoy_5e], &reg).is_empty());
+
+        // With the real 0x5D collection present, every permutation selects col03 and never shadows it.
+        let mk_set = || {
+            let mut a = hid(0x0B05, 0x1866, 0xFF31, 0x0079, 64, r"\\?\hid#vid_0b05&pid_1866&col01#6&7e85cf1&0&0000#{guid}");
+            a.feature_reports.insert(0x5A, 64);
+            let mut b = hid(0x0B05, 0x1866, 0xFF31, 0x0080, 64, r"\\?\hid#vid_0b05&pid_1866&col02#6&7e85cf1&0&0001#{guid}");
+            b.feature_reports.insert(0x5E, 64);
+            let mut c = hid(0x0B05, 0x1866, 0xFF31, 0x0079, 64, r"\\?\hid#vid_0b05&pid_1866&col03#6&7e85cf1&0&0002#{guid}");
+            c.feature_reports.insert(0x5D, 64);
+            (a, b, c)
+        };
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let (a, b, c) = mk_set();
+            let mut pool = [Some(a), Some(b), Some(c)];
+            let hids: Vec<_> = order.into_iter().map(|i| pool[i].take().unwrap()).collect();
+            let out = discover_from(&hids, &reg);
+            assert_eq!(out.len(), 1);
+            assert!(
+                out[0].path.as_os_str().to_string_lossy().contains("col03"),
+                "order {order:?} must pick col03, got {:?}",
+                out[0].path
+            );
+        }
     }
 
     #[test]

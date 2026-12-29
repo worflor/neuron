@@ -1223,6 +1223,7 @@ fn universal_router_deduplicates_transports_composes_os_battery_and_blocks_razer
                 os_battery: Some(bt_batt),
             },
             name: Some("Dual-Mode Mouse".into()),
+            device_path: None,
             report_map: None,
             hid_meta: None,
             usage_page: 0,
@@ -1230,6 +1231,8 @@ fn universal_router_deduplicates_transports_composes_os_battery_and_blocks_razer
             input_len: 0,
             output_len: 0,
             feature_len: 0,
+            feature_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
         },
         CandidateEndpoint {
             link: TransportLink {
@@ -1243,6 +1246,7 @@ fn universal_router_deduplicates_transports_composes_os_battery_and_blocks_razer
                 os_battery: None,
             },
             name: Some("Dual-Mode Mouse".into()),
+            device_path: None,
             report_map: Some(std::sync::Arc::new(ff00_map)),
             hid_meta: None,
             usage_page: 0xFF00,
@@ -1250,6 +1254,8 @@ fn universal_router_deduplicates_transports_composes_os_battery_and_blocks_razer
             input_len: 20,
             output_len: 20,
             feature_len: 0,
+            feature_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
         },
         // Two identical BLE mice with placeholder serial "00000000" -> MUST stay separate
         CandidateEndpoint {
@@ -1264,6 +1270,7 @@ fn universal_router_deduplicates_transports_composes_os_battery_and_blocks_razer
                 os_battery: None,
             },
             name: Some("Clone A".into()),
+            device_path: None,
             report_map: None,
             hid_meta: None,
             usage_page: 0,
@@ -1271,6 +1278,8 @@ fn universal_router_deduplicates_transports_composes_os_battery_and_blocks_razer
             input_len: 0,
             output_len: 0,
             feature_len: 0,
+            feature_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
         },
         CandidateEndpoint {
             link: TransportLink {
@@ -1284,6 +1293,7 @@ fn universal_router_deduplicates_transports_composes_os_battery_and_blocks_razer
                 os_battery: None,
             },
             name: Some("Clone B".into()),
+            device_path: None,
             report_map: None,
             hid_meta: None,
             usage_page: 0,
@@ -1291,6 +1301,8 @@ fn universal_router_deduplicates_transports_composes_os_battery_and_blocks_razer
             input_len: 0,
             output_len: 0,
             feature_len: 0,
+            feature_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
         },
     ];
 
@@ -1618,6 +1630,7 @@ fn windows_hidp_caps_classification_and_multi_collection_priority_ranking() {
             os_battery: None,
         },
         name: None,
+        device_path: None,
         report_map: None,
         hid_meta: None,
         usage_page: up,
@@ -1625,6 +1638,8 @@ fn windows_hidp_caps_classification_and_multi_collection_priority_ranking() {
         input_len: il,
         output_len: ol,
         feature_len: fl,
+        feature_reports: std::collections::BTreeMap::new(),
+        output_reports: std::collections::BTreeMap::new(),
     };
     assert!(classify_candidate(&mk(0x1234, 0x0059, 0x01, 0, 0, 20)).contains(&DescriptorProbeHint::LampArray));
     assert!(classify_candidate(&mk(0xFEED, 0xFF60, 0x61, 33, 33, 0)).contains(&DescriptorProbeHint::ViaVial));
@@ -1712,6 +1727,7 @@ fn universal_session_reconciles_unplug_promotion_replug_and_standby_battery_refr
             }),
         },
         name: Some("Tri-Mode Mouse".into()),
+        device_path: None,
         report_map: None,
         hid_meta: None,
         usage_page: 0xFF00,
@@ -1719,6 +1735,8 @@ fn universal_session_reconciles_unplug_promotion_replug_and_standby_battery_refr
         input_len: 20,
         output_len: 20,
         feature_len: 0,
+        feature_reports: std::collections::BTreeMap::new(),
+        output_reports: std::collections::BTreeMap::new(),
     };
 
     let opens = Cell::new(0u32);
@@ -1835,6 +1853,7 @@ fn red_team_regression_killers_utf8_rollover_haptics_scaling_and_standby_dedup()
             os_battery: None,
         },
         name: None,
+        device_path: None,
         report_map: None,
         hid_meta: None,
         usage_page: up,
@@ -1842,6 +1861,8 @@ fn red_team_regression_killers_utf8_rollover_haptics_scaling_and_standby_dedup()
         input_len: 8,
         output_len: 0,
         feature_len: fl,
+        feature_reports: std::collections::BTreeMap::new(),
+        output_reports: std::collections::BTreeMap::new(),
     };
     let mouse = mk(0x01, 0x02, 0);
     let kbd = mk(0x01, 0x06, 0);
@@ -1951,6 +1972,7 @@ fn multi_endpoint_device_composes_primary_and_auxiliary_backends_without_droppin
     // IF1 analog pipe (HallEffect p52) + IF2 Razer 91B control pipe (Razer p40)
     let analog_ep = CandidateEndpoint {
         link: base_link.clone(),
+        device_path: None,
         name: Some("Huntsman V2 Analog IF1".to_string()),
         report_map: None,
         hid_meta: None,
@@ -1959,9 +1981,12 @@ fn multi_endpoint_device_composes_primary_and_auxiliary_backends_without_droppin
         input_len: 16,
         output_len: 0,
         feature_len: 0,
+        feature_reports: std::collections::BTreeMap::new(),
+        output_reports: std::collections::BTreeMap::new(),
     };
     let razer_ctrl_ep = CandidateEndpoint {
         link: base_link,
+        device_path: None,
         name: Some("Huntsman V2 Analog IF2".to_string()),
         report_map: None,
         hid_meta: None,
@@ -1970,6 +1995,8 @@ fn multi_endpoint_device_composes_primary_and_auxiliary_backends_without_droppin
         input_len: 0,
         output_len: 0,
         feature_len: 91,
+        feature_reports: std::collections::BTreeMap::new(),
+        output_reports: std::collections::BTreeMap::new(),
     };
 
     let probed = UniversalDeviceRouter::route(&[analog_ep, razer_ctrl_ep], |_cand, hints| {
@@ -1987,4 +2014,393 @@ fn multi_endpoint_device_composes_primary_and_auxiliary_backends_without_droppin
     assert!(dev.has_capability("analog-keys"), "primary HallEffect capability present");
     assert!(dev.has_capability("lighting"), "composed auxiliary Razer capability present");
     assert_eq!(dev.auxiliary_backends.len(), 1);
+}
+
+proptest::proptest! {
+    #[test]
+    fn fuzz_oem_rgb_and_kraken_collection_matchers_enforce_report_ids_and_bounds(
+        vid in proptest::prop_oneof![
+            proptest::strategy::Just(0x0B05u16),
+            proptest::strategy::Just(0x048Du16),
+            proptest::strategy::Just(0x0CF2u16),
+            proptest::strategy::Just(0x043Eu16),
+            proptest::strategy::Just(0x187Cu16),
+            proptest::strategy::Just(0x1038u16),
+            proptest::strategy::Just(0x03F0u16),
+            proptest::strategy::Just(0x258Au16),
+            proptest::strategy::Just(0x320Fu16),
+            proptest::strategy::Just(0x1532u16),
+            proptest::prelude::any::<u16>(),
+        ],
+        pid in proptest::prop_oneof![
+            proptest::strategy::Just(0x1866u16),
+            proptest::strategy::Just(0x19B6u16),
+            proptest::strategy::Just(0x1B2Bu16),
+            proptest::strategy::Just(0xC985u16),
+            proptest::strategy::Just(0xC195u16),
+            proptest::strategy::Just(0xC197u16),
+            proptest::strategy::Just(0xC968u16),
+            proptest::strategy::Just(0xCE00u16),
+            proptest::strategy::Just(0x8910u16),
+            proptest::strategy::Just(0xA102u16),
+            proptest::strategy::Just(0x5130u16),
+            proptest::strategy::Just(0x9A8Au16),
+            proptest::strategy::Just(0x0550u16),
+            proptest::strategy::Just(0x113Au16),
+            proptest::strategy::Just(0x16E5u16),
+            proptest::strategy::Just(0x0049u16),
+            proptest::strategy::Just(0x5004u16),
+            proptest::strategy::Just(0x0568u16),
+            proptest::strategy::Just(0x0567u16),
+            proptest::prelude::any::<u16>(),
+        ],
+        usage_page in proptest::prop_oneof![
+            proptest::strategy::Just(0x0001u16),
+            proptest::strategy::Just(0xFF00u16),
+            proptest::strategy::Just(0xFF31u16),
+            proptest::strategy::Just(0xFF5Au16),
+            proptest::strategy::Just(0xFF72u16),
+            proptest::strategy::Just(0xFF89u16),
+            proptest::prelude::any::<u16>(),
+        ],
+        usage in proptest::prop_oneof![
+            proptest::strategy::Just(0x0001u16),
+            proptest::strategy::Just(0x0076u16),
+            proptest::strategy::Just(0x0079u16),
+            proptest::strategy::Just(0x0080u16),
+            proptest::prelude::any::<u16>(),
+        ],
+        feature_len in 0u16..1024u16,
+        output_len in 0u16..512u16,
+        feat_entries in proptest::collection::vec((proptest::prelude::any::<u8>(), 0u16..1024u16), 0..4),
+        out_entries in proptest::collection::vec((proptest::prelude::any::<u8>(), 0u16..512u16), 0..4),
+        mi in 0u8..8u8,
+    ) {
+        use neuron::oem_rgb::{match_oem_rgb_collection, OemRgbFamily};
+        use neuron::sensa::match_kraken_link;
+        use neuron::transport::{DevicePath, HidDeviceInfo};
+
+        let info = HidDeviceInfo {
+            vid,
+            pid,
+            usage_page,
+            usage,
+            feature_len,
+            input_len: 0,
+            output_len,
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: out_entries.into_iter().collect(),
+            feature_reports: feat_entries.into_iter().collect(),
+            path: DevicePath::from_str_for_tests(&format!(r"\\?\hid#vid_{vid:04x}&pid_{pid:04x}&mi_{mi:02x}#fuzz#{{g}}")),
+            product: String::new(),
+        };
+
+        let matched_oem = match_oem_rgb_collection(&info);
+        if let Some(fam) = matched_oem {
+            proptest::prop_assert!(info.usage_page >= 0xFF00);
+            if fam == OemRgbFamily::AsusAura {
+                proptest::prop_assert_eq!(info.usage_page, 0xFF31);
+                proptest::prop_assert_eq!(info.usage, 0x0079);
+                proptest::prop_assert!(info.supports_feature_report(0x5D, 64));
+            }
+            if fam == OemRgbFamily::LianLiSlInf {
+                proptest::prop_assert!(info.supports_output_report(0xE0, 353));
+            }
+        }
+
+        // Single-source-of-truth parity: router::classify_candidate emits OemRgb iff
+        // oem_rgb::match_oem_rgb_collection matches the exact same collection descriptor.
+        let cand = neuron::router::CandidateEndpoint {
+            link: neuron::ble_hid::TransportLink {
+                kind: neuron::ble_hid::TransportLinkKind::WiredUsb,
+                os_unit_key: format!("fuzz:{vid:04x}:{pid:04x}"),
+                vid,
+                pid,
+                serial: None,
+                bt_mac: None,
+                pnp_id: None,
+                os_battery: None,
+            },
+            device_path: Some(info.path.clone()),
+            name: None,
+            report_map: None,
+            hid_meta: None,
+            usage_page,
+            usage,
+            input_len: 0,
+            output_len,
+            feature_len,
+            feature_reports: info.feature_reports.clone(),
+            output_reports: info.output_reports.clone(),
+        };
+        let router_hints = neuron::router::classify_candidate(&cand);
+        proptest::prop_assert_eq!(
+            router_hints.contains(&neuron::router::DescriptorProbeHint::OemRgb),
+            matched_oem.is_some(),
+            "router and match_oem_rgb_collection diverged on vid={:#06x} pid={:#06x} up={:#06x} u={:#06x}",
+            vid,
+            pid,
+            usage_page,
+            usage
+        );
+        if vid == 0x0B05 && usage_page == 0xFF31 {
+            proptest::prop_assert!(
+                !router_hints.contains(&neuron::router::DescriptorProbeHint::AsusRogWireless),
+                "ASUS 0xFF31 Aura/EC collection must never be misclassified as AsusRogWireless"
+            );
+        }
+
+        if let Some(_link) = match_kraken_link(&info) {
+            proptest::prop_assert_eq!(info.vid, 0x1532);
+            proptest::prop_assert!(info.supports_output_report(0x02, 64));
+        }
+    }
+}
+
+#[test]
+fn router_permutation_invariance_and_fallback_prevent_sibling_shadowing() {
+    use neuron::ble_hid::{TransportLink, TransportLinkKind};
+    use neuron::facet::{CapabilityBackend, HardwareDescriptor};
+    use neuron::router::{
+        classify_candidate, CandidateEndpoint, DescriptorProbeHint, UniversalDeviceRouter,
+        UniversalSession,
+    };
+    use neuron::transport::DevicePath;
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+
+    struct TaggedBackend(&'static str);
+    impl CapabilityBackend for TaggedBackend {
+        fn dialect(&self) -> &'static str {
+            self.0
+        }
+        fn describe(&self) -> HardwareDescriptor {
+            HardwareDescriptor {
+                dialect: self.0,
+                name: Some(self.0.to_string()),
+                capabilities: vec!["lighting-rgb"],
+                zones: Vec::new(),
+            }
+        }
+    }
+
+    let base_link = |vid: u16, pid: u16, key: &str| TransportLink {
+        kind: TransportLinkKind::WiredUsb,
+        os_unit_key: key.into(),
+        vid,
+        pid,
+        serial: None,
+        bt_mac: None,
+        pnp_id: None,
+        os_battery: None,
+    };
+
+    // 1. Lian Li SL-INF (0CF2:A102): decoy 65B feature sibling must NOT beat the real 353B 0xE0
+    // output pipe in router ranking regardless of enumeration order.
+    let lian_decoy = CandidateEndpoint {
+        link: base_link(0x0CF2, 0xA102, "win-container:{lian-1}"),
+        device_path: Some(DevicePath::from_str_for_tests(r"\\?\hid#vid_0cf2&pid_a102&col01#1#{g}")),
+        name: Some("Lian Li Decoy".into()),
+        report_map: None,
+        hid_meta: None,
+        usage_page: 0xFF00,
+        usage: 0x0001,
+        input_len: 64,
+        output_len: 64,
+        feature_len: 65,
+        feature_reports: BTreeMap::from([(0x01, 65)]),
+        output_reports: BTreeMap::from([(0x01, 64)]),
+    };
+    let lian_real = CandidateEndpoint {
+        link: base_link(0x0CF2, 0xA102, "win-container:{lian-1}"),
+        device_path: Some(DevicePath::from_str_for_tests(r"\\?\hid#vid_0cf2&pid_a102&col02#1#{g}")),
+        name: Some("Lian Li SL-INF".into()),
+        report_map: None,
+        hid_meta: None,
+        usage_page: 0xFF00,
+        usage: 0x0001,
+        input_len: 0,
+        output_len: 353,
+        feature_len: 0,
+        feature_reports: BTreeMap::new(),
+        output_reports: BTreeMap::from([(0xE0, 353)]),
+    };
+    assert!(!classify_candidate(&lian_decoy).contains(&DescriptorProbeHint::OemRgb));
+    assert!(classify_candidate(&lian_real).contains(&DescriptorProbeHint::OemRgb));
+    for order in [
+        [lian_decoy.clone(), lian_real.clone()],
+        [lian_real.clone(), lian_decoy.clone()],
+    ] {
+        let routed = UniversalDeviceRouter::route(&order, |cand, hints| {
+            if hints.contains(&DescriptorProbeHint::OemRgb) {
+                assert_eq!(cand.device_path, lian_real.device_path);
+                Some(Box::new(TaggedBackend("oem-keyboard-rgb")))
+            } else {
+                None
+            }
+        });
+        assert_eq!(routed.len(), 1);
+        assert_eq!(routed[0].backend.dialect(), "oem-keyboard-rgb");
+        assert!(routed[0].hints.contains(&DescriptorProbeHint::OemRgb));
+    }
+
+    // 1b. LG UltraGear (043E:9A8A): decoy 65B feature sibling with wrong Report ID gets only
+    // GenericHid, so open_backend is ONLY ever invoked for the real 65B output 0x00 pipe.
+    let lg_decoy = CandidateEndpoint {
+        link: base_link(0x043E, 0x9A8A, "win-container:{lg-1}"),
+        device_path: Some(DevicePath::from_str_for_tests(r"\\?\hid#vid_043e&pid_9a8a&col01#1#{g}")),
+        name: Some("LG Decoy".into()),
+        report_map: None,
+        hid_meta: None,
+        usage_page: 0xFF00,
+        usage: 0x0001,
+        input_len: 0,
+        output_len: 64,
+        feature_len: 65,
+        feature_reports: BTreeMap::from([(0x02, 65)]),
+        output_reports: BTreeMap::from([(0x02, 64)]),
+    };
+    let lg_real = CandidateEndpoint {
+        link: base_link(0x043E, 0x9A8A, "win-container:{lg-1}"),
+        device_path: Some(DevicePath::from_str_for_tests(r"\\?\hid#vid_043e&pid_9a8a&col02#1#{g}")),
+        name: Some("LG UltraGear".into()),
+        report_map: None,
+        hid_meta: None,
+        usage_page: 0xFF00,
+        usage: 0x0001,
+        input_len: 0,
+        output_len: 65,
+        feature_len: 0,
+        feature_reports: BTreeMap::new(),
+        output_reports: BTreeMap::from([(0x00, 65)]),
+    };
+    assert_eq!(classify_candidate(&lg_decoy), vec![DescriptorProbeHint::GenericHid]);
+    assert!(classify_candidate(&lg_real).contains(&DescriptorProbeHint::OemRgb));
+    for order in [
+        [lg_decoy.clone(), lg_real.clone()],
+        [lg_real.clone(), lg_decoy.clone()],
+    ] {
+        let routed = UniversalDeviceRouter::route(&order, |cand, hints| {
+            if hints.contains(&DescriptorProbeHint::OemRgb) {
+                assert_eq!(cand.device_path, lg_real.device_path);
+                Some(Box::new(TaggedBackend("oem-keyboard-rgb")))
+            } else {
+                None
+            }
+        });
+        assert_eq!(routed.len(), 1);
+        assert_eq!(routed[0].backend.dialect(), "oem-keyboard-rgb");
+    }
+
+    // 2. ASUS 0B05:1866 3-TLC permutation invariance: 0x5A (0x0076) and 0x5E (0x0080) get neither
+    // OemRgb nor AsusRogWireless, while 0x5D (0x0079) wins in all 6 orders.
+    let mk_asus = |col: &str, usage: u16, rid: u8, out_len: u16| CandidateEndpoint {
+        link: base_link(0x0B05, 0x1866, "win-container:{asus-1}"),
+        device_path: Some(DevicePath::from_str_for_tests(&format!(
+            r"\\?\hid#vid_0b05&pid_1866&{col}#1#{{g}}"
+        ))),
+        name: Some("ITE Device(8910)".into()),
+        report_map: None,
+        hid_meta: None,
+        usage_page: 0xFF31,
+        usage,
+        input_len: 6,
+        output_len: out_len,
+        feature_len: 64,
+        feature_reports: BTreeMap::from([(rid, 64)]),
+        output_reports: if out_len > 0 {
+            BTreeMap::from([(rid, out_len)])
+        } else {
+            BTreeMap::new()
+        },
+    };
+    let asus_5a = mk_asus("col01", 0x0076, 0x5A, 0);
+    let asus_5d = mk_asus("col02", 0x0079, 0x5D, 64);
+    let asus_5e = mk_asus("col03", 0x0080, 0x5E, 0);
+    for [a, b, c] in [
+        [&asus_5a, &asus_5d, &asus_5e],
+        [&asus_5a, &asus_5e, &asus_5d],
+        [&asus_5d, &asus_5a, &asus_5e],
+        [&asus_5d, &asus_5e, &asus_5a],
+        [&asus_5e, &asus_5a, &asus_5d],
+        [&asus_5e, &asus_5d, &asus_5a],
+    ] {
+        let routed = UniversalDeviceRouter::route(&[a.clone(), b.clone(), c.clone()], |cand, _| {
+            Some(Box::new(TaggedBackend(
+                if cand.device_path == asus_5d.device_path {
+                    "oem-keyboard-rgb"
+                } else {
+                    "wrong"
+                },
+            )))
+        });
+        assert_eq!(routed.len(), 1);
+        assert_eq!(routed[0].backend.dialect(), "oem-keyboard-rgb");
+        assert!(routed[0].hints.contains(&DescriptorProbeHint::OemRgb));
+    }
+
+    // 3. Primary-open-failure fallback + zero re-probe churn on subsequent UniversalSession ticks:
+    // two Razer 91B collections share the same win-container and identical caps; col01 fails open
+    // (returns None), col02 succeeds — device must NOT degrade to hid-generic and must be strictly
+    // permutation-invariant across [col01, col02] vs [col02, col01].
+    let rz_col01 = CandidateEndpoint {
+        link: base_link(0x1532, 0x00A8, "win-container:{naga-1}"),
+        device_path: Some(DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_00a8&col01#1#{g}")),
+        name: Some("Naga Col01".into()),
+        report_map: None,
+        hid_meta: None,
+        usage_page: 0xFF00,
+        usage: 0x0001,
+        input_len: 0,
+        output_len: 0,
+        feature_len: 91,
+        feature_reports: BTreeMap::new(),
+        output_reports: BTreeMap::new(),
+    };
+    let rz_col02 = CandidateEndpoint {
+        device_path: Some(DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_00a8&col02#1#{g}")),
+        name: Some("Naga Col02".into()),
+        ..rz_col01.clone()
+    };
+    for order in [
+        [rz_col01.clone(), rz_col02.clone()],
+        [rz_col02.clone(), rz_col01.clone()],
+    ] {
+        let tried = std::cell::RefCell::new(Vec::new());
+        let routed = UniversalDeviceRouter::route(&order, |cand, _| {
+            tried.borrow_mut().push(cand.device_path.clone());
+            if cand.device_path == rz_col02.device_path {
+                Some(Box::new(TaggedBackend("razer")))
+            } else {
+                None
+            }
+        });
+        assert_eq!(routed.len(), 1);
+        assert_eq!(routed[0].backend.dialect(), "razer");
+        // col01 sorts before col02 by Reverse(device_path), fails open, then falls back to col02.
+        assert_eq!(
+            tried.into_inner(),
+            vec![rz_col01.device_path.clone(), rz_col02.device_path.clone()]
+        );
+    }
+
+    let opens = Cell::new(0u32);
+    let mut session = UniversalSession::default();
+    let col02_path = rz_col02.device_path.clone();
+    let opener = |cand: &CandidateEndpoint, _: &[DescriptorProbeHint]| -> Option<Box<dyn CapabilityBackend>> {
+        opens.set(opens.get() + 1);
+        if cand.device_path == col02_path {
+            Some(Box::new(TaggedBackend("razer")))
+        } else {
+            None
+        }
+    };
+    let d1 = session.reconcile(&[rz_col02.clone(), rz_col01.clone()], opener);
+    assert_eq!(d1.added.len(), 1);
+    assert_eq!(session.backend(&d1.added[0]).map(|b| b.dialect()), Some("razer"));
+    let opens_after_first = opens.get();
+    // Second tick with unchanged endpoints must NOT re-open or churn!
+    let d2 = session.reconcile(&[rz_col01, rz_col02], opener);
+    assert!(d2.added.is_empty() && d2.promoted.is_empty() && d2.removed.is_empty());
+    assert_eq!(opens.get(), opens_after_first, "stable fallback primary must not churn re-opens");
 }

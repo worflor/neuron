@@ -578,6 +578,7 @@ fn the_dialect_claims_lamp_arrays_of_any_vendor() {
         output_len: 0,
         input_reports: std::collections::BTreeMap::new(),
         output_reports: std::collections::BTreeMap::new(),
+        feature_reports: std::collections::BTreeMap::new(),
         path: DevicePath::from_str_for_tests("lamps"),
         product: String::new(),
     };

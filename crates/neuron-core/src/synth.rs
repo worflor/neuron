@@ -2312,6 +2312,7 @@ mod tests {
             output_len: 0,
             input_reports: std::collections::BTreeMap::new(),
             output_reports: std::collections::BTreeMap::new(),
+            feature_reports: std::collections::BTreeMap::new(),
             path: crate::transport::DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_0099&mi_00#7&decoy&0&0000"),
             product: "Razer Basilisk V3".into(),
         }));
@@ -2326,6 +2327,7 @@ mod tests {
                 output_len: 0,
                 input_reports: std::collections::BTreeMap::new(),
                 output_reports: std::collections::BTreeMap::new(),
+                feature_reports: std::collections::BTreeMap::new(),
                 path: crate::transport::DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_0099&mi_03#8&ctrl&0&0000"),
                 product: "Razer Basilisk V3".into(),
             })
@@ -3016,6 +3018,7 @@ mod tests {
             output_len: 0,
             input_reports: std::collections::BTreeMap::new(),
             output_reports: std::collections::BTreeMap::new(),
+            feature_reports: std::collections::BTreeMap::new(),
             path: crate::transport::DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_024e#7&silent&0&0000"),
             product: "Razer BlackWidow V3".into(),
         }));
@@ -3040,6 +3043,7 @@ mod tests {
                 output_len: 0,
                 input_reports: std::collections::BTreeMap::new(),
                 output_reports: std::collections::BTreeMap::new(),
+                feature_reports: std::collections::BTreeMap::new(),
                 path: crate::transport::DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_024e#7&awake&0&0000"),
                 product: "Razer BlackWidow V3".into(),
             })

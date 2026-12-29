@@ -1026,6 +1026,8 @@ impl OemKeyboardRgbBackend {
         if let Err(denial) = check {
             anyhow::bail!("workplace policy denied {}: {}", denial.boundary, denial.reason);
         }
+        let wire = self.transport.wire_lock();
+        let _wire_guard = wire.as_ref().map(|w| w.acquire());
         let result: anyhow::Result<()> = (|| {
             match self.family {
             OemRgbFamily::AlienFxElc => {
@@ -1044,7 +1046,8 @@ impl OemKeyboardRgbBackend {
                     (z4[2][0], z4[2][1], z4[2][2]),
                     (z4[3][0], z4[3][1], z4[3][2]),
                 ];
-                let pkt = encode_legion_4zone_static(z, 2);
+                let bri = if is_explicit_blackout { 1 } else { 2 };
+                let pkt = encode_legion_4zone_static(z, bri);
                 self.transport.set_feature(&pkt)?;
             }
             OemRgbFamily::LenovoLegion24Zone => {
@@ -1185,22 +1188,31 @@ impl OemKeyboardRgbBackend {
                 }
             }
             OemRgbFamily::AsusAura => {
-                self.ensure_init_once(|| {
-                    let init = encode_asus_aura_direct_init(true);
-                    self.transport.set_feature(&init)
-                })?;
-                let mean = if is_explicit_blackout {
-                    [0, 0, 0]
+                if is_explicit_blackout {
+                    if self.initialized.load(std::sync::atomic::Ordering::Acquire) {
+                        let raw_pkt = encode_asus_aura_direct_rgb(0, [0, 0, 0]);
+                        self.transport.set_feature(&raw_pkt[..64])?;
+                        let mut commit = [0u8; 64];
+                        let raw_commit = encode_asus_aura_commit();
+                        commit[..raw_commit.len()].copy_from_slice(&raw_commit);
+                        self.transport.set_feature(&commit)?;
+                    }
+                    let off = encode_asus_aura_direct_init(false);
+                    self.transport.set_feature(&off)?;
                 } else {
-                    crate::universal_bridge::mean_rgb(pixels)
-                };
-                // Windows HidD_SetFeature requires the exact 64B Report ID 0x5D report length.
-                let raw_pkt = encode_asus_aura_direct_rgb(0, mean);
-                self.transport.set_feature(&raw_pkt[..64])?;
-                let mut commit = [0u8; 64];
-                let raw_commit = encode_asus_aura_commit();
-                commit[..raw_commit.len()].copy_from_slice(&raw_commit);
-                self.transport.set_feature(&commit)?;
+                    self.ensure_init_once(|| {
+                        let init = encode_asus_aura_direct_init(true);
+                        self.transport.set_feature(&init)
+                    })?;
+                    let mean = crate::universal_bridge::mean_rgb(pixels);
+                    // Windows HidD_SetFeature requires the exact 64B Report ID 0x5D report length.
+                    let raw_pkt = encode_asus_aura_direct_rgb(0, mean);
+                    self.transport.set_feature(&raw_pkt[..64])?;
+                    let mut commit = [0u8; 64];
+                    let raw_commit = encode_asus_aura_commit();
+                    commit[..raw_commit.len()].copy_from_slice(&raw_commit);
+                    self.transport.set_feature(&commit)?;
+                }
             }
             OemRgbFamily::RoyalKludge => {
                 let src_px: &[[u8; 3]] =
@@ -1298,38 +1310,72 @@ pub const fn family_is_keyboard(family: OemRgbFamily) -> bool {
     )
 }
 
-/// Match an enumerated vendor HID collection capable of carrying the family's RAM-only RGB frames.
+/// Shared shape + Report-ID predicate for all 16 RAM-only OEM RGB families.
+///
+/// Called by both [`match_oem_rgb_collection`] (`HidDeviceInfo`) and
+/// `router::classify_candidate` / `router::open_live_backend` (`CandidateEndpoint`) so
+/// discovery, CLI lighting, and the OpenRGB/Chroma bridge can never diverge on which
+/// sibling collection carries the real RGB pipe.
 #[must_use]
-pub fn match_oem_rgb_collection(hid: &crate::transport::HidDeviceInfo) -> Option<OemRgbFamily> {
-    if hid.usage_page < 0xFF00 {
+pub fn match_oem_rgb_shape<F, O>(
+    vid: u16,
+    pid: u16,
+    usage_page: u16,
+    usage: u16,
+    feature_len: u16,
+    supports_feature: F,
+    supports_output: O,
+) -> Option<OemRgbFamily>
+where
+    F: Fn(u8, u16) -> bool,
+    O: Fn(u8, u16) -> bool,
+{
+    if usage_page < 0xFF00 {
         return None;
     }
-    let family = classify_oem_rgb_descriptor(
+    let family = classify_oem_rgb_descriptor(vid, pid, usage_page, usize::from(feature_len))?;
+    let ok = match family {
+        OemRgbFamily::AlienFxElc => supports_output(0x03, 33),
+        OemRgbFamily::LenovoLegion4Zone => supports_feature(0xCC, 33),
+        OemRgbFamily::LenovoLegion24Zone => supports_feature(0x04, 51),
+        OemRgbFamily::LenovoLegion7 => supports_feature(0x07, 192),
+        OemRgbFamily::LenovoSpectrumGen10 => supports_feature(0x07, 960),
+        OemRgbFamily::Ite8291PerKey => supports_feature(0x00, 9) && supports_output(0x00, 65),
+        OemRgbFamily::Ite8910Clevo => supports_feature(0xCC, 6),
+        OemRgbFamily::LianLiSlInf => supports_output(0xE0, 353),
+        OemRgbFamily::LgUltraGear48 => supports_output(0x00, 65),
+        OemRgbFamily::AsusRogMonitor => supports_output(0xEC, 65),
+        OemRgbFamily::HyperXAlloy => supports_output(0x00, 65),
+        OemRgbFamily::EvisionPerKey => supports_output(0x04, 64),
+        OemRgbFamily::EneK5130I2cHid => supports_feature(0xA4, 11),
+        OemRgbFamily::MsiSteelSeriesPerKey => supports_feature(0x0E, 64),
+        // Verified on real Windows hardware (ROG Strix G10CE 0B05:1866, 2026-12-29):
+        // UP=0xFF31 U=0x0076 is Report ID 0x5A and U=0x0080 is Report ID 0x5E; only U=0x0079
+        // carries the 0x5D Aura RGB feature report (HidD_SetFeature rejects 0x5D on 0x5A/0x5E with err=87).
+        OemRgbFamily::AsusAura => {
+            usage_page == 0xFF31 && usage == 0x0079 && supports_feature(0x5D, 64)
+        }
+        OemRgbFamily::RoyalKludge => supports_feature(0x0A, 65),
+    };
+    ok.then_some(family)
+}
+
+/// Match an enumerated vendor HID collection capable of carrying the family's RAM-only RGB frames.
+///
+/// Checks both report direction/length and, when the OS descriptor provides per-ID maps
+/// (`feature_reports` / `output_reports`), the exact Report ID each encoder writes so decoy
+/// sibling collections sharing the same `path_instance()` can never shadow the real RGB pipe.
+#[must_use]
+pub fn match_oem_rgb_collection(hid: &crate::transport::HidDeviceInfo) -> Option<OemRgbFamily> {
+    match_oem_rgb_shape(
         hid.vid,
         hid.pid,
         hid.usage_page,
-        usize::from(hid.feature_len),
-    )?;
-    let feat = usize::from(hid.feature_len);
-    let out = usize::from(hid.output_len);
-    let ok = match family {
-        OemRgbFamily::AlienFxElc => out >= 33,
-        OemRgbFamily::LenovoLegion4Zone => feat >= 33,
-        OemRgbFamily::LenovoLegion24Zone => feat >= 51,
-        OemRgbFamily::LenovoLegion7 => feat >= 192,
-        OemRgbFamily::LenovoSpectrumGen10 => feat >= 960,
-        OemRgbFamily::Ite8291PerKey => feat >= 9 && out >= 65,
-        OemRgbFamily::Ite8910Clevo => feat >= 6,
-        OemRgbFamily::LgUltraGear48
-        | OemRgbFamily::AsusRogMonitor
-        | OemRgbFamily::LianLiSlInf
-        | OemRgbFamily::EvisionPerKey
-        | OemRgbFamily::HyperXAlloy => out >= 64,
-        OemRgbFamily::EneK5130I2cHid => feat >= 11,
-        OemRgbFamily::MsiSteelSeriesPerKey | OemRgbFamily::AsusAura => feat >= 64,
-        OemRgbFamily::RoyalKludge => feat >= 65,
-    };
-    ok.then_some(family)
+        hid.usage,
+        hid.feature_len,
+        |id, min_len| hid.supports_feature_report(id, min_len),
+        |id, min_len| hid.supports_output_report(id, min_len),
+    )
 }
 
 impl OemKeyboardRgbBackend {
@@ -1586,5 +1632,123 @@ mod tests {
         let lo = lg_outs.lock().unwrap();
         assert_eq!(lo.len(), 3);
         assert!(lo.iter().all(|p| p.len() == 65 && p[0] == 0x00));
+    }
+
+    #[test]
+    fn match_oem_rgb_collection_checks_exact_output_lengths() {
+        let mk = |vid, pid, usage_page, feature_len, output_len| crate::transport::HidDeviceInfo {
+            vid,
+            pid,
+            usage_page,
+            usage: 0x01,
+            feature_len,
+            input_len: 0,
+            output_len,
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
+            feature_reports: std::collections::BTreeMap::new(),
+            path: crate::transport::DevicePath::from_str_for_tests(r"\\?\hid#test#a#{g}"),
+            product: String::new(),
+        };
+        assert_eq!(match_oem_rgb_collection(&mk(VID_ENE_I2C, 0xA102, 0xFF00, 0, 64)), None);
+        assert_eq!(match_oem_rgb_collection(&mk(VID_ENE_I2C, 0xA102, 0xFF00, 0, 353)), Some(OemRgbFamily::LianLiSlInf));
+        assert_eq!(match_oem_rgb_collection(&mk(VID_LG_ULTRAGEAR, PID_LG_ULTRAGEAR_SPHERE2, 0xFF00, 0, 64)), None);
+        assert_eq!(match_oem_rgb_collection(&mk(VID_LG_ULTRAGEAR, PID_LG_ULTRAGEAR_SPHERE2, 0xFF00, 0, 65)), Some(OemRgbFamily::LgUltraGear48));
+        assert_eq!(match_oem_rgb_collection(&mk(VID_ASUS_AURA, 0x1B2B, 0xFF72, 0, 64)), None);
+        assert_eq!(match_oem_rgb_collection(&mk(VID_ASUS_AURA, 0x1B2B, 0xFF72, 0, 65)), Some(OemRgbFamily::AsusRogMonitor));
+        assert_eq!(match_oem_rgb_collection(&mk(VID_KINGSTON_HYPERX, 0x16E5, 0xFF00, 0, 64)), None);
+        assert_eq!(match_oem_rgb_collection(&mk(VID_KINGSTON_HYPERX, 0x16E5, 0xFF00, 0, 65)), Some(OemRgbFamily::HyperXAlloy));
+
+        // ASUS 0xFF31 splits 0x5A (U=0x0076), 0x5D (U=0x0079, Aura RGB), and 0x5E (U=0x0080).
+        let mut aura_5a = mk(VID_ASUS_AURA, 0x1866, 0xFF31, 64, 0);
+        aura_5a.usage = 0x0076;
+        assert_eq!(match_oem_rgb_collection(&aura_5a), None);
+        let mut aura_5e = mk(VID_ASUS_AURA, 0x1866, 0xFF31, 64, 0);
+        aura_5e.usage = 0x0080;
+        assert_eq!(match_oem_rgb_collection(&aura_5e), None);
+        let mut aura_5d = mk(VID_ASUS_AURA, 0x1866, 0xFF31, 64, 0);
+        aura_5d.usage = 0x0079;
+        assert_eq!(match_oem_rgb_collection(&aura_5d), Some(OemRgbFamily::AsusAura));
+
+        // Even with U=0x0079, a collection that only declares Report ID 0x5A must be rejected.
+        let mut aura_wrong_rid = aura_5d;
+        aura_wrong_rid.feature_reports.insert(0x5A, 64);
+        assert_eq!(match_oem_rgb_collection(&aura_wrong_rid), None);
+    }
+
+    #[test]
+    fn all_16_oem_families_reject_wrong_report_id_decoys_and_match_real_pipe() {
+        type Spec = (OemRgbFamily, u16, u16, u16, u16, Option<(u8, u16)>, Option<(u8, u16)>);
+        let specs: &[Spec] = &[
+            (OemRgbFamily::AlienFxElc, VID_ALIENFX, PID_ALIENFX_ELC_A, 0xFF00, 0x0001, None, Some((0x03, 33))),
+            (OemRgbFamily::LenovoLegion4Zone, VID_ITE_LEGION, PID_LEGION_4ZONE, 0xFF89, 0x00CC, Some((0xCC, 33)), None),
+            (OemRgbFamily::LenovoLegion24Zone, VID_ITE_LEGION, 0xC195, 0xFF89, 0x0001, Some((0x04, 51)), None),
+            (OemRgbFamily::LenovoLegion7, VID_ITE_LEGION, PID_LEGION_7, 0xFF89, 0x0001, Some((0x07, 192)), None),
+            (OemRgbFamily::LenovoSpectrumGen10, VID_ITE_LEGION, 0xC197, 0xFF89, 0x0001, Some((0x07, 960)), None),
+            (OemRgbFamily::Ite8291PerKey, VID_ITE_LEGION, 0xCE00, 0xFF89, 0x0001, Some((0x00, 9)), Some((0x00, 65))),
+            (OemRgbFamily::Ite8910Clevo, VID_ITE_LEGION, PID_ITE8910_CLEVO, 0xFF89, 0x0001, Some((0xCC, 6)), None),
+            (OemRgbFamily::LgUltraGear48, VID_LG_ULTRAGEAR, PID_LG_ULTRAGEAR_SPHERE2, 0xFF00, 0x0001, None, Some((0x00, 65))),
+            (OemRgbFamily::AsusRogMonitor, VID_ASUS_AURA, 0x1B2B, 0xFF72, 0x00A1, None, Some((0xEC, 65))),
+            (OemRgbFamily::LianLiSlInf, VID_ENE_I2C, 0xA102, 0xFF00, 0x0001, None, Some((0xE0, 353))),
+            (OemRgbFamily::EneK5130I2cHid, VID_ENE_I2C, PID_ENE_K5130, 0xFF5A, 0x0001, Some((0xA4, 11)), None),
+            (OemRgbFamily::MsiSteelSeriesPerKey, VID_MSI_STEELSERIES, 0x113A, 0xFF00, 0x0001, Some((0x0E, 64)), None),
+            (OemRgbFamily::EvisionPerKey, VID_EVISION, 0x5004, 0xFF00, 0x0001, None, Some((0x04, 64))),
+            (OemRgbFamily::HyperXAlloy, VID_KINGSTON_HYPERX, 0x16E5, 0xFF00, 0x0001, None, Some((0x00, 65))),
+            (OemRgbFamily::AsusAura, VID_ASUS_AURA, 0x1866, 0xFF31, 0x0079, Some((0x5D, 64)), None),
+            (OemRgbFamily::RoyalKludge, VID_SINOWEALTH_RK, 0x0049, 0xFF00, 0x0001, Some((0x0A, 65)), None),
+        ];
+        assert_eq!(specs.len(), 16);
+
+        for &(family, vid, pid, usage_page, usage, feat, out) in specs {
+            let mut real = crate::transport::HidDeviceInfo {
+                vid,
+                pid,
+                usage_page,
+                usage,
+                feature_len: feat.map_or(0, |(_, l)| l),
+                input_len: 0,
+                output_len: out.map_or(0, |(_, l)| l),
+                input_reports: std::collections::BTreeMap::new(),
+                output_reports: out.into_iter().collect(),
+                feature_reports: feat.into_iter().collect(),
+                path: crate::transport::DevicePath::from_str_for_tests(r"\\?\hid#real#a#{g}"),
+                product: String::new(),
+            };
+            assert_eq!(match_oem_rgb_collection(&real), Some(family), "{family:?} real pipe");
+
+            // Decoy 1: wrong Report ID (same usage_page, usage, and length) must never match.
+            let mut wrong_id = crate::transport::HidDeviceInfo {
+                vid,
+                pid,
+                usage_page,
+                usage,
+                feature_len: real.feature_len,
+                input_len: 0,
+                output_len: real.output_len,
+                input_reports: std::collections::BTreeMap::new(),
+                output_reports: out.map(|(id, l)| (id ^ 0x55, l)).into_iter().collect(),
+                feature_reports: feat.map(|(id, l)| (id ^ 0x55, l)).into_iter().collect(),
+                path: crate::transport::DevicePath::from_str_for_tests(r"\\?\hid#decoy#a#{g}"),
+                product: String::new(),
+            };
+            assert_eq!(match_oem_rgb_collection(&wrong_id), None, "{family:?} wrong Report ID decoy");
+
+            // Decoy 2: short length (-1 byte) must never match.
+            if let Some((id, l)) = feat {
+                wrong_id.feature_reports.clear();
+                wrong_id.feature_reports.insert(id, l - 1);
+                wrong_id.feature_len = l - 1;
+            }
+            if let Some((id, l)) = out {
+                wrong_id.output_reports.clear();
+                wrong_id.output_reports.insert(id, l - 1);
+                wrong_id.output_len = l - 1;
+            }
+            assert_eq!(match_oem_rgb_collection(&wrong_id), None, "{family:?} short-report decoy");
+
+            // Decoy 3: non-vendor usage page (keyboard 0x01) must never match.
+            real.usage_page = 0x0001;
+            assert_eq!(match_oem_rgb_collection(&real), None, "{family:?} generic page decoy");
+        }
     }
 }

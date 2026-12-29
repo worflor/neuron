@@ -567,6 +567,7 @@ impl Unit {
                 output_len: 0,
                 input_reports: std::collections::BTreeMap::new(),
                 output_reports: std::collections::BTreeMap::new(),
+                feature_reports: std::collections::BTreeMap::new(),
                 path: DevicePath::from_str_for_tests(&path),
                 product: self.product.clone(),
             },
@@ -595,6 +596,7 @@ fn copy_info(i: &HidDeviceInfo) -> HidDeviceInfo {
         output_len: i.output_len,
         input_reports: i.input_reports.clone(),
         output_reports: i.output_reports.clone(),
+        feature_reports: i.feature_reports.clone(),
         path: i.path.clone(),
         product: i.product.clone(),
     }

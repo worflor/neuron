@@ -328,6 +328,7 @@ fn enumerate_in(class_root: &Path) -> Result<Vec<HidDeviceInfo>> {
                 output_len: caps.output_len,
                 input_reports: caps.input_reports,
                 output_reports: caps.output_reports,
+                feature_reports: caps.feature_reports,
                 path: encode_path(&canonical_str, (i + 1) as u32),
                 product: product.clone(),
             });
@@ -400,44 +401,76 @@ pub fn enumerate_candidates_in(
         };
         let desc_patched = crate::fringe_hid::apply_descriptor_quirks(uevent.vid, uevent.pid, &desc_bytes);
         let parsed_caps = hid_descriptor::parse(&desc_patched);
-        let best_cap = parsed_caps
-            .iter()
-            .max_by_key(|c| (
-                c.usage_page == 0xFF60 || c.usage_page == 0x59,
-                c.usage_page >= 0xFF00 || matches!(c.usage_page, 0x0E | 0x0F),
-                c.feature_len,
-                c.output_len,
-            ));
-        let (usage_page, usage, input_len, output_len, feature_len) = match best_cap {
-            Some(c) => (c.usage_page, c.usage, c.input_len, c.output_len, c.feature_len),
-            None => (0, 0, 0, 0, 0),
+        let report_map = std::sync::Arc::new(CompiledReportMap::from_descriptor(&desc_patched));
+        let kind = if uevent.bus == HidBusType::Usb
+            && crate::ble_hid::is_known_wireless_dongle(uevent.vid, uevent.pid)
+        {
+            crate::ble_hid::TransportLinkKind::ProprietaryDongle
+        } else {
+            uevent.bus.to_transport_kind()
         };
-        let report_map = CompiledReportMap::from_descriptor(&desc_patched);
+        let os_unit_key = if uevent.bus == HidBusType::Usb {
+            crate::transport::path_instance(&canonical_str)
+        } else {
+            canonical_str.clone()
+        };
 
-        out.push(CandidateEndpoint {
-            link: TransportLink {
-                kind: if uevent.bus == HidBusType::Usb && crate::ble_hid::is_known_wireless_dongle(uevent.vid, uevent.pid) { crate::ble_hid::TransportLinkKind::ProprietaryDongle } else { uevent.bus.to_transport_kind() },
-                os_unit_key: if uevent.bus == HidBusType::Usb {
-                crate::transport::path_instance(&canonical_str)
-            } else {
-                canonical_str
-            },
-                vid: uevent.vid,
-                pid: uevent.pid,
-                serial,
-                bt_mac,
-                pnp_id: None,
-                os_battery,
-            },
-            name,
-            report_map: Some(std::sync::Arc::new(report_map)),
-            hid_meta: None,
-            usage_page,
-            usage,
-            input_len,
-            output_len,
-            feature_len,
-        });
+        if parsed_caps.is_empty() {
+            out.push(CandidateEndpoint {
+                link: TransportLink {
+                    kind,
+                    os_unit_key,
+                    vid: uevent.vid,
+                    pid: uevent.pid,
+                    serial,
+                    bt_mac,
+                    pnp_id: None,
+                    os_battery,
+                },
+                device_path: Some(encode_path(&canonical_str, 1)),
+                name,
+                report_map: Some(report_map),
+                hid_meta: None,
+                usage_page: 0,
+                usage: 0,
+                input_len: 0,
+                output_len: 0,
+                feature_len: 0,
+                feature_reports: BTreeMap::new(),
+                output_reports: BTreeMap::new(),
+            });
+            continue;
+        }
+
+        // Emit one CandidateEndpoint per top-level Application collection (mirroring
+        // `hidraw::enumerate_in` and Windows `enumerate_candidates`), so sibling TLCs
+        // inside one `/dev/hidrawN` interface (such as ASUS 0xFF31 0x5A/0x5D/0x5E) never
+        // shadow each other before `UniversalDeviceRouter` ranks them.
+        for (i, caps) in parsed_caps.into_iter().enumerate() {
+            out.push(CandidateEndpoint {
+                link: TransportLink {
+                    kind,
+                    os_unit_key: os_unit_key.clone(),
+                    vid: uevent.vid,
+                    pid: uevent.pid,
+                    serial: serial.clone(),
+                    bt_mac: bt_mac.clone(),
+                    pnp_id: None,
+                    os_battery,
+                },
+                device_path: Some(encode_path(&canonical_str, (i + 1) as u32)),
+                name: name.clone(),
+                report_map: Some(std::sync::Arc::clone(&report_map)),
+                hid_meta: None,
+                usage_page: caps.usage_page,
+                usage: caps.usage,
+                input_len: caps.input_len,
+                output_len: caps.output_len,
+                feature_len: caps.feature_len,
+                feature_reports: caps.feature_reports,
+                output_reports: caps.output_reports,
+            });
+        }
     }
     Ok(out)
 }
@@ -1270,6 +1303,52 @@ mod tests {
             assert_eq!(id1.len(), 3);
             assert!(id1.iter().all(|f| !f.relative));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn enumerate_candidates_emits_all_tlcs_for_multi_collection_hidraw() -> Result<()> {
+        let base = std::env::temp_dir().join(format!("neuron_hidraw_multitlc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let hidraw_root = base.join("hidraw");
+        let ps_root = base.join("power_supply");
+        std::fs::create_dir_all(hidraw_root.join("hidraw0/device"))?;
+        std::fs::create_dir_all(&ps_root)?;
+        std::fs::write(
+            hidraw_root.join("hidraw0/device/uevent"),
+            "HID_ID=0003:00000B05:00001866\nHID_NAME=ASUSTek N-KEY Device\nHID_UNIQ=ASUS-G14\n",
+        )?;
+        // Verbatim ASUS Zephyrus G14 0B05:1866 IF2 descriptor (4 TLCs: 0x5A, 0x02, 0x5D, 0x5E).
+        let desc: &[u8] = &[
+            0x06, 0x31, 0xFF, 0x09, 0x76, 0xA1, 0x01, 0x85, 0x5A, 0x19, 0x00, 0x2A, 0xFF, 0x00, 0x15, 0x00,
+            0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x05, 0x81, 0x00, 0x19, 0x00, 0x2A, 0xFF, 0x00, 0x15, 0x00,
+            0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x3F, 0xB1, 0x00, 0xC0, 0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01,
+            0x85, 0x02, 0x19, 0x00, 0x2A, 0x3C, 0x02, 0x15, 0x00, 0x26, 0x3C, 0x02, 0x75, 0x10, 0x95, 0x02,
+            0x81, 0x00, 0xC0, 0x06, 0x31, 0xFF, 0x09, 0x79, 0xA1, 0x01, 0x85, 0x5D, 0x19, 0x00, 0x2A, 0xFF,
+            0x00, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x1F, 0x81, 0x00, 0x19, 0x00, 0x2A, 0xFF,
+            0x00, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x3F, 0x91, 0x00, 0x19, 0x00, 0x2A, 0xFF,
+            0x00, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x3F, 0xB1, 0x00, 0xC0, 0x06, 0x31, 0xFF,
+            0x09, 0x80, 0xA1, 0x01, 0x85, 0x5E, 0x19, 0x00, 0x2A, 0xFF, 0x00, 0x15, 0x00, 0x26, 0xFF, 0x00,
+            0x75, 0x08, 0x95, 0x05, 0x81, 0x00, 0x19, 0x00, 0x2A, 0xFF, 0x00, 0x15, 0x00, 0x26, 0xFF, 0x00,
+            0x75, 0x08, 0x95, 0x3F, 0xB1, 0x00, 0xC0,
+        ];
+        std::fs::write(hidraw_root.join("hidraw0/device/report_descriptor"), desc)?;
+
+        let candidates = enumerate_candidates_in(&hidraw_root, &ps_root)?;
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(candidates.len(), 4, "all 4 TLCs must surface without collapsing");
+        let aura = candidates
+            .iter()
+            .find(|c| c.usage_page == 0xFF31 && c.usage == 0x0079)
+            .expect("0x0079 Aura TLC present");
+        assert!(aura.supports_feature_report(0x5D, 64));
+        assert!(aura
+            .device_path
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().to_string_lossy().ends_with("#col03")));
+        let routed = crate::router::UniversalDeviceRouter::route(&candidates, |_, _| None);
+        assert_eq!(routed.len(), 1);
+        assert!(routed[0].hints.contains(&crate::router::DescriptorProbeHint::OemRgb));
         Ok(())
     }
 }

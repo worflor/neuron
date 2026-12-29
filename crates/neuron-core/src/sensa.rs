@@ -453,7 +453,7 @@ where
 /// Match an enumerated HID collection for the Kraken V4 Pro wideband haptics pipe.
 #[must_use]
 pub fn match_kraken_link(info: &crate::transport::HidDeviceInfo) -> Option<KrakenLink> {
-    if info.vid != RAZER_VID || usize::from(info.output_len) < KRAKEN_REPORT_LEN {
+    if info.vid != RAZER_VID || !info.supports_output_report(0x02, KRAKEN_REPORT_LEN as u16) {
         return None;
     }
     let iface = info.interface();
@@ -532,9 +532,7 @@ fn write_kraken_report(
     })
 }
 
-/// Invalidate cached Kraken V4 Pro targets and drop open handles after a HID topology change.
-pub fn hid_topology_changed() {
-    KRAKEN_DEVICE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+fn invalidate_handles(disable_active: bool) {
     *KRAKEN_TARGETS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -544,8 +542,26 @@ pub fn hid_topology_changed() {
         .as_mut()
         .map(|m| m.drain().map(|(_, (_, h))| h).collect())
         .unwrap_or_default();
-    drop(drained);
+    if disable_active {
+        // On sleep/resume the headset may still be attached and active; silence it before bumping
+        // the epoch so stale handles are then invalidated cleanly.
+        drop(drained);
+        KRAKEN_DEVICE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    } else {
+        KRAKEN_DEVICE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        drop(drained);
+    }
     KRAKEN_TX.with(|cell| cell.borrow_mut().clear());
+}
+
+/// Invalidate cached Kraken V4 Pro targets and drop open handles after a HID topology change.
+pub fn hid_topology_changed() {
+    invalidate_handles(false);
+}
+
+/// Silence any active Kraken V4 Pro handle before resetting cached handles on suspend/resume.
+pub fn suspend_resume_reset() {
+    invalidate_handles(true);
 }
 
 fn kraken_targets() -> Vec<KrakenTargetEntry> {
@@ -1058,6 +1074,7 @@ mod tests {
             output_len,
             input_reports: std::collections::BTreeMap::new(),
             output_reports: std::collections::BTreeMap::new(),
+            feature_reports: std::collections::BTreeMap::new(),
             path: crate::transport::DevicePath::from_str_for_tests(path),
             product: String::new(),
         };
@@ -1084,5 +1101,14 @@ mod tests {
             None,
             "consumer page without interface must not match"
         );
+        let mut wrong_rid = mk(0x1532, 0x0568, 0xFF00, 64, r"\\?\hid#vid_1532&pid_0568&mi_04#a#{g}");
+        wrong_rid.output_reports.insert(0x01, 64);
+        assert_eq!(
+            match_kraken_link(&wrong_rid),
+            None,
+            "interface 4 collection declaring only Report ID 0x01 must not match Report ID 0x02"
+        );
+        wrong_rid.output_reports.insert(0x02, 64);
+        assert_eq!(match_kraken_link(&wrong_rid), Some(KrakenLink::WirelessHub));
     }
 }

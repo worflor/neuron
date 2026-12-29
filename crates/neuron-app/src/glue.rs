@@ -13536,7 +13536,7 @@ pub fn refresh_host_status(app: &AppWindow) {
     st.set_host_haptics_available(haptics_available);
     st.set_host_haptics_active(s.wyvrn.haptic_active);
     st.set_host_haptics_line(haptic_parts.join(" · ").into());
-    st.set_pad_haptics_connected(haptics_available);
+    st.set_pad_haptics_connected(!s.wyvrn.gamepad_sinks.is_empty());
 
     let owner_rows: Vec<SurfaceOwnerRow> = s
         .surface_owners

@@ -102,6 +102,8 @@ pub struct HidDeviceInfo {
     pub input_reports: BTreeMap<u8, u16>,
     /// Declared output report byte lengths keyed by Report ID (empty when synthetic/unknown).
     pub output_reports: BTreeMap<u8, u16>,
+    /// Declared feature report byte lengths keyed by Report ID (empty when synthetic/unknown).
+    pub feature_reports: BTreeMap<u8, u16>,
     pub path: DevicePath, // platform-opaque handle key
     /// The device's own USB product string (e.g. "Razer Naga V2 Pro"), empty when the
     /// OS/device doesn't offer one. Used to give auto-synthesized device defs an honest
@@ -121,6 +123,34 @@ impl HidDeviceInfo {
     #[must_use]
     pub fn interface(&self) -> Option<u8> {
         path_interface(&self.path.0.to_string_lossy())
+    }
+
+    /// Whether this collection declares feature report `report_id` of at least `min_len` bytes.
+    /// Falls back to `feature_len >= min_len` when `feature_reports` is empty (synthetic tests).
+    #[must_use]
+    pub fn supports_feature_report(&self, report_id: u8, min_len: u16) -> bool {
+        if self.feature_reports.is_empty() {
+            self.feature_len >= min_len
+        } else {
+            self.feature_reports
+                .get(&report_id)
+                .copied()
+                .is_some_and(|len| len >= min_len)
+        }
+    }
+
+    /// Whether this collection declares output report `report_id` of at least `min_len` bytes.
+    /// Falls back to `output_len >= min_len` when `output_reports` is empty (synthetic tests).
+    #[must_use]
+    pub fn supports_output_report(&self, report_id: u8, min_len: u16) -> bool {
+        if self.output_reports.is_empty() {
+            self.output_len >= min_len
+        } else {
+            self.output_reports
+                .get(&report_id)
+                .copied()
+                .is_some_and(|len| len >= min_len)
+        }
     }
 }
 

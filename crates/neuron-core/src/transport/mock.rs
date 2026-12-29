@@ -121,6 +121,7 @@ impl MockDevice {
             output_len: 0,
             input_reports: std::collections::BTreeMap::new(),
             output_reports: std::collections::BTreeMap::new(),
+            feature_reports: std::collections::BTreeMap::new(),
             path: DevicePath::from_str_for_tests(&format!(
                 "\\\\?\\hid#vid_1532&pid_{pid:04x}&mi_02#phantom"
             )),
@@ -411,6 +412,7 @@ impl Backend for MockBackend {
                 output_len: d.info.output_len,
                 input_reports: d.info.input_reports.clone(),
                 output_reports: d.info.output_reports.clone(),
+                feature_reports: d.info.feature_reports.clone(),
                 path: d.info.path.clone(),
                 product: d.info.product.clone(),
             })

@@ -701,14 +701,16 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
     {
         hints.push(DescriptorProbeHint::Ch57xMacroPad);
     }
-    if crate::oem_rgb::classify_oem_rgb_descriptor(
+    if crate::oem_rgb::match_oem_rgb_shape(
         vid,
         pid,
         candidate.usage_page,
-        usize::from(candidate.feature_len),
+        candidate.usage,
+        candidate.feature_len,
+        |id, min_len| candidate.supports_feature_report(id, min_len),
+        |id, min_len| candidate.supports_output_report(id, min_len),
     )
     .is_some()
-        && candidate.usage_page >= 0xFF00
         && !hints.contains(&DescriptorProbeHint::OemRgb)
     {
         hints.push(DescriptorProbeHint::OemRgb);
@@ -778,7 +780,11 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
 
     if vid == crate::argb_ecosystem::VID_ASUS
         && candidate.usage_page >= 0xFF00
-        && (candidate.output_len >= 64 || candidate.input_len >= 64)
+        && candidate.usage_page != 0xFF31
+        && ((candidate.output_len >= 64
+            && (candidate.supports_output_report(0x03, 64)
+                || candidate.supports_output_report(0x00, 64)))
+            || (candidate.output_len == 0 && candidate.input_len >= 64))
         && !hints.contains(&DescriptorProbeHint::OemRgb)
         && !hints.contains(&DescriptorProbeHint::AsusRogWireless)
     {
@@ -1396,6 +1402,9 @@ pub fn redact_identifier_sha256(prefix: &str, value: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct CandidateEndpoint {
     pub link: TransportLink,
+    /// Exact OS HID path for this specific top-level collection (distinct across sibling TLCs
+    /// even when `link.os_unit_key` is a shared Windows ContainerId or Linux `path_instance`).
+    pub device_path: Option<crate::transport::DevicePath>,
     pub name: Option<String>,
     pub report_map: Option<std::sync::Arc<CompiledReportMap>>,
     /// Normalized Windows `HidP_*` preparsed metadata (no raw bit offsets; zero kernel driver).
@@ -1405,6 +1414,90 @@ pub struct CandidateEndpoint {
     pub input_len: u16,
     pub output_len: u16,
     pub feature_len: u16,
+    /// Per-Report-ID Feature report lengths (wire bytes, Report ID included) when known.
+    pub feature_reports: BTreeMap<u8, u16>,
+    /// Per-Report-ID Output report lengths (wire bytes, Report ID included) when known.
+    pub output_reports: BTreeMap<u8, u16>,
+}
+
+impl CandidateEndpoint {
+    /// True if this collection declares a Feature report for `report_id` of at least `min_len`
+    /// wire bytes. Falls back to `feature_len >= min_len` only when no per-ID descriptor map
+    /// (`feature_reports`, `report_map`, or `hid_meta`) is available.
+    #[must_use]
+    pub fn supports_feature_report(&self, report_id: u8, min_len: u16) -> bool {
+        if !self.feature_reports.is_empty() {
+            return self.feature_reports.get(&report_id).copied().unwrap_or(0) >= min_len;
+        }
+        if let Some(map) = self.report_map.as_deref() {
+            if let Some(pipe) = map
+                .vendor_pipes
+                .iter()
+                .find(|p| p.report_id == report_id && p.feature_bytes > 0)
+            {
+                let wire = pipe.feature_bytes.saturating_add(1);
+                return wire >= min_len;
+            }
+            let has_any_feature = map
+                .fields
+                .keys()
+                .any(|(k, _)| *k == ReportKind::Feature);
+            if has_any_feature {
+                return map.fields.contains_key(&(ReportKind::Feature, report_id))
+                    && self.feature_len >= min_len;
+            }
+        }
+        if let Some(meta) = self.hid_meta.as_deref() {
+            let has_any_feature = meta.fields.iter().any(|f| f.kind == MetaReportKind::Feature);
+            if has_any_feature {
+                return meta
+                    .fields
+                    .iter()
+                    .any(|f| f.kind == MetaReportKind::Feature && f.report_id == report_id)
+                    && self.feature_len >= min_len;
+            }
+        }
+        self.feature_len >= min_len
+    }
+
+    /// True if this collection declares an Output report for `report_id` of at least `min_len`
+    /// wire bytes. Falls back to `output_len >= min_len` only when no per-ID descriptor map
+    /// (`output_reports`, `report_map`, or `hid_meta`) is available.
+    #[must_use]
+    pub fn supports_output_report(&self, report_id: u8, min_len: u16) -> bool {
+        if !self.output_reports.is_empty() {
+            return self.output_reports.get(&report_id).copied().unwrap_or(0) >= min_len;
+        }
+        if let Some(map) = self.report_map.as_deref() {
+            if let Some(pipe) = map
+                .vendor_pipes
+                .iter()
+                .find(|p| p.report_id == report_id && p.output_bytes > 0)
+            {
+                let wire = pipe.output_bytes.saturating_add(1);
+                return wire >= min_len;
+            }
+            let has_any_output = map
+                .fields
+                .keys()
+                .any(|(k, _)| *k == ReportKind::Output);
+            if has_any_output {
+                return map.fields.contains_key(&(ReportKind::Output, report_id))
+                    && self.output_len >= min_len;
+            }
+        }
+        if let Some(meta) = self.hid_meta.as_deref() {
+            let has_any_output = meta.fields.iter().any(|f| f.kind == MetaReportKind::Output);
+            if has_any_output {
+                return meta
+                    .fields
+                    .iter()
+                    .any(|f| f.kind == MetaReportKind::Output && f.report_id == report_id)
+                    && self.output_len >= min_len;
+            }
+        }
+        self.output_len >= min_len
+    }
 }
 
 /// One deduplicated, probed physical peripheral owned by the universal spine.
@@ -1469,6 +1562,7 @@ type CandidateRank<'a> = (
     u16,
     u16,
     std::cmp::Reverse<&'a str>,
+    std::cmp::Reverse<Option<&'a std::ffi::OsStr>>,
 );
 
 type EndpointGroupKey = (u8, u16, String);
@@ -1489,6 +1583,7 @@ fn rank_with_hints<'a>(c: &'a CandidateEndpoint, hints: &[DescriptorProbeHint]) 
         c.usage_page,
         c.usage,
         std::cmp::Reverse(c.link.os_unit_key.as_str()),
+        std::cmp::Reverse(c.device_path.as_ref().map(|p| p.as_os_str())),
     )
 }
 
@@ -1594,15 +1689,68 @@ impl<'a> GroupIndex<'a> {
             .collect()
     }
 
-    fn sibling_indices_for(&self, group_key: &EndpointGroupKey) -> Vec<usize> {
+    fn ranked_members(&self, group_key: &EndpointGroupKey) -> Vec<usize> {
         let Some(g) = self.groups.get(group_key) else {
             return Vec::new();
         };
+        let mut idxs = g.members.clone();
+        idxs.sort_by(|&a, &b| {
+            let ra = rank_with_hints(self.permitted[a], &self.hints_by_idx[a]);
+            let rb = rank_with_hints(self.permitted[b], &self.hints_by_idx[b]);
+            rb.cmp(&ra)
+        });
+        idxs
+    }
+
+    /// Try opening the primary backend in descending rank order across `group_key`'s candidates
+    /// that carry a specialized (non-`GenericHid`) hint, plus `best_idx`. Prevents a failed or
+    /// locked sibling collection from degrading a multi-collection device to `hid-generic` when
+    /// another ranked sibling opens cleanly.
+    fn open_group_primary<F>(
+        &self,
+        group_key: &EndpointGroupKey,
+        open_backend: &F,
+    ) -> (Option<usize>, Vec<DescriptorProbeHint>, Box<dyn CapabilityBackend>)
+    where
+        F: Fn(&CandidateEndpoint, &[DescriptorProbeHint]) -> Option<Box<dyn CapabilityBackend>>,
+    {
+        let Some(g) = self.groups.get(group_key) else {
+            let hints = vec![DescriptorProbeHint::GenericHid];
+            let backend = generic_backend(None, &hints);
+            return (None, hints, backend);
+        };
+        let ranked = self.ranked_members(group_key);
+        for &idx in &ranked {
+            let hints = &self.hints_by_idx[idx];
+            let has_specialized = hints.iter().any(|h| *h != DescriptorProbeHint::GenericHid);
+            if idx != g.best_idx && !has_specialized {
+                continue;
+            }
+            if let Some(backend) = open_backend(self.permitted[idx], hints) {
+                return (Some(idx), hints.clone(), backend);
+            }
+        }
+        let best_idx = g.best_idx;
+        let best_candidate = Some(self.permitted[best_idx]);
+        let best_hints = self.hints_by_idx[best_idx].clone();
+        let backend = generic_backend(best_candidate, &best_hints);
+        (Some(best_idx), best_hints, backend)
+    }
+
+    fn sibling_indices_for(
+        &self,
+        group_key: &EndpointGroupKey,
+        exclude_idx: Option<usize>,
+    ) -> Vec<usize> {
+        let Some(g) = self.groups.get(group_key) else {
+            return Vec::new();
+        };
+        let primary_idx = exclude_idx.unwrap_or(g.best_idx);
         let mut sibling_idxs: Vec<usize> = g
             .members
             .iter()
             .copied()
-            .filter(|&idx| idx != g.best_idx)
+            .filter(|&idx| idx != primary_idx)
             .filter(|&idx| {
                 let c = self.permitted[idx];
                 c.usage_page >= 0xFF00
@@ -1621,12 +1769,14 @@ impl<'a> GroupIndex<'a> {
                 ca.usage_page,
                 ca.usage,
                 ca.link.os_unit_key.as_str(),
+                ca.device_path.as_ref().map(|p| p.as_os_str()),
             )
                 .cmp(&(
                     std::cmp::Reverse(hb),
                     cb.usage_page,
                     cb.usage,
                     cb.link.os_unit_key.as_str(),
+                    cb.device_path.as_ref().map(|p| p.as_os_str()),
                 ))
         });
         sibling_idxs
@@ -1682,16 +1832,11 @@ impl UniversalDeviceRouter {
         let mut out = Vec::with_capacity(resolved.len());
         for unit in resolved {
             let group_key = endpoint_group_key(&unit.active_link);
-            let active_idx = index.groups.get(&group_key).map(|g| g.best_idx);
+            let (active_idx, hints, raw_backend) =
+                index.open_group_primary(&group_key, &open_backend);
             let active_candidate = active_idx.map(|i| index.permitted[i]);
-            let hints = active_idx
-                .map(|i| index.hints_by_idx[i].clone())
-                .unwrap_or_else(|| vec![DescriptorProbeHint::GenericHid]);
             let schema_source = schema_source_for(active_candidate);
-            let raw_backend = active_candidate
-                .and_then(|c| open_backend(c, &hints))
-                .unwrap_or_else(|| generic_backend(active_candidate, &hints));
-            let sibling_idxs = index.sibling_indices_for(&group_key);
+            let sibling_idxs = index.sibling_indices_for(&group_key, active_idx);
             let auxiliary_backends = collect_auxiliary_backends_indexed(
                 raw_backend.dialect(),
                 hints.first().copied(),
@@ -1941,20 +2086,21 @@ impl UniversalDeviceRouter {
                             }
                         }
                         DescriptorProbeHint::OemRgb => {
-                            if candidate.output_len > 0 || candidate.feature_len > 0 {
-                                if let Some(family) = crate::oem_rgb::classify_oem_rgb_descriptor(
+                            if let Some(family) = crate::oem_rgb::match_oem_rgb_shape(
+                                candidate.link.vid,
+                                candidate.link.pid,
+                                candidate.usage_page,
+                                candidate.usage,
+                                candidate.feature_len,
+                                |id, min_len| candidate.supports_feature_report(id, min_len),
+                                |id, min_len| candidate.supports_output_report(id, min_len),
+                            ) {
+                                return Some(Box::new(crate::oem_rgb::OemKeyboardRgbBackend::new(
+                                    candidate.name.clone(),
                                     candidate.link.vid,
-                                    candidate.link.pid,
-                                    candidate.usage_page,
-                                    usize::from(candidate.feature_len),
-                                ) {
-                                    return Some(Box::new(crate::oem_rgb::OemKeyboardRgbBackend::new(
-                                        candidate.name.clone(),
-                                        candidate.link.vid,
-                                        family,
-                                        transport,
-                                    )));
-                                }
+                                    family,
+                                    transport,
+                                )));
                             }
                         }
                         DescriptorProbeHint::DeskAudio => {
@@ -2494,6 +2640,8 @@ pub struct SessionDiff {
 struct SessionEntry {
     unit: ResolvedUnit,
     hints: Vec<DescriptorProbeHint>,
+    best_hints: Vec<DescriptorProbeHint>,
+    active_device_path: Option<crate::transport::DevicePath>,
     raw_backend: Box<dyn CapabilityBackend>,
     sibling_endpoints: Vec<CandidateEndpoint>,
     auxiliary_backends: Vec<Box<dyn CapabilityBackend>>,
@@ -2566,20 +2714,32 @@ impl UniversalSession {
         // 2. Add new units or reconcile/promote existing units
         for (key, unit) in resolved {
             let group_key = endpoint_group_key(&unit.active_link);
-            let active_idx = index.groups.get(&group_key).map(|g| g.best_idx);
-            let active_candidate = active_idx.map(|i| index.permitted[i]);
-            let sibling_idxs = index.sibling_indices_for(&group_key);
+            let best_idx = index.groups.get(&group_key).map(|g| g.best_idx);
+            let best_hints_slice = best_idx
+                .map_or(FALLBACK_GENERIC_HINTS, |i| index.hints_by_idx[i].as_slice());
 
             if let Some(existing) = self.entries.get_mut(&key) {
-                let hints_slice = active_idx
-                    .map_or(FALLBACK_GENERIC_HINTS, |i| index.hints_by_idx[i].as_slice());
                 let same_active = existing.unit.active_link.kind == unit.active_link.kind
                     && existing.unit.active_link.os_unit_key == unit.active_link.os_unit_key;
-                if same_active && existing.hints.as_slice() == hints_slice {
+                if same_active && existing.best_hints.as_slice() == best_hints_slice {
+                    let current_primary_idx = existing
+                        .active_device_path
+                        .as_ref()
+                        .and_then(|p| {
+                            index.groups.get(&group_key).and_then(|g| {
+                                g.members
+                                    .iter()
+                                    .copied()
+                                    .find(|&idx| index.permitted[idx].device_path.as_ref() == Some(p))
+                            })
+                        })
+                        .or(best_idx);
+                    let sibling_idxs = index.sibling_indices_for(&group_key, current_primary_idx);
                     let siblings_changed = existing.sibling_endpoints.len() != sibling_idxs.len()
                         || existing.sibling_endpoints.iter().zip(&sibling_idxs).any(|(a, &idx)| {
                             let b = index.permitted[idx];
                             a.link.os_unit_key != b.link.os_unit_key
+                                || a.device_path != b.device_path
                                 || a.usage_page != b.usage_page
                                 || a.usage != b.usage
                                 || a.input_len != b.input_len
@@ -2599,7 +2759,6 @@ impl UniversalSession {
                     }
                     continue;
                 }
-                let hints = hints_slice.to_vec();
                 if !same_active {
                     diff.promoted.push(PromotedDevice {
                         canonical_key: key.clone(),
@@ -2609,9 +2768,9 @@ impl UniversalSession {
                         active_os_unit_key: unit.active_link.os_unit_key.clone(),
                     });
                 }
-                let raw_backend = active_candidate
-                    .and_then(|c| open_backend(c, &hints))
-                    .unwrap_or_else(|| generic_backend(active_candidate, &hints));
+                let (opened_idx, hints, raw_backend) =
+                    index.open_group_primary(&group_key, &open_backend);
+                let sibling_idxs = index.sibling_indices_for(&group_key, opened_idx);
                 let auxiliary_backends = collect_auxiliary_backends_indexed(
                     raw_backend.dialect(),
                     hints.first().copied(),
@@ -2621,16 +2780,16 @@ impl UniversalSession {
                 );
                 existing.unit = unit;
                 existing.hints = hints;
+                existing.best_hints = best_hints_slice.to_vec();
+                existing.active_device_path =
+                    opened_idx.and_then(|i| index.permitted[i].device_path.clone());
                 existing.raw_backend = raw_backend;
                 existing.sibling_endpoints = index.siblings_for_indices(&sibling_idxs);
                 existing.auxiliary_backends = auxiliary_backends;
             } else {
-                let hints = active_idx
-                    .map(|i| index.hints_by_idx[i].clone())
-                    .unwrap_or_else(|| vec![DescriptorProbeHint::GenericHid]);
-                let raw_backend = active_candidate
-                    .and_then(|c| open_backend(c, &hints))
-                    .unwrap_or_else(|| generic_backend(active_candidate, &hints));
+                let (opened_idx, hints, raw_backend) =
+                    index.open_group_primary(&group_key, &open_backend);
+                let sibling_idxs = index.sibling_indices_for(&group_key, opened_idx);
                 let auxiliary_backends = collect_auxiliary_backends_indexed(
                     raw_backend.dialect(),
                     hints.first().copied(),
@@ -2644,6 +2803,9 @@ impl UniversalSession {
                     SessionEntry {
                         unit,
                         hints,
+                        best_hints: best_hints_slice.to_vec(),
+                        active_device_path: opened_idx
+                            .and_then(|i| index.permitted[i].device_path.clone()),
                         raw_backend,
                         sibling_endpoints,
                         auxiliary_backends,
@@ -2750,14 +2912,17 @@ mod tests {
                 pnp_id: None,
                 os_battery: None,
             },
-        name: Some("Razer Audio".into()),
-        report_map: None,
-        hid_meta: None,
-        usage_page,
-        usage,
-        input_len: 0,
-        output_len: 0,
-        feature_len,
+            name: Some("Razer Audio".into()),
+            device_path: None,
+            report_map: None,
+            hid_meta: None,
+            usage_page,
+            usage,
+            input_len: 0,
+            output_len: 0,
+            feature_len,
+            feature_reports: BTreeMap::new(),
+            output_reports: BTreeMap::new(),
     }
 }
 

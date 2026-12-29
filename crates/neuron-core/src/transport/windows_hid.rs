@@ -31,7 +31,7 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid,
     HidD_GetPreparsedData, HidD_GetProductString, HidD_GetSerialNumberString, HidD_SetFeature,
-    HidP_GetButtonCaps, HidP_GetCaps, HidP_GetValueCaps, HidP_Input, HidP_Output,
+    HidP_Feature, HidP_GetButtonCaps, HidP_GetCaps, HidP_GetValueCaps, HidP_Input, HidP_Output,
     HIDD_ATTRIBUTES, HIDP_BUTTON_CAPS, HIDP_CAPS, HIDP_VALUE_CAPS,
 };
 use windows_sys::Win32::Devices::Properties::{
@@ -198,12 +198,16 @@ unsafe fn wide_from_ptr(p: *const u16, max_units: usize) -> Vec<u16> {
     v
 }
 
-unsafe fn collect_report_ids(pp: isize, caps: &HIDP_CAPS) -> (BTreeMap<u8, u16>, BTreeMap<u8, u16>) {
+type ReportIdMaps = (BTreeMap<u8, u16>, BTreeMap<u8, u16>, BTreeMap<u8, u16>);
+
+unsafe fn collect_report_ids(pp: isize, caps: &HIDP_CAPS) -> ReportIdMaps {
     let mut input_reports = BTreeMap::new();
     let mut output_reports = BTreeMap::new();
+    let mut feature_reports = BTreeMap::new();
     for (report_type, button_count, value_count, byte_len, dest) in [
         (HidP_Input, caps.NumberInputButtonCaps, caps.NumberInputValueCaps, caps.InputReportByteLength, &mut input_reports),
         (HidP_Output, caps.NumberOutputButtonCaps, caps.NumberOutputValueCaps, caps.OutputReportByteLength, &mut output_reports),
+        (HidP_Feature, caps.NumberFeatureButtonCaps, caps.NumberFeatureValueCaps, caps.FeatureReportByteLength, &mut feature_reports),
     ] {
         if byte_len == 0 {
             continue;
@@ -231,7 +235,7 @@ unsafe fn collect_report_ids(pp: isize, caps: &HIDP_CAPS) -> (BTreeMap<u8, u16>,
             }
         }
     }
-    (input_reports, output_reports)
+    (input_reports, output_reports, feature_reports)
 }
 
 struct QueriedHidDevice {
@@ -283,7 +287,7 @@ unsafe fn query_with_serial_meta_and_map(
                 } else {
                     String::new()
                 };
-                let (input_reports, output_reports) = collect_report_ids(pp, &caps);
+                let (input_reports, output_reports, feature_reports) = collect_report_ids(pp, &caps);
                 let serial = query_serial(h);
                 let (hid_meta, report_map) = if want_extras {
                     // Read kernel-cached preparsed HID caps/usages/collections (zero device I/O).
@@ -309,6 +313,7 @@ unsafe fn query_with_serial_meta_and_map(
                         output_len: caps.OutputReportByteLength,
                         input_reports,
                         output_reports,
+                        feature_reports,
                         // `path` is the NUL-terminated wide buffer from `wide_from_ptr`; store it as the
                         // opaque key (NUL stripped) — `WinHid::open` re-adds it via `to_wide_nul`.
                         path: DevicePath::from_wide(path),
@@ -484,7 +489,7 @@ impl WinHid {
                     output_len = usize::from(caps.OutputReportByteLength);
                     input_len = usize::from(caps.InputReportByteLength);
                     feature_len = usize::from(caps.FeatureReportByteLength);
-                    (input_reports, output_reports) = collect_report_ids(pp, &caps);
+                    (input_reports, output_reports, _) = collect_report_ids(pp, &caps);
                 }
                 HidD_FreePreparsedData(pp);
             }
@@ -1595,6 +1600,7 @@ pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
                     pnp_id: None,
                     os_battery: None,
                 },
+                device_path: Some(info.path),
                 name: (!info.product.is_empty()).then_some(info.product),
                 report_map: report_map.map(std::sync::Arc::new),
                 hid_meta: hid_meta.map(std::sync::Arc::new),
@@ -1603,6 +1609,8 @@ pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
                 input_len: info.input_len,
                 output_len: info.output_len,
                 feature_len: info.feature_len,
+                feature_reports: info.feature_reports,
+                output_reports: info.output_reports,
             });
         }
     }

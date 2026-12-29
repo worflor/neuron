@@ -2920,13 +2920,23 @@ pub fn heartbeat() {
     if shm_lifecycle.is_some()
         && crate::prefs::host_chroma()
         && (s.chroma_shm.is_none()
-            || s.chroma_shm.as_ref().is_some_and(|shm| shm.wyvrn.is_none()))
+            || s.chroma_shm.as_ref().is_some_and(|shm| {
+                shm.wyvrn.is_none() && shm.handle.wyvrn_event_head().is_none()
+            }))
         && now >= s.chroma_native_retry_at
     {
         s.chroma_native_retry_at = now + Duration::from_secs(5);
         if neuron_host::adapters::chroma_shm::server::seeded_sections_present() {
-            // Drop any older 14-slot server before re-creating with all 15 WYVRN sections mapped.
+            // Drop any older 14-slot server (releasing its arbiter claims) before mapping all 15 sections.
             if let Some(old) = s.chroma_shm.take() {
+                s.handle.release_owner(old.src);
+                if let Some(ref pump) = old.wyvrn {
+                    pump.stop.store(true, Ordering::Release);
+                }
+                let wyvrn_id = old.wyvrn_owner.load(Ordering::Acquire);
+                if wyvrn_id != 0 {
+                    s.handle.release_owner(SourceId(wyvrn_id));
+                }
                 drop(old);
             }
             let mut h = s.handle.clone();

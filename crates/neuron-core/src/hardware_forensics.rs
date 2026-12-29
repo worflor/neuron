@@ -186,7 +186,7 @@ pub fn classify_hid_collection(
         return Some(HardwareRgbMatch::LampArray);
     }
     // Tier 0b: Hidden I2C-HID ENE KB5130 (Acer Nitro 16S AI / V16S / Predator).
-    if fp.vid == 0x0CF2 && fp.pid == 0x5130 {
+    if fp.vid == 0x0CF2 && fp.pid == 0x5130 && fp.usage_page >= 0xFF00 {
         return Some(HardwareRgbMatch::AcerEneK5130I2c);
     }
     // Tier 0c: Razer Audio Mixer (`0x053E`, 64B) vs Razer Blade/Chroma 90-byte control collection.
@@ -198,7 +198,7 @@ pub fn classify_hid_collection(
     }
     // Tier 0d: ASUS ROG AniMe Matrix (`0x193B`), ROG Swift/Strix Monitors (`0xFF72`), & Aura N-Key (`0xFF31`).
     if fp.vid == 0x0B05 {
-        if fp.pid == 0x193B {
+        if fp.pid == 0x193B && fp.usage_page >= 0xFF00 {
             return Some(HardwareRgbMatch::AsusRogAnimeMatrix);
         }
         if fp.usage_page == 0xFF72
@@ -210,10 +210,12 @@ pub fn classify_hid_collection(
         {
             return Some(HardwareRgbMatch::AsusRogMonitor);
         }
-        if matches!(fp.pid, 0x18F3 | 0x1939 | 0x19AF | 0x1AA6 | 0x1BED) {
+        if matches!(fp.pid, 0x18F3 | 0x1939 | 0x19AF | 0x1AA6 | 0x1BED) && fp.usage_page >= 0xFF00 {
             return Some(HardwareRgbMatch::AsusAuraMotherboard);
         }
-        if fp.usage_page == 0xFF31 {
+        // On ASUS 0xFF31 controllers (verified 2026-12-29 on ROG Strix G10CE 0B05:1866),
+        // U=0x0076 is Report ID 0x5A and U=0x0080 is Report ID 0x5E; only U=0x0079 carries 0x5D Aura RGB.
+        if fp.usage_page == 0xFF31 && (fp.usage == 0 || fp.usage == 0x0079) {
             return Some(HardwareRgbMatch::AsusAuraNKey);
         }
     }
@@ -225,10 +227,10 @@ pub fn classify_hid_collection(
         if matches!(fp.pid, 0x8297 | 0x8950 | 0x5702 | 0x5711) && fp.usage_page == 0xFF89 {
             return Some(HardwareRgbMatch::GigabyteRgbFusion2Motherboard);
         }
-        if fp.pid == 0x8910 {
+        if fp.pid == 0x8910 && fp.usage_page >= 0xFF00 {
             return Some(HardwareRgbMatch::Ite8910Clevo);
         }
-        if matches!(fp.pid, 0x6004 | 0x6006 | 0x600B | 0xCE00) {
+        if matches!(fp.pid, 0x6004 | 0x6006 | 0x600B | 0xCE00) && fp.usage_page >= 0xFF00 {
             return Some(HardwareRgbMatch::TongfangIte8291);
         }
         if fp.usage_page == 0xFF89 {
@@ -242,8 +244,9 @@ pub fn classify_hid_collection(
         }
     }
     // Tier 0f: Dell AlienFX (`0x187C` / legacy `0x0424`) — monitors vs laptops/desktops.
-    if (fp.vid == 0x187C && matches!(fp.pid, 0x100B..=0x101D))
-        || (fp.vid == 0x0424 && matches!(fp.pid, 0x2741 | 0x2745 | 0x274A | 0x274B))
+    if fp.usage_page >= 0xFF00
+        && ((fp.vid == 0x187C && matches!(fp.pid, 0x100B..=0x101D))
+            || (fp.vid == 0x0424 && matches!(fp.pid, 0x2741 | 0x2745 | 0x274A | 0x274B)))
     {
         return Some(HardwareRgbMatch::AlienwareMonitor);
     }
@@ -254,30 +257,30 @@ pub fn classify_hid_collection(
         }
     }
     // Tier 0g: MSI SteelSeries per-key laptops.
-    if fp.vid == 0x1038 && matches!(fp.pid, 0x1122 | 0x113A | 0x113E) {
+    if fp.vid == 0x1038 && matches!(fp.pid, 0x1122 | 0x113A | 0x113E) && fp.usage_page >= 0xFF00 {
         return Some(HardwareRgbMatch::MsiSteelSeriesPerKey);
     }
     // Tier 0h: Global monitor, keyboard, and modular lid hardware.
-    if fp.vid == 0x043E && fp.pid == 0x9A8A {
+    if fp.vid == 0x043E && fp.pid == 0x9A8A && fp.usage_page >= 0xFF00 {
         return Some(HardwareRgbMatch::LgUltraGearSphere2);
     }
-    if fp.vid == 0x0853 && fp.pid == 0x013A {
+    if fp.vid == 0x0853 && fp.pid == 0x013A && fp.usage_page >= 0xFF00 {
         return Some(HardwareRgbMatch::TopreRealforceRgb);
     }
     if fp.vid == 0x0C45 && fp.pid == 0x80A2 && fp.usage_page == 0xFF68 {
         return Some(HardwareRgbMatch::SonixAlumix68);
     }
-    if fp.vid == 0x0416 && fp.pid == 0xC345 {
+    if fp.vid == 0x0416 && fp.pid == 0xC345 && fp.usage_page >= 0xFF00 {
         return Some(HardwareRgbMatch::NuvotonDarkProject);
     }
-    if fp.vid == 0x32AC && fp.pid == 0x0020 {
+    if fp.vid == 0x32AC && fp.pid == 0x0020 && fp.usage_page >= 0xFF00 {
         return Some(HardwareRgbMatch::Framework16LedMatrix);
     }
     // Wave 4 monitors, PC chassis ARGB hubs, and Canada/EU boutique hardware.
-    if fp.vid == 0x1462 && fp.pid == 0x3FA4 {
+    if fp.vid == 0x1462 && fp.pid == 0x3FA4 && fp.usage_page >= 0xFF00 {
         return Some(HardwareRgbMatch::MsiMysticLightMonitor);
     }
-    if fp.vid == 0x0CF2 && fp.pid == 0xB201 {
+    if fp.vid == 0x0CF2 && fp.pid == 0xB201 && fp.usage_page >= 0xFF00 {
         return Some(HardwareRgbMatch::PhilipsEvniaAmbiglow);
     }
     if fp.vid == 0x0CF2
@@ -286,16 +289,19 @@ pub fn classify_hid_collection(
     {
         return Some(HardwareRgbMatch::LianLiUniFanHub);
     }
-    if fp.vid == 0x1E71 && matches!(fp.pid, 0x2012 | 0x2021 | 0x3012) {
+    if fp.vid == 0x1E71 && matches!(fp.pid, 0x2012 | 0x2021 | 0x3012) && fp.usage_page >= 0xFF00 {
         return Some(HardwareRgbMatch::NzxtHue2Hub);
     }
-    if fp.vid == 0x1B1C && matches!(fp.pid, 0x0C1C | 0x0C2A | 0x0C32 | 0x0C3F) {
+    if fp.vid == 0x1B1C
+        && matches!(fp.pid, 0x0C1C | 0x0C2A | 0x0C32 | 0x0C3F)
+        && fp.usage_page >= 0xFF00
+    {
         return Some(HardwareRgbMatch::CorsairCommanderHub);
     }
-    if fp.vid == 0x0C70 && matches!(fp.pid, 0xF00D | 0xF010 | 0xF011) {
+    if fp.vid == 0x0C70 && matches!(fp.pid, 0xF00D | 0xF010 | 0xF011) && fp.usage_page >= 0xFF00 {
         return Some(HardwareRgbMatch::AquacomputerHub);
     }
-    if fp.vid == 0x3633 && fp.pid == 0x000D {
+    if fp.vid == 0x3633 && fp.pid == 0x000D && fp.usage_page >= 0xFF00 {
         return Some(HardwareRgbMatch::DeepCoolDigitalDisplay);
     }
     if fp.vid == 0x3297 && fp.usage_page == 0xFF60 && fp.usage == 0x0061 {
@@ -304,12 +310,13 @@ pub fn classify_hid_collection(
     if fp.vid == 0x31E3 && fp.usage_page == 0xFF55 {
         return Some(HardwareRgbMatch::WootingArmKeyboard);
     }
-    if (fp.vid == 0x1462 && matches!(fp.pid, 0x7B00..=0x7EFF))
-        || (fp.vid == 0x0DB0 && fp.pid == 0x0076)
+    if fp.usage_page >= 0xFF00
+        && ((fp.vid == 0x1462 && matches!(fp.pid, 0x7B00..=0x7EFF))
+            || (fp.vid == 0x0DB0 && fp.pid == 0x0076))
     {
         return Some(HardwareRgbMatch::MsiMysticLightMotherboard);
     }
-    if fp.vid == 0x26CE && matches!(fp.pid, 0x01A2 | 0x01A6) {
+    if fp.vid == 0x26CE && matches!(fp.pid, 0x01A2 | 0x01A6) && fp.usage_page >= 0xFF00 {
         return Some(HardwareRgbMatch::AsrockPolychromeMotherboard);
     }
     // Wave 6 power, telemetry, and studio/audio hardware.
@@ -318,23 +325,26 @@ pub fn classify_hid_collection(
             fp.pid,
             0x1C03..=0x1C0D | 0x1C1E | 0x1C1F | 0x1C23 | 0x1C27
         )
+        && fp.usage_page >= 0xFF00
     {
         return Some(HardwareRgbMatch::CorsairDigitalPsu);
     }
     if fp.usage_page == 0x0084 || fp.usage_page == 0x0085 {
         return Some(HardwareRgbMatch::HidUpsPowerDevice);
     }
-    if fp.vid == 0x2E3C && fp.pid == 0x5558 {
+    if fp.vid == 0x2E3C && fp.pid == 0x5558 && fp.usage_page >= 0xFF00 {
         return Some(HardwareRgbMatch::FnirsiFnb58Meter);
     }
     if fp.vid == 0x041E && matches!(fp.pid, 0x3247 | 0x3256) && fp.usage_page == 0xFF00 {
         return Some(HardwareRgbMatch::CreativeSoundBlasterX);
     }
     // Tier 0i: Gaming handhelds.
-    if fp.vid == 0x0DB0 && matches!(fp.pid, 0x1901..=0x1904) {
+    if fp.vid == 0x0DB0 && matches!(fp.pid, 0x1901..=0x1904) && fp.usage_page >= 0xFF00 {
         return Some(HardwareRgbMatch::MsiClawHandheld);
     }
-    if (fp.vid == 0x17EF && fp.pid == 0x61EB) || (fp.vid == 0x1A86 && fp.pid == 0xE310) {
+    if fp.usage_page >= 0xFF00
+        && ((fp.vid == 0x17EF && fp.pid == 0x61EB) || (fp.vid == 0x1A86 && fp.pid == 0xE310))
+    {
         return Some(HardwareRgbMatch::LenovoLegionGoHandheld);
     }
     // Generic SigmaMicro `1C4F:0002` — strictly DMI-gated to AYANEO chassis.
@@ -2321,6 +2331,24 @@ mod tests {
             classify_hid_collection(&topre, None),
             Some(HardwareRgbMatch::TopreRealforceRgb)
         );
+        // Generic Desktop / Consumer sibling collections on composite keyboards/handhelds
+        // must never false-positive as vendor RGB controllers.
+        let topre_kbd_sibling = HidCollectionFingerprint {
+            usage_page: 0x0001,
+            usage: 0x0006,
+            ..topre
+        };
+        assert_eq!(classify_hid_collection(&topre_kbd_sibling, None), None);
+        let legion_go_pad_sibling = HidCollectionFingerprint {
+            bus: HidBus::Usb,
+            vid: 0x17EF,
+            pid: 0x61EB,
+            usage_page: 0x0001,
+            usage: 0x0005,
+            feature_report_len: 0,
+            output_report_len: 64,
+        };
+        assert_eq!(classify_hid_collection(&legion_go_pad_sibling, None), None);
     }
 
     #[test]

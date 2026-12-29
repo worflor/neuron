@@ -383,7 +383,7 @@ fn schedule_resume_reassert() {
         || RESUME_PENDING.store(false, Ordering::Release),
         || {
             std::thread::sleep(Duration::from_millis(1500));
-            neuron::sensa::hid_topology_changed();
+            neuron::sensa::suspend_resume_reset();
             neuron::hid_haptics::hid_topology_changed();
             notify_hotplug();
             if let Some(_mutation) = begin_device_mutation() {
@@ -2563,6 +2563,7 @@ mod tests {
             output_len: 0,
             input_reports: std::collections::BTreeMap::new(),
             output_reports: std::collections::BTreeMap::new(),
+            feature_reports: std::collections::BTreeMap::new(),
             path: neuron::transport::DevicePath::from_str_for_tests("test-pipe"),
             product: "Razer Seiren V3 Mini".into(),
         };

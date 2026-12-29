@@ -124,7 +124,7 @@ component ConnStatus inherits HorizontalLayout {
     in property <string> text;
     spacing: 6px;
     VerticalLayout { alignment: center; horizontal-stretch: 0; ConnLamp { lit: root.lit; } }
-    Mono { text: root.text; color: Theme.text-faint; overflow: elide; }
+    Mono { text: root.text; color: Theme.text-faint; overflow: elide; min-width: 0px; }
 }
 
 // The quiet inline disclosure for a status line's detail rows — a WORD beside the readout, not a

@@ -687,6 +687,7 @@ mod tests {
             output_len: 0,
             input_reports: std::collections::BTreeMap::new(),
             output_reports: std::collections::BTreeMap::new(),
+            feature_reports: std::collections::BTreeMap::new(),
             path: DevicePath::from_str_for_tests(&format!(
                 r"\\?\hid#vid_1532&pid_00a8&mi_00&col01#{serial}#{{4d1e55b2-f16f-11cf-88cb-001111000030}}"
             )),
