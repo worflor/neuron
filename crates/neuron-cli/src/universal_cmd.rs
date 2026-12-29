@@ -66,6 +66,14 @@ pub enum UniversalCmd {
     },
     /// Read-only hardware forensics: SMBIOS Type 0/1/2 board identity & cross-bus USB/I2C HID RGB classification
     Forensics,
+    /// Read-only host USB xHCI, Bluetooth ghost, and filter-driver diagnostics (USBPcap, HidHide, failed ports)
+    Doctor,
+    /// Read-only Nintendo controller inspector (model, USB/BT bus, Switch SPI colors/stick/IMU calibration, optional 512 KiB archival backup)
+    NintendoInspect {
+        /// Optional output path for a strictly read-only 512 KiB Switch SPI flash archival dump (must not already exist)
+        #[arg(long)]
+        dump_spi: Option<std::path::PathBuf>,
+    },
     /// Push a volatile RAM-only RGB colour (or --off) to a matching OEM RGB device
     Light {
         /// Optional USB VID filter in hex (e.g. 0x0b05 or 0b05)
@@ -206,6 +214,8 @@ pub fn run(action: UniversalCmd) -> Result<()> {
         UniversalCmd::PairWiimote { guest } => run_pair_wiimote(guest),
         UniversalCmd::PairDs3 { host_mac } => run_pair_ds3(&host_mac),
         UniversalCmd::Forensics => run_forensics(),
+        UniversalCmd::Doctor => run_doctor(),
+        UniversalCmd::NintendoInspect { dump_spi } => run_nintendo_inspect(dump_spi.as_deref()),
         UniversalCmd::Light { vid, pid, hex, off } => {
             run_light(vid.as_deref(), pid.as_deref(), hex.as_deref(), off)
         }
@@ -1254,6 +1264,268 @@ fn run_light(
     out::emit(&results, || {
         for r in &results {
             println!("{} ({}:{}, {}) -> {}", r.name, r.vid, r.pid, r.family, r.action);
+        }
+    })
+}
+
+fn run_doctor() -> Result<()> {
+    use neuron::host_diag::{collect_live, HazardSeverity};
+    let diag = collect_live();
+    out::emit(&diag, || {
+        println!(
+            "Host Bus Doctor ({}): {} USB hub(s) scanned, {} active port(s), {} ghost port(s)",
+            diag.os,
+            diag.usb_hubs_scanned,
+            diag.usb_active_ports,
+            diag.usb_ghost_ports.len(),
+        );
+        if !diag.usb_class_lower_filters.is_empty() {
+            println!("  USB Class LowerFilters: {}", diag.usb_class_lower_filters.join(", "));
+        }
+        if !diag.usb_class_upper_filters.is_empty() {
+            println!("  USB Class UpperFilters: {}", diag.usb_class_upper_filters.join(", "));
+        }
+        for p in &diag.usb_ghost_ports {
+            println!(
+                "  USB Ghost Port {:02}: status={} ({}) driver_key={}",
+                p.port, p.status_label, p.connection_status, p.has_driver_key
+            );
+        }
+        if diag.bt_radios.is_empty() {
+            println!("  Bluetooth Radios: none");
+        } else {
+            for r in &diag.bt_radios {
+                println!(
+                    "  Bluetooth Radio: {} ({}) mfg={} lmp_sub={}",
+                    r.name, r.mac, r.manufacturer, r.lmp_subversion
+                );
+            }
+        }
+        for g in &diag.bt_ghost_devices {
+            println!(
+                "  Bluetooth Ghost: '{}' ({}) remembered={} authenticated={} connected={}",
+                g.name, g.mac, g.remembered, g.authenticated, g.connected
+            );
+        }
+        if !diag.installed_services.is_empty() {
+            println!("  Relevant Services: {}", diag.installed_services.join(", "));
+        }
+        if diag.hazards.is_empty() {
+            println!("Hazards: none detected.");
+        } else {
+            println!("Hazards ({}):", diag.hazards.len());
+            for h in &diag.hazards {
+                let tag = match h.severity {
+                    HazardSeverity::Error => "ERROR",
+                    HazardSeverity::Warning => "WARN",
+                    HazardSeverity::Info => "INFO",
+                };
+                println!("  [{tag}] ({}/{}) {}", h.area, h.code, h.summary);
+                println!("        -> {}", h.remediation);
+            }
+        }
+    })
+}
+
+#[derive(Serialize)]
+struct StickCalRow {
+    x_center: u16,
+    x_max_above: u16,
+    x_min_below: u16,
+    y_center: u16,
+    y_max_above: u16,
+    y_min_below: u16,
+}
+
+#[derive(Serialize)]
+struct ImuCalRow {
+    accel_origin: [i16; 3],
+    accel_sens: [i16; 3],
+    gyro_origin: [i16; 3],
+    gyro_sens: [i16; 3],
+}
+
+#[derive(Serialize)]
+struct ShellColorRow {
+    body: String,
+    buttons: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    left_grip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    right_grip: Option<String>,
+}
+
+#[derive(Serialize)]
+struct NintendoInspectRow {
+    model: &'static str,
+    vid: String,
+    pid: String,
+    bus: &'static str,
+    input_bytes: u16,
+    output_bytes: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    serial: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    colors: Option<ShellColorRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    left_stick_cal: Option<StickCalRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    right_stick_cal: Option<StickCalRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    imu_cal: Option<ImuCalRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spi_dump_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spi_dump_bytes: Option<usize>,
+}
+
+fn fmt_rgb_hex(rgb: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+}
+
+fn run_nintendo_inspect(dump_spi: Option<&std::path::Path>) -> Result<()> {
+    use neuron::nintendo::{
+        NintendoModel, SwitchControllerBackend, SWITCH_SPI_FLASH_SIZE, VID_NINTENDO,
+    };
+
+    if let Some(p) = dump_spi {
+        if p.exists() {
+            anyhow::bail!(
+                "refusing to overwrite existing SPI dump path '{}'",
+                p.display()
+            );
+        }
+    }
+
+    let devices = transport::enumerate()?;
+    let mut rows = Vec::new();
+    let mut dumped_once = false;
+
+    for d in &devices {
+        if d.vid != VID_NINTENDO {
+            continue;
+        }
+        let prod = (!d.product.trim().is_empty()).then_some(d.product.trim());
+        let Some(model) = NintendoModel::detect(d.vid, d.pid, prod) else {
+            continue;
+        };
+        let is_bt = transport::is_bluetooth_path(&d.path);
+        let mut serial = None;
+        let mut colors = None;
+        let mut left_stick_cal = None;
+        let mut right_stick_cal = None;
+        let mut imu_cal = None;
+        let mut spi_dump_path = None;
+        let mut spi_dump_bytes = None;
+
+        if model.is_switch_family() && d.output_len > 0 {
+            if let Ok(tx) = transport::open_path(&d.path) {
+                let backend = SwitchControllerBackend::new(tx.into(), model);
+                let id = backend.read_device_identity();
+                serial = id.serial;
+                colors = id.colors.map(|c| ShellColorRow {
+                    body: fmt_rgb_hex(c.body),
+                    buttons: fmt_rgb_hex(c.buttons),
+                    left_grip: c.left_grip.map(fmt_rgb_hex),
+                    right_grip: c.right_grip.map(fmt_rgb_hex),
+                });
+                let cal = backend.read_calibration();
+                left_stick_cal = cal.left_stick.map(|s| StickCalRow {
+                    x_center: s.x_center,
+                    x_max_above: s.x_max_above,
+                    x_min_below: s.x_min_below,
+                    y_center: s.y_center,
+                    y_max_above: s.y_max_above,
+                    y_min_below: s.y_min_below,
+                });
+                right_stick_cal = cal.right_stick.map(|s| StickCalRow {
+                    x_center: s.x_center,
+                    x_max_above: s.x_max_above,
+                    x_min_below: s.x_min_below,
+                    y_center: s.y_center,
+                    y_max_above: s.y_max_above,
+                    y_min_below: s.y_min_below,
+                });
+                imu_cal = cal.imu.map(|im| ImuCalRow {
+                    accel_origin: im.accel_origin,
+                    accel_sens: im.accel_sens,
+                    gyro_origin: im.gyro_origin,
+                    gyro_sens: im.gyro_sens,
+                });
+                if let Some(out_path) = dump_spi {
+                    if !dumped_once {
+                        let image = backend.read_spi_range(0, SWITCH_SPI_FLASH_SIZE)?;
+                        std::fs::write(out_path, &image)?;
+                        spi_dump_path = Some(out_path.display().to_string());
+                        spi_dump_bytes = Some(image.len());
+                        dumped_once = true;
+                    }
+                }
+            }
+        }
+
+        rows.push(NintendoInspectRow {
+            model: model.name(),
+            vid: format!("0x{:04X}", d.vid),
+            pid: format!("0x{:04X}", d.pid),
+            bus: if is_bt { "bluetooth" } else { "usb" },
+            input_bytes: d.input_len,
+            output_bytes: d.output_len,
+            serial,
+            colors,
+            left_stick_cal,
+            right_stick_cal,
+            imu_cal,
+            spi_dump_path,
+            spi_dump_bytes,
+        });
+    }
+
+    if dump_spi.is_some() && !dumped_once {
+        anyhow::bail!("no Switch-family controller with writable HID output pipe found to dump SPI flash");
+    }
+
+    out::emit(&rows, || {
+        if rows.is_empty() {
+            println!("No connected Nintendo HID controllers found (run `neuron universal doctor` to check USB/BT host health).");
+            return;
+        }
+        for r in &rows {
+            println!(
+                "{} ({}:{}) [{}] in={}B out={}B",
+                r.model, r.vid, r.pid, r.bus, r.input_bytes, r.output_bytes
+            );
+            if let Some(s) = &r.serial {
+                println!("  serial: {s}");
+            }
+            if let Some(c) = &r.colors {
+                let grips = match (&c.left_grip, &c.right_grip) {
+                    (Some(l), Some(rg)) => format!(" grips=({l},{rg})"),
+                    _ => String::new(),
+                };
+                println!("  colors: body={} buttons={}{grips}", c.body, c.buttons);
+            }
+            if let Some(s) = &r.left_stick_cal {
+                println!(
+                    "  left-stick-cal:  center=({},{}) x=[-{},+{}] y=[-{},+{}]",
+                    s.x_center, s.y_center, s.x_min_below, s.x_max_above, s.y_min_below, s.y_max_above
+                );
+            }
+            if let Some(s) = &r.right_stick_cal {
+                println!(
+                    "  right-stick-cal: center=({},{}) x=[-{},+{}] y=[-{},+{}]",
+                    s.x_center, s.y_center, s.x_min_below, s.x_max_above, s.y_min_below, s.y_max_above
+                );
+            }
+            if let Some(im) = &r.imu_cal {
+                println!(
+                    "  imu-cal: accel_origin={:?} accel_sens={:?} gyro_origin={:?} gyro_sens={:?}",
+                    im.accel_origin, im.accel_sens, im.gyro_origin, im.gyro_sens
+                );
+            }
+            if let (Some(p), Some(n)) = (&r.spi_dump_path, r.spi_dump_bytes) {
+                println!("  spi-backup: {p} ({n} bytes, read-only 0x10)");
+            }
         }
     })
 }

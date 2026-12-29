@@ -245,6 +245,9 @@ impl TactileProfile {
     /// Default Razer Kraken V4 Pro wideband actuator profile (40–250 Hz, 120 Hz nominal center).
     pub const KRAKEN_V4_PRO: Self =
         Self::WidebandLra { min_hz: 40, max_hz: 250, resonant_hz: 120 };
+    /// Nintendo Switch Pro / Joy-Con dual ALPS linear resonant actuators (41–1253 Hz, 160 Hz nominal center).
+    pub const SWITCH_HD_RUMBLE: Self =
+        Self::WidebandLra { min_hz: 41, max_hz: 1253, resonant_hz: 160 };
 }
 
 /// Hardware-independent perceptual tactile frame (analogous to OKLab in Luma-T).

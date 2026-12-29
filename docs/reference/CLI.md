@@ -353,6 +353,8 @@ neuron universal midi [--json]
 neuron universal watch [--opentrack-port 4242] [--duration-secs 0]
 neuron universal capture [--vid HEX] [--pid HEX] [--json]
 neuron universal forensics [--json]
+neuron universal doctor [--json]
+neuron universal nintendo-inspect [--dump-spi PATH] [--json]
 neuron universal light [--vid HEX] [--pid HEX] (--hex RRGGBB | --off) [--json]
 neuron universal pair-wiimote [--guest]
 neuron universal pair-ds3 <HOST_MAC>
@@ -366,9 +368,13 @@ maturity labels. `midi` enumerates OS-native MIDI ports (ALSA rawmidi on Linux, 
 `watch` listens for loopback OpenTrack UDP and OS-native MIDI input. `capture` emits a zero-PII
 read-only JSON hardware fixture (hashed serial/MAC, report lengths, descriptor/`HidP_*` map
 summary, hints). `forensics` reads SMBIOS Type 0/1/2 board identity and cross-bus USB/I2C HID RGB
-classifications without writing. `light` pushes a volatile RAM-only RGB colour (or `--off`
-blackout/restore) to matching OEM RGB controllers under `writes_paused()` and `WorkplacePolicy`.
-`pair-wiimote` and `pair-ds3` are explicit pairing writes.
+classifications without writing. `doctor` runs read-only host USB xHCI root-hub ghost-port,
+USB class filter (`USBPcap`/`VBoxUSBMon`), `HidHide`/vendor-service, and Bluetooth radio/ghost
+diagnostics. `nintendo-inspect` inspects connected Nintendo Wii/Wii U/Switch HID controllers
+read-only (model, bus, Switch SPI shell colors, serial, stick/IMU calibration, and optional
+read-only 512 KiB `0x10` SPI archival backup via `--dump-spi`). `light` pushes a volatile RAM-only
+RGB colour (or `--off` blackout/restore) to matching OEM RGB controllers under `writes_paused()`
+and `WorkplacePolicy`. `pair-wiimote` and `pair-ds3` are explicit pairing writes.
 
 ### update
 

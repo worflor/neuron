@@ -94,12 +94,16 @@ pub const SWITCH_SUBCMD_SET_HOME_LED: u8 = 0x38;
 pub const SWITCH_SUBCMD_ENABLE_IMU: u8 = 0x40;
 pub const SWITCH_SUBCMD_ENABLE_VIBRATION: u8 = 0x48;
 
+pub const SWITCH_SPI_SERIAL: u32 = 0x6000;
 pub const SWITCH_SPI_FACTORY_IMU_CAL: u32 = 0x6020;
 pub const SWITCH_SPI_FACTORY_LEFT_STICK_CAL: u32 = 0x603D;
 pub const SWITCH_SPI_FACTORY_RIGHT_STICK_CAL: u32 = 0x6046;
+pub const SWITCH_SPI_COLORS: u32 = 0x6050;
 pub const SWITCH_SPI_USER_LEFT_STICK_CAL: u32 = 0x8010;
 pub const SWITCH_SPI_USER_RIGHT_STICK_CAL: u32 = 0x801B;
 pub const SWITCH_SPI_USER_IMU_CAL: u32 = 0x8026;
+/// Total size of the Macronix `MX25U4033E` SPI flash chip on Switch Pro / Joy-Con (512 KiB).
+pub const SWITCH_SPI_FLASH_SIZE: usize = 512 * 1024;
 /// 2-byte magic prefix indicating populated Switch user SPI calibration (`0xB2, 0xA1`).
 pub const SWITCH_SPI_USER_MAGIC: [u8; 2] = [0xB2, 0xA1];
 /// Maximum payload bytes returned by a single Switch `0x10` read-only SPI flash read.
@@ -1564,6 +1568,76 @@ pub struct SwitchCalibration {
     pub imu: Option<SwitchImuCalibration>,
 }
 
+/// Physical controller shell colors stored at Switch SPI `0x6050..=0x605B`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchShellColors {
+    pub body: [u8; 3],
+    pub buttons: [u8; 3],
+    pub left_grip: Option<[u8; 3]>,
+    pub right_grip: Option<[u8; 3]>,
+}
+
+impl SwitchShellColors {
+    /// Parse 12-byte SPI color table (`body`, `buttons`, `left_grip`, `right_grip`).
+    /// Returns `None` on erased (`0xFF`) flash; omits `[0xFF, 0xFF, 0xFF]` grip colors
+    /// (absent on Joy-Cons and pre-5.0.0 Pro Controller firmware).
+    pub fn from_bytes(raw12: &[u8]) -> Option<Self> {
+        if raw12.len() < 12 || raw12[..6].iter().all(|&b| b == 0xFF) {
+            return None;
+        }
+        let body = [raw12[0], raw12[1], raw12[2]];
+        let buttons = [raw12[3], raw12[4], raw12[5]];
+        let opt_rgb = |s: &[u8]| -> Option<[u8; 3]> {
+            let rgb = [s[0], s[1], s[2]];
+            (rgb != [0xFF, 0xFF, 0xFF]).then_some(rgb)
+        };
+        Some(Self {
+            body,
+            buttons,
+            left_grip: opt_rgb(&raw12[6..9]),
+            right_grip: opt_rgb(&raw12[9..12]),
+        })
+    }
+}
+
+/// Parse the 16-byte ASCII serial number stored at Switch SPI `0x6000..=0x600F`.
+pub fn parse_switch_serial(raw16: &[u8]) -> Option<String> {
+    if raw16.is_empty() || raw16[0] == 0x00 || raw16[0] == 0xFF {
+        return None;
+    }
+    let end = raw16
+        .iter()
+        .position(|&b| b == 0x00 || b == 0xFF)
+        .unwrap_or(raw16.len().min(16));
+    if end == 0 {
+        return None;
+    }
+    let slice = &raw16[..end];
+    if !slice.iter().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
+    std::str::from_utf8(slice).ok().map(str::to_string)
+}
+
+/// Read-only device identity (serial + physical shell colors) from Switch SPI flash.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SwitchDeviceIdentity {
+    pub serial: Option<String>,
+    pub colors: Option<SwitchShellColors>,
+}
+
+/// Build the 4-byte Switch Home ring LED subcommand (`0x38`) payload for solid brightness (`0..=15`).
+/// `0` turns the Home LED off; `1..=15` latches steady illumination at that intensity.
+pub const fn build_switch_home_led_solid(intensity_0_to_15: u8) -> [u8; 4] {
+    let level = if intensity_0_to_15 > 15 { 15 } else { intensity_0_to_15 };
+    if level == 0 {
+        [0x00, 0x00, 0x00, 0x00]
+    } else {
+        let hi = level << 4;
+        [0x01, hi, hi, 0x00]
+    }
+}
+
 /// Single 6-axis IMU sample from a Switch `0x30` report (raw signed 16-bit).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SwitchImuRaw {
@@ -1756,6 +1830,42 @@ impl SwitchControllerBackend {
         }
     }
 
+    /// Read an arbitrary bounded byte range read-only from Switch SPI flash (`0x00000..0x80000`)
+    /// in 29-byte `0x10` chunks for right-to-repair archival backups.
+    pub fn read_spi_range(&self, start_addr: u32, total_len: usize) -> Result<Vec<u8>> {
+        let end = (start_addr as usize)
+            .checked_add(total_len)
+            .ok_or_else(|| anyhow::anyhow!("Switch SPI read range overflow"))?;
+        if total_len == 0 || end > SWITCH_SPI_FLASH_SIZE {
+            bail!(
+                "Switch SPI range {start_addr:#06x}..+{total_len} exceeds 512 KiB flash boundary ({SWITCH_SPI_FLASH_SIZE})"
+            );
+        }
+        let mut out = Vec::with_capacity(total_len);
+        let mut offset = 0usize;
+        while offset < total_len {
+            let chunk = (total_len - offset).min(usize::from(SWITCH_SPI_MAX_READ)) as u8;
+            let addr = start_addr + offset as u32;
+            let bytes = self.read_spi_flash(addr, chunk)?;
+            out.extend_from_slice(&bytes);
+            offset += usize::from(chunk);
+        }
+        Ok(out)
+    }
+
+    /// Load read-only serial (`0x6000`) and physical shell colors (`0x6050`) from SPI flash.
+    pub fn read_device_identity(&self) -> SwitchDeviceIdentity {
+        let serial = self
+            .read_spi_flash(SWITCH_SPI_SERIAL, 16)
+            .ok()
+            .and_then(|b| parse_switch_serial(&b));
+        let colors = self
+            .read_spi_flash(SWITCH_SPI_COLORS, 12)
+            .ok()
+            .and_then(|b| SwitchShellColors::from_bytes(&b));
+        SwitchDeviceIdentity { serial, colors }
+    }
+
     /// Run the 5-step USB `0x80` init handshake (for USB-connected Switch Pro / NSO controllers),
     /// draining each `[0x81, subcmd]` reply before advancing across the `0x03` 3 Mbit baud switch.
     pub fn usb_handshake(&self) -> Result<()> {
@@ -1821,6 +1931,20 @@ impl SwitchControllerBackend {
         self.write_subcommand_unlocked(SWITCH_SUBCMD_SET_PLAYER_LEDS, &[byte])
     }
 
+    /// Set the Switch Pro / Joy-Con (R) Home ring LED brightness (`0` = off, `1..=15` = steady glow).
+    pub fn set_home_led(&self, intensity_0_to_15: u8) -> Result<()> {
+        let class = if intensity_0_to_15 == 0 {
+            crate::safety::WriteClass::BlackoutOrRelease
+        } else {
+            crate::safety::WriteClass::Lighting
+        };
+        crate::safety::gate_write(class, Some(VID_NINTENDO))?;
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
+        let args = build_switch_home_led_solid(intensity_0_to_15);
+        self.write_subcommand_unlocked(SWITCH_SUBCMD_SET_HOME_LED, &args)
+    }
+
     pub fn send_hd_rumble(&self, left_hz: f32, left_amp: f32, right_hz: f32, right_amp: f32) -> Result<()> {
         let active = (left_amp.is_finite() && left_amp > 0.0)
             || (right_amp.is_finite() && right_amp > 0.0);
@@ -1837,6 +1961,119 @@ impl SwitchControllerBackend {
         let rumble = [l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]];
         let pkt = build_switch_rumble_only(self.next_counter(), rumble);
         self.transport.write_output(&pkt)
+    }
+}
+
+type SwitchRumbleWriter = Box<dyn Fn(&[u8; 10]) -> bool + Send + Sync>;
+
+/// Bridges Nintendo Switch Pro / Joy-Con dual ALPS linear resonant actuators onto Neuron's
+/// unified [`crate::haptics::WidebandSink`] and [`crate::haptics::Sink`] pipelines.
+///
+/// Deduplicates repeated neutral/identical rumble frames and enforces [`crate::safety::gate_write`]
+/// (`BlackoutOrRelease` when stopped, `HardwareConfig` when active) before calling `writer`.
+pub struct SwitchHdRumbleSink {
+    device_id: String,
+    pkt_counter: AtomicU8,
+    last_rumble: std::sync::Mutex<Option<[u8; 8]>>,
+    writer: SwitchRumbleWriter,
+}
+
+impl SwitchHdRumbleSink {
+    /// Construct a sink backed by a thread-safe 10-byte `0x10` rumble-packet writer.
+    pub fn from_writer(
+        device_id: impl Into<String>,
+        writer: impl Fn(&[u8; 10]) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            device_id: device_id.into(),
+            pkt_counter: AtomicU8::new(0),
+            last_rumble: std::sync::Mutex::new(None),
+            writer: Box::new(writer),
+        }
+    }
+
+    /// Construct a live sink targeting a specific OS HID [`crate::transport::DevicePath`].
+    pub fn for_device_path(
+        device_id: impl Into<String>,
+        path: crate::transport::DevicePath,
+    ) -> Self {
+        Self::from_writer(device_id, move |pkt| {
+            let Ok(tx) = crate::transport::open_path(&path) else {
+                return false;
+            };
+            let wire = tx.wire_lock();
+            let _wire = wire.as_ref().map(|w| w.acquire());
+            tx.write_output(pkt).is_ok()
+        })
+    }
+
+    fn emit_rumble(&self, left_hz: f32, left_amp: f32, right_hz: f32, right_amp: f32) -> bool {
+        let active = (left_amp.is_finite() && left_amp > 0.0)
+            || (right_amp.is_finite() && right_amp > 0.0);
+        let class = if active {
+            crate::safety::WriteClass::HardwareConfig
+        } else {
+            crate::safety::WriteClass::BlackoutOrRelease
+        };
+        if crate::safety::gate_write(class, Some(VID_NINTENDO)).is_err() {
+            return false;
+        }
+        let l = encode_hd_rumble_side(left_hz, left_amp);
+        let r = encode_hd_rumble_side(right_hz, right_amp);
+        let rumble = [l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]];
+        if let Ok(last) = self.last_rumble.lock() {
+            if !active && *last == Some(SWITCH_NEUTRAL_RUMBLE) {
+                return true;
+            }
+        }
+        let counter = self.pkt_counter.fetch_add(1, Ordering::Relaxed) & 0x0F;
+        let pkt = build_switch_rumble_only(counter, rumble);
+        let ok = (self.writer)(&pkt);
+        if let Ok(mut last) = self.last_rumble.lock() {
+            *last = if ok { Some(rumble) } else { None };
+        }
+        ok
+    }
+}
+
+impl crate::haptics::WidebandSink for SwitchHdRumbleSink {
+    fn owns_wideband(&self, device: &str) -> bool {
+        device == self.device_id
+    }
+
+    fn set_wideband(&self, device: &str, sample: crate::haptics::WidebandHaptic) -> bool {
+        if device != self.device_id {
+            return false;
+        }
+        let amp = if sample.amplitude.is_finite() { sample.amplitude.max(0.0) } else { 0.0 };
+        let tr = if sample.transient.is_finite() { sample.transient.max(0.0) } else { 0.0 };
+        let eff_amp = (amp + 0.5 * tr).clamp(0.0, 1.0);
+        let freq = if sample.frequency_hz.is_finite() && sample.frequency_hz > 0.0 {
+            sample.frequency_hz
+        } else {
+            160.0
+        };
+        self.emit_rumble(freq, eff_amp, freq, eff_amp)
+    }
+
+    fn wideband_devices(&self) -> Vec<String> {
+        vec![self.device_id.clone()]
+    }
+}
+
+impl crate::haptics::Sink for SwitchHdRumbleSink {
+    fn owns(&self, device: &str) -> bool {
+        device == self.device_id
+    }
+
+    fn set(&self, device: &str, rumble: crate::haptics::Rumble) -> bool {
+        if device != self.device_id {
+            return false;
+        }
+        // Map heavy low-band onto 85 Hz (left LRA) and light high-band onto 220 Hz (right LRA).
+        let low = if rumble.low.is_finite() { rumble.low.clamp(0.0, 1.0) } else { 0.0 };
+        let high = if rumble.high.is_finite() { rumble.high.clamp(0.0, 1.0) } else { 0.0 };
+        self.emit_rumble(85.0, low, 220.0, high)
     }
 }
 
@@ -2166,5 +2403,107 @@ mod tests {
         assert_eq!(cal.right_stick.unwrap().x_center, 1977);
         assert_eq!(cal.imu.unwrap().gyro_origin, [10, 20, 30]);
         assert_eq!(*tx.max_write_seen.lock().unwrap(), SWITCH_BT_SUBCMD_LEN);
+    }
+
+    #[test]
+    fn switch_shell_colors_serial_home_led_spi_range_and_hd_rumble_sink_work() {
+        use crate::haptics::{Rumble, Sink, WidebandHaptic, WidebandSink};
+        use std::sync::Mutex;
+
+        // Pro Controller colors with grips + Joy-Con colors with 0xFF absent grips.
+        let pro_c = SwitchShellColors::from_bytes(&[
+            0x2D, 0x2D, 0x2D, 0xE6, 0xE6, 0xE6, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E,
+        ])
+        .unwrap();
+        assert_eq!(pro_c.body, [0x2D, 0x2D, 0x2D]);
+        assert_eq!(pro_c.left_grip, Some([0x1E, 0x1E, 0x1E]));
+
+        let jc_c = SwitchShellColors::from_bytes(&[
+            0x0A, 0xB9, 0xE6, 0x00, 0x1E, 0x1E, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ])
+        .unwrap();
+        assert_eq!(jc_c.left_grip, None);
+        assert_eq!(jc_c.right_grip, None);
+        assert!(SwitchShellColors::from_bytes(&[0xFF; 12]).is_none());
+
+        assert_eq!(
+            parse_switch_serial(b"XAW100123456\0\xFF\xFF\xFF").as_deref(),
+            Some("XAW100123456")
+        );
+        assert!(parse_switch_serial(&[0xFF; 16]).is_none());
+
+        assert_eq!(build_switch_home_led_solid(0), [0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(build_switch_home_led_solid(15), [0x01, 0xF0, 0xF0, 0x00]);
+
+        struct SinkTransport {
+            writes: Mutex<Vec<Vec<u8>>>,
+            reply: Mutex<Option<Vec<u8>>>,
+        }
+        impl Transport for SinkTransport {
+            fn set_feature(&self, _buf: &[u8]) -> Result<()> { Ok(()) }
+            fn get_feature(&self, _buf: &mut [u8]) -> Result<usize> { Ok(0) }
+            fn write_output(&self, buf: &[u8]) -> Result<()> {
+                self.writes.lock().unwrap().push(buf.to_vec());
+                if buf.len() >= 16 && buf[0] == SWITCH_OUT_SUBCMD && buf[10] == SWITCH_SUBCMD_SPI_READ {
+                    let addr = u32::from_le_bytes([buf[11], buf[12], buf[13], buf[14]]);
+                    let len = buf[15];
+                    let mut rep = vec![0u8; 20 + usize::from(len)];
+                    rep[0] = SWITCH_IN_SUBCMD_REPLY;
+                    rep[13] = 0x90;
+                    rep[14] = SWITCH_SUBCMD_SPI_READ;
+                    rep[15..19].copy_from_slice(&addr.to_le_bytes());
+                    rep[19] = len;
+                    for i in 0..usize::from(len) {
+                        rep[20 + i] = ((addr as usize + i) & 0xFF) as u8;
+                    }
+                    *self.reply.lock().unwrap() = Some(rep);
+                }
+                Ok(())
+            }
+            fn read_input(&self, buf: &mut [u8], _timeout_ms: u32) -> Result<usize> {
+                if let Some(r) = self.reply.lock().unwrap().take() {
+                    let n = r.len().min(buf.len());
+                    buf[..n].copy_from_slice(&r[..n]);
+                    return Ok(n);
+                }
+                bail!("no reply")
+            }
+        }
+
+        let tx = Arc::new(SinkTransport {
+            writes: Mutex::new(Vec::new()),
+            reply: Mutex::new(None),
+        });
+        let backend = SwitchControllerBackend::new(tx.clone(), NintendoModel::SwitchPro);
+        // Chunked read-only SPI range spans two 29-byte reads (40 bytes total) + enforces 512 KiB bound.
+        let chunked = backend.read_spi_range(0x6000, 40).unwrap();
+        assert_eq!(chunked.len(), 40);
+        assert_eq!(chunked[0], 0x00);
+        assert_eq!(chunked[39], 39);
+        assert!(backend.read_spi_range(SWITCH_SPI_FLASH_SIZE as u32, 1).is_err());
+
+        backend.set_home_led(8).unwrap();
+        let sink_log: Arc<Mutex<Vec<[u8; 10]>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_c = Arc::clone(&sink_log);
+        let sink = SwitchHdRumbleSink::from_writer("switch-pro-0", move |pkt| {
+            log_c.lock().unwrap().push(*pkt);
+            true
+        });
+        assert!(sink.owns_wideband("switch-pro-0"));
+        assert!(!sink.owns_wideband("other"));
+        assert!(sink.set_wideband(
+            "switch-pro-0",
+            WidebandHaptic { amplitude: 0.4, frequency_hz: 180.0, transient: 0.2 }
+        ));
+        assert!(sink.set("switch-pro-0", Rumble { low: 0.5, high: 0.25, ..Rumble::OFF }));
+        // Silence sends one neutral packet and deduplicates repeated stops cleanly.
+        assert!(sink.set_wideband("switch-pro-0", WidebandHaptic::OFF));
+        let count_after_stop = sink_log.lock().unwrap().len();
+        assert_eq!(count_after_stop, 3);
+        assert!(sink.set_wideband("switch-pro-0", WidebandHaptic::OFF));
+        assert_eq!(sink_log.lock().unwrap().len(), count_after_stop);
+        let pkts = sink_log.lock().unwrap();
+        assert_eq!(pkts[0][0], SWITCH_OUT_RUMBLE);
+        assert_eq!(&pkts[2][2..10], &SWITCH_NEUTRAL_RUMBLE);
     }
 }
