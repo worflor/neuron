@@ -2363,8 +2363,11 @@ pub fn install(app: &AppWindow) -> SharedRt {
             let pct = st.get_brightness() as u8;
             let stages = st.get_dpi_stages().to_string();
             let dpi_stages = if can_dpi && st.get_dpi_stages_valid() {
-                resolve_dpi_active_stage_for_write(st.get_dpi_active_stage())
-                    .and_then(|active| runtime::parse_dpi_stages_input(stages.as_str(), active).ok())
+                resolve_dpi_stages_for_apply(
+                    stages.as_str(),
+                    st.get_dpi_active_stage(),
+                    dpi,
+                )
             } else {
                 None
             };
@@ -2390,13 +2393,29 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 s.rt.target()
             };
             let applied = target.clone();
+            let profile_name = sh.borrow().rt.active_profile.clone();
+            let profile_stages = req.dpi_stages.clone();
             let w2 = w.clone();
             if let Err(e) = runtime::submit_device_io(
-                move || runtime::apply_feel_target(&target, req),
+                move || {
+                    let mut res = runtime::apply_feel_target(&target, req);
+                    let mut profile_saved = false;
+                    if res.dpi_stages_applied {
+                        if let Some((stages, active)) = profile_stages {
+                            let note = runtime::save_dpi_stages_to_profile(&profile_name, &stages, active);
+                            profile_saved = note.starts_with("saved ");
+                            if !note.is_empty() {
+                                res.summary.push_str(" · ");
+                                res.summary.push_str(&note);
+                            }
+                        }
+                    }
+                    (res, profile_saved)
+                },
                 move |result| {
                     if let Some(app) = w2.upgrade() {
                         let st = app.global::<State>();
-                        let res = match result {
+                        let (res, profile_saved) = match result {
                             Ok(res) => res,
                             Err(e) => { st.set_status_line(e.into()); return; }
                         };
@@ -2407,6 +2426,12 @@ pub fn install(app: &AppWindow) -> SharedRt {
                             st.set_polling_hz(a as f32);
                         }
                         st.set_status_line(res.summary.into());
+                        if profile_saved {
+                            if let Some(sh) = UI_SHARED.with(|s| s.borrow().clone()) {
+                                sh.borrow_mut().rt.reload_profiles();
+                                refresh_profiles(&app, &sh);
+                            }
+                        }
                         // re-seed the rows from the device so the readouts match what was just committed.
                         spawn_background_scan(&w2);
                     }
@@ -7697,6 +7722,25 @@ const PERF_VALUE_UNKNOWN_NOTE: &str = "not read from device yet";
 /// Returns `None` when unread (`< 0`) so apply paths never fabricate stage 1 (`0`) on the wire.
 fn resolve_dpi_active_stage_for_write(active: i32) -> Option<u8> {
     u8::try_from(active).ok()
+}
+
+/// Parse an edited stage table and resolve its active row. If hardware did not report an active
+/// index, keep the current DPI selected when it exists in the edited list; never invent stage 1.
+fn resolve_dpi_stages_for_apply(
+    list: &str,
+    active: i32,
+    current_dpi: u16,
+) -> Option<(Vec<neuron::writes::DpiStage>, u8)> {
+    let (stages, _) = runtime::parse_dpi_stages_input(list, 0).ok()?;
+    let selected = resolve_dpi_active_stage_for_write(active)
+        .filter(|&idx| usize::from(idx) < stages.len())
+        .or_else(|| {
+            stages
+                .iter()
+                .position(|stage| stage.x == current_dpi)
+                .and_then(|idx| u8::try_from(idx).ok())
+        })?;
+    Some((stages, selected))
 }
 
 struct DpiStageParse {
@@ -14823,6 +14867,17 @@ mod reconcile_units_tests {
         assert_eq!(resolve_dpi_active_stage_for_write(-99), None);
         assert_eq!(resolve_dpi_active_stage_for_write(0), Some(0));
         assert_eq!(resolve_dpi_active_stage_for_write(4), Some(4));
+
+        let (_, active) = resolve_dpi_stages_for_apply("600/1800/3400", -1, 3400)
+            .expect("an unread active index can be recovered from the current DPI");
+        assert_eq!(active, 2);
+        assert!(
+            resolve_dpi_stages_for_apply("600/1800/3400", -1, 1200).is_none(),
+            "do not invent an active stage when neither hardware nor the current DPI identifies one"
+        );
+        let (_, active) = resolve_dpi_stages_for_apply("600/1800/3400", 1, 3400)
+            .expect("a valid explicit stage index wins");
+        assert_eq!(active, 1);
 
         let dpi_unread = parse_dpi_stage_editor(PERF_VALUE_UNKNOWN);
         assert!(!dpi_unread.valid && !dpi_unread.error && dpi_unread.nums.is_empty());

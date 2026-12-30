@@ -544,6 +544,7 @@ pub struct FeelApplyRequest {
 pub struct FeelApplyResult {
     pub summary: String,
     pub actual_polling: Option<u32>,
+    pub dpi_stages_applied: bool,
 }
 
 type DeviceJob = Box<dyn FnOnce() + Send>;
@@ -2814,14 +2815,14 @@ pub fn apply_brightness_target(target: &DeviceTarget, pct: u8) -> String {
 /// Apply all requested everyday feel settings over a single device enumeration and open.
 pub fn apply_feel_target(target: &DeviceTarget, req: FeelApplyRequest) -> FeelApplyResult {
     if neuron::writes::writes_paused() {
-        return FeelApplyResult { summary: "writes paused".into(), actual_polling: None };
+        return FeelApplyResult { summary: "writes paused".into(), actual_polling: None, dpi_stages_applied: false };
     }
     if req.dpi.is_none()
         && req.polling_hz.is_none()
         && req.brightness.is_none()
         && req.dpi_stages.is_none()
     {
-        return FeelApplyResult { summary: "nothing to apply".into(), actual_polling: None };
+        return FeelApplyResult { summary: "nothing to apply".into(), actual_polling: None, dpi_stages_applied: false };
     }
     let reg = neuron::registry::shared();
     let d = match open_target(&reg, target) {
@@ -2830,11 +2831,13 @@ pub fn apply_feel_target(target: &DeviceTarget, req: FeelApplyRequest) -> FeelAp
             return FeelApplyResult {
                 summary: format!("no device: {e}"),
                 actual_polling: None,
+                dpi_stages_applied: false,
             };
         }
     };
     let mut lines = Vec::new();
     let mut actual_polling = None;
+    let mut dpi_stages_applied = false;
     if let Some(dpi) = req.dpi {
         lines.push(write_dpi_on(&d, dpi));
     }
@@ -2847,11 +2850,40 @@ pub fn apply_feel_target(target: &DeviceTarget, req: FeelApplyRequest) -> FeelAp
         lines.push(write_brightness_on(&d, pct, target.store()));
     }
     if let Some((stages, active)) = req.dpi_stages {
-        lines.push(write_dpi_stages_on(&d, &stages, active));
+        let result = write_dpi_stages_on(&d, &stages, active);
+        dpi_stages_applied = result.starts_with("DPI stages [");
+        lines.push(result);
     }
     FeelApplyResult {
         summary: lines.join(" · "),
         actual_polling,
+        dpi_stages_applied,
+    }
+}
+
+/// Keep the applied physical DPI-button cycle in sync with the active profile. The device panel
+/// writes the hardware table; without this save, the next profile apply can restore an older,
+/// shorter table and make the last stage unreachable from the mouse button.
+pub fn save_dpi_stages_to_profile(
+    profile_name: &str,
+    stages: &[neuron::writes::DpiStage],
+    active: u8,
+) -> String {
+    let name = profile_name.trim();
+    if name.is_empty() || name == "—" || stages.is_empty() {
+        return String::new();
+    }
+    let mut profile = match neuron::profile::Profile::load(name) {
+        Ok(profile) => profile,
+        Err(error) => return format!("profile stage save failed: {error}"),
+    };
+    profile.dpi_stages = stages.iter().map(|stage| stage.x).collect();
+    if let Some(stage) = stages.get(usize::from(active)) {
+        profile.dpi = Some(stage.x);
+    }
+    match profile.save() {
+        Ok(()) => format!("saved {} DPI stages to profile '{}'", stages.len(), profile.name),
+        Err(error) => format!("profile stage save failed: {error}"),
     }
 }
 
@@ -3540,6 +3572,25 @@ mod tests {
             !rt.registry.devices.is_empty(),
             "registry should load builtin devices"
         );
+    }
+
+    #[test]
+    fn applying_dpi_stages_updates_the_active_profile_cycle() {
+        let _cwd = crate::testsupport::cwd_guard("runtime_profile_dpi_stages");
+        let name = "GTA";
+        let mut profile = neuron::profile::Profile::default();
+        profile.name = name.into();
+        profile.dpi = Some(1800);
+        profile.dpi_stages = vec![600, 1800];
+        profile.save().expect("seed profile");
+
+        let stages = [600, 1800, 3000].map(neuron::writes::DpiStage::symmetric);
+        let message = save_dpi_stages_to_profile(name, &stages, 2);
+        assert!(message.contains("saved 3 DPI stages"), "unexpected: {message}");
+
+        let saved = neuron::profile::Profile::load(name).expect("reload profile");
+        assert_eq!(saved.dpi_stages, vec![600, 1800, 3000]);
+        assert_eq!(saved.dpi, Some(3000), "the applied active stage remains selected");
     }
 
     /// The diagnostics harness ALWAYS returns a verdict per probe, never panics, and never claims a
