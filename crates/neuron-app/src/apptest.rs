@@ -4357,3 +4357,74 @@ fn bindings_fair_play_and_all_pills_fits_at_min_width() {
     save_shot_opt("bindings-fair-play-all", &f);
 }
 
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
+fn device_controller_card_fits_at_min_width() {
+    use crate::ui::DeviceRow;
+    use slint::{ModelRc, VecModel};
+    let _cwd = crate::testsupport::cwd_guard("apptest_device_controller_card_min_width");
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let _shared = glue::install(&app);
+    let st = app.global::<State>();
+    let pad = DeviceRow {
+        name: "Nintendo Switch Pro Controller".into(),
+        codename: "".into(),
+        pid: "2009".into(),
+        mode: "usb".into(),
+        connected: true,
+        firmware: "".into(),
+        dpi: "\u{2014}".into(),
+        polling: "\u{2014}".into(),
+        brightness: "\u{2014}".into(),
+        battery: "100%".into(),
+        battery_frac: 1.0,
+        charging: true,
+        storage: "".into(),
+        icon: "pad".into(),
+        kind: "pad".into(),
+        id: "test-pad-switch-pro".into(),
+        dialect: "".into(),
+        detail: "controller \u{00b7} usb".into(),
+        cap_dpi: false,
+        cap_poll: false,
+        cap_light: false,
+        cap_bright: false,
+        cap_bright_set: false,
+        cap_scroll: false,
+        cap_store: false,
+        cap_idle: false,
+        cap_plate: false,
+        cap_game_mode: false,
+        native_only: false,
+        cap_fan: false,
+        plate: "".into(),
+        adopting: false,
+        learned: false,
+        lighting_trust: 0,
+        light_refused: false,
+        lights_silent: false,
+        lit_by_lamparray: false,
+        led_rows: 0,
+        led_cols: 0,
+    };
+    st.set_devices(ModelRc::new(VecModel::from(vec![pad])));
+    st.invoke_select_device(0);
+    st.set_pad_detail_line("usb \u{00b7} Nintendo Switch Pro Controller \u{00b7} per-unit stick + IMU calibration".into());
+    st.set_pad_sticks_line("L (+0.00, -0.00)  \u{00b7}  R (-0.12, +0.98)".into());
+    st.set_pad_motion_line("accel (-0.16, -0.02, +0.93) g \u{00b7} gyro (+0.5, -0.8, -0.6) \u{00b0}/s".into());
+    st.set_pad_haptics_line("HD Rumble \u{00b7} wideband actuator".into());
+    st.set_pad_can_rumble(true);
+    st.set_page(0);
+    st.set_window_shown(true);
+    app.window().set_size(slint::LogicalSize::new(900.0, 900.0));
+    app.show().expect("show the window");
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        slint::platform::update_timers_and_animations();
+    }
+    let f = snap(&app).expect("Controller card fits cleanly at 900px width");
+    save_shot_opt("device-controller-card", &f);
+}
+

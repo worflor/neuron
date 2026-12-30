@@ -51,7 +51,7 @@ impl VisualKind {
         if lower.contains("tourbox") {
             return Self::TourBox;
         }
-        if lower.contains("dualsense") || lower.contains("xbox") || lower.contains("controller") || lower.contains("gamepad") {
+        if kind == "pad" || lower.contains("dualsense") || lower.contains("xbox") || lower.contains("controller") || lower.contains("gamepad") {
             return Self::Controller;
         }
         if lower.contains("scarlett") || lower.contains("goxlr") || lower.contains("audio interface") {

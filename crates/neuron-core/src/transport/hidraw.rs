@@ -1297,7 +1297,7 @@ mod tests {
         let candidates = enumerate_candidates_in(&hidraw_root, &ps_root)?;
         let _ = std::fs::remove_dir_all(&base);
         assert_eq!(candidates.len(), 1);
-        let map = candidates[0].report_map.as_ref();
+        let map = candidates[0].report_map();
         assert!(map.is_some());
         if let Some(m) = map {
             let id1 = m
@@ -1347,8 +1347,7 @@ mod tests {
             .expect("0x0079 Aura TLC present");
         assert!(aura.supports_feature_report(0x5D, 64));
         assert!(aura
-            .device_path
-            .as_ref()
+            .device_path()
             .is_some_and(|p| p.as_os_str().to_string_lossy().ends_with("#col03")));
         let routed = crate::router::UniversalDeviceRouter::route(&candidates, |_, _| None);
         assert_eq!(routed.len(), 1);

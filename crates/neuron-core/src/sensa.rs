@@ -37,6 +37,18 @@ pub fn sensa_writes_enabled() -> bool {
     })
 }
 
+/// True when `device` identifies a Sensa headset path whose HID writes stay gated behind
+/// [`SENSA_WRITE_GATE_ENV`] (`1532:0568` hub or `1532:0567` wired Kraken V4 Pro).
+#[must_use]
+pub fn requires_sensa_gate(device: &str) -> bool {
+    let vid = u16::from_str_radix(&crate::controls::vid_from_path(device), 16).ok();
+    let pid = u16::from_str_radix(&crate::controls::pid_from_path(device), 16).ok();
+    matches!(
+        (vid, pid),
+        (Some(RAZER_VID), Some(KRAKEN_V4_PRO_HUB_PID | KRAKEN_V4_PRO_WIRED_PID))
+    )
+}
+
 /// Transport routing for Kraken V4 Pro packets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KrakenLink {
@@ -1110,5 +1122,14 @@ mod tests {
         );
         wrong_rid.output_reports.insert(0x02, 64);
         assert_eq!(match_kraken_link(&wrong_rid), Some(KrakenLink::WirelessHub));
+    }
+
+    #[test]
+    fn requires_sensa_gate_scopes_strictly_to_kraken_v4_pro() {
+        assert!(requires_sensa_gate(r"\\?\hid#vid_1532&pid_0568&mi_04#a#{g}"));
+        assert!(requires_sensa_gate(r"\\?\hid#vid_1532&pid_0567&mi_05#a#{g}"));
+        assert!(!requires_sensa_gate(r"\\?\hid#vid_057e&pid_2009#7&1234&0&0000#{g}"));
+        assert!(!requires_sensa_gate(r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002057e_pid&0330#8&abc&0&0000#{g}"));
+        assert!(!requires_sensa_gate("gameinput#24c6:543a#0011223344556677"));
     }
 }

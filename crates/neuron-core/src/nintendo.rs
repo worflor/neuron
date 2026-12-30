@@ -2125,7 +2125,7 @@ impl SwitchHdRumbleSink {
         let r = encode_hd_rumble_side(right_hz, right_amp);
         let rumble = [l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]];
         if let Ok(last) = self.last_rumble.lock() {
-            if !active && *last == Some(SWITCH_NEUTRAL_RUMBLE) {
+            if *last == Some(rumble) {
                 return true;
             }
         }
@@ -2245,25 +2245,163 @@ impl SwitchHapticsRegistry {
     }
 
     fn sink_for(&self, device: &str) -> Option<Arc<SwitchHdRumbleSink>> {
+        let paths = Self::connected_paths();
         let norm = device.to_ascii_lowercase();
-        if let Some(existing) = self
+        let mut guard = self
             .sinks
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&norm)
-            .cloned()
-        {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|k, _| paths.iter().any(|(p, _)| p.eq_ignore_ascii_case(k)));
+        if let Some(existing) = guard.get(&norm).cloned() {
             return Some(existing);
         }
-        let (key, path) = Self::connected_paths()
+        let (key, path) = paths
             .into_iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(device))?;
         let sink = Arc::new(SwitchHdRumbleSink::for_device_path(key, path));
-        self.sinks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(norm, Arc::clone(&sink));
+        guard.insert(norm, Arc::clone(&sink));
         Some(sink)
+    }
+}
+
+type WiimoteRumbleWriter = Box<dyn Fn(bool) -> bool + Send + Sync>;
+
+/// Bridges verified Wii U Pro Controller (`057E:0330`, `layout::is_active`) single-bit rumble
+/// (`0x10`) onto Neuron's unified [`crate::haptics::Sink`] spine.
+pub struct WiimoteHapticsSink {
+    device_id: String,
+    last_on: std::sync::Mutex<Option<bool>>,
+    writer: WiimoteRumbleWriter,
+}
+
+impl WiimoteHapticsSink {
+    /// Construct a sink backed by a thread-safe 1-bit `0x10` rumble writer.
+    pub fn from_writer(
+        device_id: impl Into<String>,
+        writer: impl Fn(bool) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            device_id: device_id.into(),
+            last_on: std::sync::Mutex::new(None),
+            writer: Box::new(writer),
+        }
+    }
+
+    /// Construct a live sink targeting a specific OS HID [`crate::transport::DevicePath`].
+    pub fn for_device_path(
+        device_id: impl Into<String>,
+        path: crate::transport::DevicePath,
+    ) -> Self {
+        Self::from_writer(device_id, move |on| {
+            let Ok(tx) = crate::transport::open_path(&path) else {
+                return false;
+            };
+            let wire = tx.wire_lock();
+            let _wire = wire.as_ref().map(|w| w.acquire());
+            tx.write_output(&[WIIMOTE_OUT_RUMBLE, u8::from(on)]).is_ok()
+        })
+    }
+
+    fn emit_rumble(&self, on: bool) -> bool {
+        let class = if on {
+            crate::safety::WriteClass::HardwareConfig
+        } else {
+            crate::safety::WriteClass::BlackoutOrRelease
+        };
+        if crate::safety::gate_write(class, Some(VID_NINTENDO)).is_err() {
+            return false;
+        }
+        if let Ok(last) = self.last_on.lock() {
+            if *last == Some(on) {
+                return true;
+            }
+        }
+        let ok = (self.writer)(on);
+        if let Ok(mut last) = self.last_on.lock() {
+            *last = if ok { Some(on) } else { None };
+        }
+        ok
+    }
+}
+
+impl crate::haptics::Sink for WiimoteHapticsSink {
+    fn owns(&self, device: &str) -> bool {
+        device.eq_ignore_ascii_case(&self.device_id)
+    }
+
+    fn set(&self, device: &str, rumble: crate::haptics::Rumble) -> bool {
+        if !device.eq_ignore_ascii_case(&self.device_id) {
+            return false;
+        }
+        let on = (rumble.low.is_finite() && rumble.low >= 0.15)
+            || (rumble.high.is_finite() && rumble.high >= 0.15)
+            || (rumble.left_trigger.is_finite() && rumble.left_trigger >= 0.2)
+            || (rumble.right_trigger.is_finite() && rumble.right_trigger >= 0.2);
+        self.emit_rumble(on)
+    }
+}
+
+struct WiimoteHapticsRegistry {
+    sinks: std::sync::Mutex<std::collections::HashMap<String, Arc<WiimoteHapticsSink>>>,
+}
+
+impl WiimoteHapticsRegistry {
+    fn new() -> Self {
+        Self {
+            sinks: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Only extension-verified Wii U Pro paths (`layout::is_active`) expose rumble here so
+    /// unverified Wii Remote Plus units sharing `057E:0330` are never touched.
+    fn connected_paths() -> Vec<(String, crate::transport::DevicePath)> {
+        let Ok(devices) = crate::transport::enumerate() else {
+            return Vec::new();
+        };
+        devices
+            .into_iter()
+            .filter_map(|d| {
+                if d.vid != VID_NINTENDO || d.pid != PID_WIIMOTE_TR_OR_WIIU_PRO || d.output_len == 0 {
+                    return None;
+                }
+                let key = d.path.as_os_str().to_string_lossy().into_owned();
+                crate::layout::is_active(&key).then_some((key, d.path))
+            })
+            .collect()
+    }
+
+    fn sink_for(&self, device: &str) -> Option<Arc<WiimoteHapticsSink>> {
+        let paths = Self::connected_paths();
+        let norm = device.to_ascii_lowercase();
+        let mut guard = self
+            .sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|k, _| paths.iter().any(|(p, _)| p.eq_ignore_ascii_case(k)));
+        if let Some(existing) = guard.get(&norm).cloned() {
+            return Some(existing);
+        }
+        let (key, path) = paths
+            .into_iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(device))?;
+        let sink = Arc::new(WiimoteHapticsSink::for_device_path(key, path));
+        guard.insert(norm, Arc::clone(&sink));
+        Some(sink)
+    }
+}
+
+impl crate::haptics::Sink for WiimoteHapticsRegistry {
+    fn owns(&self, device: &str) -> bool {
+        Self::connected_paths()
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case(device))
+    }
+
+    fn set(&self, device: &str, rumble: crate::haptics::Rumble) -> bool {
+        let Some(sink) = self.sink_for(device) else {
+            return false;
+        };
+        sink.set(device, rumble)
     }
 }
 
@@ -2306,14 +2444,16 @@ impl crate::haptics::Sink for SharedSwitchHaptics {
     }
 }
 
-/// Register the dynamic Switch-family HD Rumble backend with both [`crate::haptics::Sink`]
-/// and [`crate::haptics::WidebandSink`] (idempotent).
+/// Register the dynamic Nintendo haptic backends (Switch HD Rumble on both
+/// [`crate::haptics::Sink`] and [`crate::haptics::WidebandSink`], plus verified Wii U Pro
+/// single-bit rumble on [`crate::haptics::Sink`]; idempotent).
 pub fn register_switch_haptics() {
     static REGISTERED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     REGISTERED.get_or_init(|| {
         let reg = Arc::new(SwitchHapticsRegistry::new());
         crate::haptics::register(Box::new(SharedSwitchHaptics(Arc::clone(&reg))));
         crate::haptics::register_wideband(Box::new(SharedSwitchHaptics(reg)));
+        crate::haptics::register(Box::new(WiimoteHapticsRegistry::new()));
     });
 }
 
@@ -2797,9 +2937,49 @@ mod tests {
         assert_eq!(count_after_stop, 3);
         assert!(sink.set_wideband("switch-pro-0", WidebandHaptic::OFF));
         assert_eq!(sink_log.lock().unwrap().len(), count_after_stop);
+        // Identical active frames also deduplicate cleanly (prevents spamming USB/BT).
+        let active_sample = WidebandHaptic { amplitude: 0.4, frequency_hz: 180.0, transient: 0.2 };
+        assert!(sink.set_wideband("switch-pro-0", active_sample));
+        assert!(sink.set_wideband("switch-pro-0", active_sample));
+        assert_eq!(sink_log.lock().unwrap().len(), count_after_stop + 1);
         let pkts = sink_log.lock().unwrap();
         assert_eq!(pkts[0][0], SWITCH_OUT_RUMBLE);
         assert_eq!(&pkts[2][2..10], &SWITCH_NEUTRAL_RUMBLE);
+    }
+
+    #[test]
+    fn wiimote_haptics_sink_deduplicates_thresholds_and_resets_on_io_error() {
+        use crate::haptics::{Rumble, Sink};
+        use std::sync::{atomic::AtomicBool, Mutex};
+
+        let fail = Arc::new(AtomicBool::new(false));
+        let fail_c = Arc::clone(&fail);
+        let writes: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let writes_c = Arc::clone(&writes);
+        let sink = WiimoteHapticsSink::from_writer("wiiu-pro-0", move |on| {
+            if fail_c.load(Ordering::Relaxed) {
+                return false;
+            }
+            writes_c.lock().unwrap().push(on);
+            true
+        });
+
+        assert!(sink.owns("WIIU-PRO-0"));
+        assert!(!sink.owns("other"));
+        // Gentle sub-threshold knob ridge stays silent on a 1-bit motor.
+        assert!(sink.set("wiiu-pro-0", Rumble { low: 0.08, high: 0.08, ..Rumble::OFF }));
+        assert!(sink.set("wiiu-pro-0", Rumble::OFF));
+        assert_eq!(*writes.lock().unwrap(), vec![false]);
+        // Active threshold turns motor on once; repeated active deduplicates.
+        assert!(sink.set("wiiu-pro-0", Rumble { low: 0.5, ..Rumble::OFF }));
+        assert!(sink.set("wiiu-pro-0", Rumble { high: 0.8, ..Rumble::OFF }));
+        assert_eq!(*writes.lock().unwrap(), vec![false, true]);
+        // Failed stop must clear cache so the next stop retries.
+        fail.store(true, Ordering::Relaxed);
+        assert!(!sink.set("wiiu-pro-0", Rumble::OFF));
+        fail.store(false, Ordering::Relaxed);
+        assert!(sink.set("wiiu-pro-0", Rumble::OFF));
+        assert_eq!(*writes.lock().unwrap(), vec![false, true, false]);
     }
 
     #[test]

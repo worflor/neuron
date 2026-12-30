@@ -1158,11 +1158,21 @@ struct WyvrnPump {
 
 #[cfg(windows)]
 fn friendly_haptic_label(path: &str, fallback: &str) -> String {
-    u16::from_str_radix(&neuron::controls::pid_from_path(path), 16)
+    let base = u16::from_str_radix(&neuron::controls::pid_from_path(path), 16)
         .map_or_else(
             |_| fallback.to_string(),
             |p| neuron::badge::name(neuron::registry::CanonicalPid::of(p)),
-        )
+        );
+    if neuron::sensa::requires_sensa_gate(path) && !neuron::sensa::sensa_writes_enabled() {
+        format!("{base} (locked: NEURON_SENSA_WRITE=1)")
+    } else {
+        base
+    }
+}
+
+fn any_sensa_gated(wb_devs: &[String]) -> bool {
+    !neuron::sensa::sensa_writes_enabled()
+        && wb_devs.iter().any(|d| neuron::sensa::requires_sensa_gate(d))
 }
 
 #[cfg(windows)]
@@ -1221,9 +1231,9 @@ impl WyvrnPump {
                 let mut st = wyvrn_status.lock().unwrap_or_else(PoisonError::into_inner);
                 st.catalog_games = catalog_games;
                 st.overlay_present = overlay_present;
-                st.wideband_sinks = wb_devs.iter().map(|d| friendly_haptic_label(d, "Sensa headset")).collect();
+                st.wideband_sinks = wb_devs.iter().map(|d| friendly_haptic_label(d, "Wideband haptics")).collect();
                 st.gamepad_sinks = pads.iter().map(|d| friendly_haptic_label(d, "Gamepad")).collect();
-                st.sensa_write_gated = !wb_devs.is_empty() && !neuron::sensa::sensa_writes_enabled();
+                st.sensa_write_gated = any_sensa_gated(&wb_devs);
             }
 
             struct ClearWyvrnPulse;
@@ -1413,9 +1423,9 @@ impl WyvrnPump {
                     st.event_count = adapter.event_count();
                     st.last_event = adapter.last_event().unwrap_or_default().to_string();
                     st.haptic_active = !active_wb.is_empty() || !active_pads.is_empty();
-                    st.wideband_sinks = wb_devs.iter().map(|d| friendly_haptic_label(d, "Sensa headset")).collect();
+                    st.wideband_sinks = wb_devs.iter().map(|d| friendly_haptic_label(d, "Wideband haptics")).collect();
                     st.gamepad_sinks = pads.iter().map(|d| friendly_haptic_label(d, "Gamepad")).collect();
-                    st.sensa_write_gated = !wb_devs.is_empty() && !neuron::sensa::sensa_writes_enabled();
+                    st.sensa_write_gated = any_sensa_gated(&wb_devs);
                 }
                 thread::sleep(Duration::from_millis(33));
             }
@@ -1987,9 +1997,9 @@ fn chroma_shm_roster_and_wyvrn(probe: Option<&ChromaShmProbe>) -> (Vec<String>, 
         return (
             Vec::new(),
             WyvrnStatus {
-                wideband_sinks: wb.iter().map(|d| friendly_haptic_label(d, "Sensa headset")).collect(),
+                wideband_sinks: wb.iter().map(|d| friendly_haptic_label(d, "Wideband haptics")).collect(),
                 gamepad_sinks: pads.iter().map(|d| friendly_haptic_label(d, "Gamepad")).collect(),
-                sensa_write_gated: !wb.is_empty() && !neuron::sensa::sensa_writes_enabled(),
+                sensa_write_gated: any_sensa_gated(&wb),
                 ..WyvrnStatus::default()
             },
         );
@@ -2074,15 +2084,25 @@ pub fn retry_chroma_broker_setup() {
 }
 
 /// Fire a short, safe tactile test pulse across connected haptic sinks (respecting `writes_paused`
-/// and `NEURON_SENSA_WRITE`), returning a concise honest status string for the UI.
+/// and `NEURON_SENSA_WRITE` for Kraken V4 Pro only; Switch Pro HD Rumble runs directly).
 pub fn test_haptics_pulse() -> String {
+    test_haptics_pulse_for(None)
+}
+
+/// Like [`test_haptics_pulse`], optionally scoped to one device path.
+pub fn test_haptics_pulse_for(target: Option<&str>) -> String {
     if neuron::writes::writes_paused() {
         return "device writes are paused".into();
     }
-    let pads = neuron::haptics::devices();
-    let wb = neuron::haptics::wideband_devices();
+    let matches_target = |d: &String| target.is_none_or(|t| d.eq_ignore_ascii_case(t));
+    let pads: Vec<String> = neuron::haptics::devices().into_iter().filter(matches_target).collect();
+    let wb: Vec<String> = neuron::haptics::wideband_devices().into_iter().filter(matches_target).collect();
     if pads.is_empty() && wb.is_empty() {
-        return "no haptic devices connected".into();
+        return if target.is_some() {
+            "no haptic backend for this device".into()
+        } else {
+            "no haptic devices connected".into()
+        };
     }
     let mut fired: Vec<String> = Vec::new();
     for pad in &pads {
@@ -2092,46 +2112,53 @@ pub fn test_haptics_pulse() -> String {
         fired.push(who);
     }
     let mut sensa_gated = false;
-    static SENSA_TEST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if !wb.is_empty() {
-        if neuron::sensa::sensa_writes_enabled() {
-            let gen = SENSA_TEST_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            let gain = haptics_intensity();
-            if gain <= 0.005 {
-                return if fired.is_empty() {
-                    "wideband intensity is 0% (muted)".into()
-                } else {
-                    format!("pulsed {} · wideband intensity is 0% (muted)", fired.join(" + "))
-                };
+    let wb_direct: Vec<String> = wb
+        .into_iter()
+        .filter(|dev| {
+            if neuron::sensa::requires_sensa_gate(dev) && !neuron::sensa::sensa_writes_enabled() {
+                sensa_gated = true;
+                return false;
             }
-            let pulse = neuron::haptics::WidebandHaptic {
-                amplitude: (0.45 * gain).clamp(0.0, 1.0),
-                frequency_hz: match active_wideband_profile() {
-                    neuron::haptics::TactileProfile::WidebandLra { resonant_hz, .. } => f32::from(resonant_hz),
-                    _ => 110.0,
-                },
-                transient: (0.5 * gain).clamp(0.0, 1.0),
+            // Avoid overlapping pulses when a wideband controller (e.g. Switch Pro) was already pulsed via `knob::demo`.
+            !pads.iter().any(|p| p.eq_ignore_ascii_case(dev))
+        })
+        .collect();
+    static WB_TEST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !wb_direct.is_empty() {
+        let gen = WB_TEST_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let gain = haptics_intensity();
+        if gain <= 0.005 {
+            return if fired.is_empty() {
+                "wideband intensity is 0% (muted)".into()
+            } else {
+                format!("pulsed {} · wideband intensity is 0% (muted)", fired.join(" + "))
             };
-            for dev in &wb {
-                let _ = neuron::haptics::set_wideband(dev, pulse);
+        }
+        let pulse = neuron::haptics::WidebandHaptic {
+            amplitude: (0.45 * gain).clamp(0.0, 1.0),
+            frequency_hz: match active_wideband_profile() {
+                neuron::haptics::TactileProfile::WidebandLra { resonant_hz, .. } => f32::from(resonant_hz),
+                _ => 110.0,
+            },
+            transient: (0.5 * gain).clamp(0.0, 1.0),
+        };
+        for dev in &wb_direct {
+            let _ = neuron::haptics::set_wideband(dev, pulse);
+        }
+        let wb_clone = wb_direct.clone();
+        let _ = crate::worker::spawn_detached("wideband-test-pulse-off", move || {
+            thread::sleep(Duration::from_millis(160));
+            if WB_TEST_GEN.load(Ordering::Acquire) != gen {
+                return;
             }
-            let wb_clone = wb.clone();
-            let _ = crate::worker::spawn_detached("sensa-test-pulse-off", move || {
-                thread::sleep(Duration::from_millis(160));
-                if SENSA_TEST_GEN.load(Ordering::Acquire) != gen {
-                    return;
-                }
-                for dev in &wb_clone {
-                    let _ = neuron::haptics::set_wideband(dev, neuron::haptics::WidebandHaptic::OFF);
-                }
-            });
-            for dev in &wb {
-                let who = u16::from_str_radix(&neuron::controls::pid_from_path(dev), 16)
-                    .map_or_else(|_| "Sensa headset".into(), |p| neuron::badge::name(neuron::registry::CanonicalPid::of(p)));
-                fired.push(who);
+            for dev in &wb_clone {
+                let _ = neuron::haptics::set_wideband(dev, neuron::haptics::WidebandHaptic::OFF);
             }
-        } else {
-            sensa_gated = true;
+        });
+        for dev in &wb_direct {
+            let who = u16::from_str_radix(&neuron::controls::pid_from_path(dev), 16)
+                .map_or_else(|_| "Wideband haptics".into(), |p| neuron::badge::name(neuron::registry::CanonicalPid::of(p)));
+            fired.push(who);
         }
     }
     if !fired.is_empty() && sensa_gated {

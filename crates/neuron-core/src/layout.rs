@@ -488,7 +488,7 @@ fn run_init_locked(t: &dyn crate::transport::Transport, layout: &Layout, report_
             while std::time::Instant::now() < deadline {
                 let mut rep = vec![0u8; report_len.max(64)];
                 if let Ok(n) = t.read_input(&mut rep, 20) {
-                    if rep[..n].starts_with(want) {
+                    if rep[..n.min(rep.len())].starts_with(want) {
                         got = true;
                         break;
                     }

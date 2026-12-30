@@ -49,6 +49,9 @@ component DeviceGlyph inherits Path {
         : root.kind == "output"
         // a speaker: driver box + cone + two sound waves — centred on x=13
         ? "M 5 10 L 9 10 L 14 5 L 14 21 L 9 16 L 5 16 Z M 17 9 A 4 4 0 0 1 17 17 M 19 6 A 7.5 7.5 0 0 1 19 20"
+        : root.kind == "pad"
+        // gamepad silhouette matching DeviceEmblem on the shared 0..24 viewbox
+        ? "M 7 7 H 17 Q 21 7 22 12 Q 23 18 20 18 Q 18 18 16 15 H 8 Q 6 18 4 18 Q 1 18 2 12 Q 3 7 7 7 Z M 5.5 11 H 9.5 M 7.5 9 V 13 M 15.5 10 V 10.5 M 17.5 12 V 12.5"
         // generic: a chassis with a port notch
         : "M 4 5 L 22 5 L 22 21 L 4 21 Z M 9 10 L 17 10";
 }
@@ -443,7 +446,8 @@ component DeviceLine inherits Rectangle {
         return root.d.storage != "" && room >= core-m.preferred-width + 13px + sto-m.preferred-width;
     }
     pure function show-fw(room: length) -> bool {
-        return room >= core-m.preferred-width + (root.d.storage != "" ? 13px + sto-m.preferred-width : 0px)
+        return root.d.firmware != "" && root.d.firmware != "—"
+            && room >= core-m.preferred-width + (root.d.storage != "" ? 13px + sto-m.preferred-width : 0px)
             + 13px + fw-m.preferred-width;
     }
     // A wireless mouse that hasn't spoken yet shows "—" for every live readout while the FEEL panel
@@ -581,7 +585,7 @@ component DeviceLine inherits Rectangle {
         // all slack, so this sits flush-right at the identical x on every device, full label intact. ──
         // A placeholder carries a real pid but is unclaimable — a `backup` on it can only fail, so
         // gate it out (!adopting) alongside the pid check.
-        if root.d.pid != "" && !root.d.adopting : VerticalLayout {
+        if root.d.pid != "" && !root.d.adopting && root.d.kind != "pad" : VerticalLayout {
             width: 72px;
             alignment: center;
             Button { text: "backup"; clicked => { root.backup(); } }
@@ -1465,8 +1469,90 @@ export component DevicePanel inherits VerticalLayout {
                     }
                 }
             }
+            // GAMEPAD / LAYOUT controller selected — live sticks, motion, calibration, and haptics.
+            if (State.selected-device-kind == "pad") : VerticalLayout {
+                spacing: 16px;
+                Card {
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 12px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            SectionTitle { text: "CONTROLLER"; }
+                            Rectangle { horizontal-stretch: 1; min-width: 8px; }
+                            Mono {
+                                text: State.selected-device-name;
+                                color: Theme.text-faint;
+                                overflow: elide;
+                                min-width: 0px;
+                                horizontal-stretch: 0;
+                            }
+                        }
+                        if State.pad-detail-line != "" : Mono {
+                            text: State.pad-detail-line;
+                            color: Theme.text-faint;
+                            wrap: word-wrap;
+                        }
+                        if State.pad-sticks-line != "" : Readout {
+                            key: "STICKS";
+                            value: State.pad-sticks-line;
+                        }
+                        if State.pad-motion-line != "" : Readout {
+                            key: "MOTION";
+                            value: State.pad-motion-line;
+                        }
+                        Divider {}
+                        HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 3px;
+                                Text {
+                                    text: "HAPTICS";
+                                    color: Theme.text-faint;
+                                    font-size: Theme.fs-small;
+                                    font-family: Theme.face;
+                                    letter-spacing: Theme.track-3;
+                                }
+                                Mono {
+                                    text: State.pad-haptics-line;
+                                    color: Theme.text-mid;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                Button {
+                                    text: "test pulse";
+                                    enabled: !State.writes-paused && State.pad-can-rumble;
+                                    clicked => { State.test-pad-pulse(); }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Button {
+                                text: "bind buttons";
+                                clicked => {
+                                    State.page = 2;
+                                    State.input-view = 0;
+                                }
+                            }
+                            Button {
+                                text: "radial & feel";
+                                clicked => {
+                                    State.page = 2;
+                                    State.input-view = 1;
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                }
+            }
             // HID peripheral (mouse / keyboard / fan / headset / generic) — the FEEL + ADVANCED control stack.
-            if (State.selected-device-kind != "" && State.selected-device-kind != "mic" && State.selected-device-kind != "output") : VerticalLayout {
+            if (State.selected-device-kind != "" && State.selected-device-kind != "mic" && State.selected-device-kind != "output" && State.selected-device-kind != "pad") : VerticalLayout {
                 spacing: 16px;
 
                 // ── FEEL — the EVERYDAY DECK: one cohesive, dense, at-a-glance card. DPI is the hero

@@ -122,7 +122,13 @@ export global State {
     in-out property <bool> selected-morph-learned: false;
     // the selected device's KIND drives which control cards the panel shows (a mic shows volume/mute,
     // a mouse shows DPI/polling/sniper). "" = nothing selected. Set on refresh + on select.
-    in-out property <string> selected-device-kind: ""; // mouse | keyboard | device | mic | output
+    in-out property <string> selected-device-kind: ""; // mouse | keyboard | device | mic | output | pad
+    in-out property <string> pad-sticks-line: "";
+    in-out property <string> pad-motion-line: "";
+    in-out property <string> pad-detail-line: "";
+    in-out property <string> pad-haptics-line: "";
+    in-out property <bool> pad-can-rumble: false;
+    callback test-pad-pulse();
     // the SELECTED device's capabilities (from its descriptor) — the panel shows a control only when
     // the device can actually do it. Set on selection from the chosen row's cap-* flags.
     in-out property <bool> sel-can-dpi: false;

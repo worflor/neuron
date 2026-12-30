@@ -6332,6 +6332,29 @@ pub fn install(app: &AppWindow) -> SharedRt {
     });
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
+        app.global::<State>().on_test_pad_pulse(move || {
+            use slint::Model;
+            let Some(app) = w.upgrade() else { return };
+            let st = app.global::<State>();
+            let idx = st.get_selected_device();
+            let msg = if idx >= 0 {
+                if let Some(row) = st.get_devices().row_data(idx as usize) {
+                    if row.kind == "pad" {
+                        crate::host::test_haptics_pulse_for(Some(row.id.as_str()))
+                    } else {
+                        "no controller selected".into()
+                    }
+                } else {
+                    "no controller selected".into()
+                }
+            } else {
+                "no controller selected".into()
+            };
+            st.set_status_line(msg.into());
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
         app.global::<State>().on_set_host_haptics_profile(move |idx| {
             crate::host::set_haptics_profile(idx);
             let clamped = crate::host::haptics_profile_idx();
@@ -7324,7 +7347,12 @@ pub fn install(app: &AppWindow) -> SharedRt {
     st.set_input_armed(neuron::action::input_armed());
     st.set_safety_notice(safety_notice_line().into());
     refresh_app_prefs(app);
-    st.set_pad_haptics_connected(!neuron::haptics::devices().is_empty() || !neuron::haptics::wideband_devices().is_empty());
+    st.set_pad_haptics_connected(
+        !neuron::haptics::devices().is_empty()
+            || neuron::haptics::wideband_devices()
+                .iter()
+                .any(|d| !neuron::sensa::requires_sensa_gate(d) || neuron::sensa::sensa_writes_enabled()),
+    );
     refresh_undo_state(app);
     refresh_weave_knobs(app);
     render_material_cards(app, 0.0);
@@ -8672,6 +8700,209 @@ fn with_shared_ret<T>(f: impl FnOnce(&SharedRt) -> T) -> Option<T> {
 
 /// EMERGENT audio endpoints — every mic (Capture) and every output/headset/sound-card (Render) the OS
 /// exposes, Razer or not, with no hardcoding. Rendered as device rows alongside the HID peripherals.
+fn pad_link_mode(path: &str) -> &'static str {
+    if path.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("gameinput#")) {
+        "gameinput"
+    } else if neuron::transport::is_bluetooth_path_str(path) {
+        "bluetooth"
+    } else {
+        "usb"
+    }
+}
+
+fn pad_display_name(path: &str, vid: u16, pid: u16) -> String {
+    if let Some(l) = neuron::layout::for_device(path, vid, pid) {
+        return l.name.clone();
+    }
+    if pid != 0 {
+        let named = neuron::badge::name(neuron::registry::CanonicalPid::of(pid));
+        let pid_hex = format!("{pid:04x}");
+        if !named.trim().is_empty()
+            && !named.eq_ignore_ascii_case(&pid_hex)
+            && !named.eq_ignore_ascii_case(&format!("pid {pid_hex}"))
+        {
+            return named;
+        }
+    }
+    "Controller".to_string()
+}
+
+fn pad_battery_for(path: &str) -> Option<(f32, bool)> {
+    neuron::sensors::snapshot().into_iter().find_map(|e| {
+        if e.device.eq_ignore_ascii_case(path) && e.key == "battery" {
+            if let neuron::sensors::Reading::Battery { level, charging } = e.reading {
+                return Some((level.clamp(0.0, 1.0), charging.unwrap_or(false)));
+            }
+        }
+        None
+    })
+}
+
+fn pad_rows() -> Vec<DeviceRow> {
+    let mut paths: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut insert = |p: String| {
+        let key = p.to_ascii_lowercase();
+        paths.entry(key).or_insert(p);
+    };
+    for (p, _) in neuron::analog::sticks() {
+        insert(p);
+    }
+    for e in neuron::sensors::snapshot() {
+        insert(e.device);
+    }
+    for p in neuron::haptics::devices() {
+        insert(p);
+    }
+    for p in neuron::haptics::wideband_devices() {
+        if !neuron::sensa::requires_sensa_gate(&p) {
+            insert(p);
+        }
+    }
+    let mut out = Vec::new();
+    for path in paths.into_values() {
+        if neuron::sensa::requires_sensa_gate(&path) {
+            continue;
+        }
+        let vid = u16::from_str_radix(&neuron::controls::vid_from_path(&path), 16).unwrap_or(0);
+        let pid = u16::from_str_radix(&neuron::controls::pid_from_path(&path), 16).unwrap_or(0);
+        let mode = pad_link_mode(&path);
+        let name = pad_display_name(&path, vid, pid);
+        let (battery, battery_frac, charging) = match pad_battery_for(&path) {
+            Some((lvl, chg)) => (format!("{:.0}%", lvl * 100.0), lvl, chg),
+            None => (String::new(), -1.0, false),
+        };
+        let pid_str = if pid != 0 { format!("{pid:04x}") } else { String::new() };
+        out.push(DeviceRow {
+            name: name.into(),
+            codename: "".into(),
+            pid: pid_str.into(),
+            mode: mode.into(),
+            connected: true,
+            firmware: "".into(),
+            dpi: "\u{2014}".into(),
+            polling: "\u{2014}".into(),
+            brightness: "\u{2014}".into(),
+            battery: battery.into(),
+            battery_frac,
+            charging,
+            storage: "".into(),
+            icon: "pad".into(),
+            kind: "pad".into(),
+            id: path.into(),
+            dialect: "".into(),
+            detail: format!("controller \u{00b7} {mode}").into(),
+            cap_dpi: false,
+            cap_poll: false,
+            cap_light: false,
+            cap_bright: false,
+            cap_bright_set: false,
+            cap_scroll: false,
+            cap_store: false,
+            cap_idle: false,
+            cap_plate: false,
+            cap_game_mode: false,
+            native_only: false,
+            cap_fan: false,
+            plate: "".into(),
+            adopting: false,
+            learned: false,
+            lighting_trust: 0,
+            light_refused: false,
+            lights_silent: false,
+            lit_by_lamparray: false,
+            led_rows: 0,
+            led_cols: 0,
+        });
+    }
+    out
+}
+
+fn clear_selected_pad_readouts(st: &State) {
+    st.set_pad_sticks_line("".into());
+    st.set_pad_motion_line("".into());
+    st.set_pad_detail_line("".into());
+    st.set_pad_haptics_line("".into());
+    st.set_pad_can_rumble(false);
+}
+
+fn refresh_selected_pad_readouts(st: &State, path: &str) {
+    let vid = u16::from_str_radix(&neuron::controls::vid_from_path(path), 16).unwrap_or(0);
+    let pid = u16::from_str_radix(&neuron::controls::pid_from_path(path), 16).unwrap_or(0);
+    let mode = pad_link_mode(path);
+    let detail = if let Some(layout) = neuron::layout::for_device(path, vid, pid) {
+        let cal_note = match neuron::layout::calibration_for(path) {
+            Some(c) if c.imu.is_some() && !c.axes.is_empty() => "per-unit stick + IMU calibration",
+            Some(c) if !c.axes.is_empty() => "per-unit stick calibration",
+            _ => "layout default bounds",
+        };
+        format!("{mode} \u{00b7} {} \u{00b7} {cal_note}", layout.name)
+    } else if mode == "gameinput" {
+        "gameinput \u{00b7} standard gamepad".to_string()
+    } else {
+        format!("{mode} \u{00b7} HID descriptor gamepad")
+    };
+    st.set_pad_detail_line(detail.into());
+
+    let mut sticks: Vec<neuron::analog::Stick> = neuron::analog::sticks()
+        .into_iter()
+        .filter(|(p, _)| p.eq_ignore_ascii_case(path))
+        .map(|(_, s)| s)
+        .collect();
+    sticks.sort_by_key(|s| s.axes);
+    let sticks_line = sticks
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| {
+            let tag = match idx {
+                0 => "L",
+                1 => "R",
+                _ => "S",
+            };
+            format!("{tag} ({:+.2}, {:+.2})", s.x, s.y)
+        })
+        .collect::<Vec<_>>()
+        .join("  \u{00b7}  ");
+    st.set_pad_sticks_line(sticks_line.into());
+
+    let motion_line = neuron::sensors::snapshot()
+        .into_iter()
+        .find_map(|e| {
+            if e.device.eq_ignore_ascii_case(path) && e.key == "motion" {
+                if let neuron::sensors::Reading::Motion {
+                    accel: [ax, ay, az],
+                    gyro: [gx, gy, gz],
+                } = e.reading
+                {
+                    return Some(format!(
+                        "accel ({ax:+.2}, {ay:+.2}, {az:+.2}) g \u{00b7} gyro ({:+.1}, {:+.1}, {:+.1}) \u{00b0}/s",
+                        gx.to_degrees(),
+                        gy.to_degrees(),
+                        gz.to_degrees(),
+                    ));
+                }
+            }
+            None
+        })
+        .unwrap_or_default();
+    st.set_pad_motion_line(motion_line.into());
+
+    let has_wb = neuron::haptics::wideband_devices()
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(path));
+    let has_pad = neuron::haptics::devices()
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(path));
+    let (haptics_line, can_rumble) = if has_wb {
+        ("HD Rumble \u{00b7} wideband actuator", true)
+    } else if has_pad {
+        ("rumble motor sink ready", true)
+    } else {
+        ("no motor backend registered", false)
+    };
+    st.set_pad_haptics_line(haptics_line.into());
+    st.set_pad_can_rumble(can_rumble);
+}
+
 fn audio_rows() -> Vec<DeviceRow> {
     use neuron::audio::Flow;
     let mut out = Vec::new();
@@ -8950,6 +9181,7 @@ fn select_device_at(app: &AppWindow, sh: &SharedRt, idx: i32) {
         st.set_sel_can_fan(false);
         st.set_fan_write_enabled(false);
         st.set_fan_status("".into());
+        clear_selected_pad_readouts(&st);
         reset_perf_sweep_state(&st, false);
         stamp_feel_baseline(&st);
         // MECHANICAL ADVANTAGES is per-SELECTED-device: nothing selected → the whole section is gone,
@@ -9049,7 +9281,11 @@ fn select_device_at(app: &AppWindow, sh: &SharedRt, idx: i32) {
         // Seiren (read-only) stays false here, so device.slint renders it as a live indicator, not a
         // toggle that would silently no-op against the firmware.
         st.set_device_mute_writable(kind == "output" || endpoint_mute_writable(&row.name));
+        clear_selected_pad_readouts(&st);
+    } else if kind == "pad" {
+        refresh_selected_pad_readouts(&st, row.id.as_str());
     } else {
+        clear_selected_pad_readouts(&st);
         // HID: point the runtime at this UNIT (pid parsed above; `row.id` is the physical unit's
         // path instance) + seed the FEEL fader from its live reads.
         let changed = {
@@ -9842,8 +10078,9 @@ fn apply_scanned_devices(
             led_cols: i32::from(d.led_cols),
         })
         .collect();
-    // 2) EMERGENT audio endpoints appended — mic + every output, generic over any hardware.
+    // 2) EMERGENT audio endpoints and connected controllers appended — generic over any hardware.
     rows.extend(audio_rows());
+    rows.extend(pad_rows());
     let st = app.global::<State>();
     use slint::Model;
     st.set_devices(ModelRc::new(VecModel::from(rows)));
@@ -13520,12 +13757,7 @@ pub fn refresh_host_status(app: &AppWindow) {
 
     let mut haptic_parts: Vec<String> = Vec::new();
     if !s.wyvrn.wideband_sinks.is_empty() {
-        let gate_note = if s.wyvrn.sensa_write_gated {
-            " (locked: unverified on hardware · opt in via NEURON_SENSA_WRITE=1)"
-        } else {
-            ""
-        };
-        haptic_parts.push(format!("wideband: {}{gate_note}", s.wyvrn.wideband_sinks.join(", ")));
+        haptic_parts.push(format!("wideband: {}", s.wyvrn.wideband_sinks.join(", ")));
     }
     if !s.wyvrn.gamepad_sinks.is_empty() {
         haptic_parts.push(format!("gamepad: {}", s.wyvrn.gamepad_sinks.join(", ")));
@@ -13535,8 +13767,39 @@ pub fn refresh_host_status(app: &AppWindow) {
     st.set_host_haptics_wideband(haptics_wideband);
     st.set_host_haptics_available(haptics_available);
     st.set_host_haptics_active(s.wyvrn.haptic_active);
-    st.set_host_haptics_line(haptic_parts.join(" · ").into());
-    st.set_pad_haptics_connected(!s.wyvrn.gamepad_sinks.is_empty());
+    st.set_host_haptics_line(haptic_parts.join(" \u{00b7} ").into());
+    st.set_pad_haptics_connected(
+        !s.wyvrn.gamepad_sinks.is_empty()
+            || s.wyvrn
+                .wideband_sinks
+                .iter()
+                .any(|label| !label.contains("NEURON_SENSA_WRITE")),
+    );
+    if st.get_selected_device_kind() == "pad" {
+        let idx = st.get_selected_device();
+        if idx >= 0 {
+            if let Some(vec) = st.get_devices().as_any().downcast_ref::<VecModel<DeviceRow>>() {
+                if let Some(mut row) = vec.row_data(idx as usize) {
+                    if row.kind == "pad" {
+                        refresh_selected_pad_readouts(&st, row.id.as_str());
+                        let (bat, frac, chg) = match pad_battery_for(row.id.as_str()) {
+                            Some((lvl, c)) => (format!("{:.0}%", lvl * 100.0), lvl, c),
+                            None => (String::new(), -1.0, false),
+                        };
+                        if row.battery.as_str() != bat
+                            || (row.battery_frac - frac).abs() > 0.001
+                            || row.charging != chg
+                        {
+                            row.battery = bat.into();
+                            row.battery_frac = frac;
+                            row.charging = chg;
+                            vec.set_row_data(idx as usize, row);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let owner_rows: Vec<SurfaceOwnerRow> = s
         .surface_owners

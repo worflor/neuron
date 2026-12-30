@@ -230,6 +230,18 @@ impl crate::haptics::Sink for RumbleSink {
     }
     fn set(&self, device: &str, r: crate::haptics::Rumble) -> bool {
         let Some(pad) = snapshot().into_iter().find(|p| p.0.path == device) else { return false };
+        let active = (r.low.is_finite() && r.low > 0.0)
+            || (r.high.is_finite() && r.high > 0.0)
+            || (r.left_trigger.is_finite() && r.left_trigger > 0.0)
+            || (r.right_trigger.is_finite() && r.right_trigger > 0.0);
+        let class = if active {
+            crate::safety::WriteClass::HardwareConfig
+        } else {
+            crate::safety::WriteClass::BlackoutOrRelease
+        };
+        if crate::safety::gate_write(class, Some(pad.0.vid)).is_err() {
+            return false;
+        }
         let params = [r.low, r.high, r.left_trigger, r.right_trigger];
         // SAFETY: `pad` holds its own reference until dropped at the end of this call.
         unsafe {

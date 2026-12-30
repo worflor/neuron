@@ -284,8 +284,13 @@ fn is_bluetooth_hid_path(lower: &str) -> bool {
 /// True when `path` identifies a Bluetooth Classic or BLE HID collection on Windows or Linux.
 #[must_use]
 pub fn is_bluetooth_path(path: &DevicePath) -> bool {
-    let s = path.as_os_str().to_string_lossy();
-    linux_bluetooth_unit(&s).is_some() || crate::ble_hid::is_windows_bluetooth_hid_path(&s)
+    is_bluetooth_path_str(&path.as_os_str().to_string_lossy())
+}
+
+/// String form of [`is_bluetooth_path`] for callers already holding a serialized path key.
+#[must_use]
+pub fn is_bluetooth_path_str(path: &str) -> bool {
+    linux_bluetooth_unit(path).is_some() || crate::ble_hid::is_windows_bluetooth_hid_path(path)
 }
 
 /// Regex-free by design (no new dependency): lowercase + segment filtering only.

@@ -602,12 +602,12 @@ pub fn pads(seconds: u64, rumble: bool) {
         true,
         |ev| {
             let Some(pid) = ev.pid else { return };
-            let pid = format!(":{pid}#");
+            let pid_hex = format!("{pid}");
             // A press edge (more controls down than before) buzzes the pad that sent it.
-            let before = held.insert(pid.clone(), ev.hits.len()).unwrap_or(0);
+            let before = held.insert(pid_hex.clone(), ev.hits.len()).unwrap_or(0);
             if rumble && ev.hits.len() > before {
                 for (path, _) in crate::analog::sticks() {
-                    if path.contains(&pid) {
+                    if pid_from_path(&path).eq_ignore_ascii_case(&pid_hex) {
                         let ok = crate::haptics::pulse(&path, crate::haptics::Rumble { low: 0.8, high: 0.8, left_trigger: 0.0, right_trigger: 0.0 }, 150);
                         println!("  press -> rumble {path}: {}", if ok { "sent" } else { "no motor backend" });
                         break;
