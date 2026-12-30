@@ -22,6 +22,10 @@ pub struct Layout {
     pub product_ids: Vec<u16>,
     /// The input report this layout describes (byte 0 of the report). Other reports are ignored.
     pub report_id: u8,
+    /// When true, this layout only decodes a device path after explicit runtime verification via
+    /// [`activate`] (used for shared PIDs such as `057E:0330`, Wii U Pro vs Wii Remote Plus).
+    #[serde(default)]
+    pub requires_activation: bool,
     #[serde(default)]
     pub buttons: Vec<ButtonBit>,
     #[serde(default)]
@@ -162,6 +166,34 @@ pub fn forget_calibration(device: &str) {
     if let Some(m) = CALIBRATIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
         m.remove(&key);
     }
+}
+
+static ACTIVE_PATHS: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+
+/// Mark `device` as verified for layouts declaring `requires_activation = true`.
+pub fn activate(device: &str) {
+    let key = device.to_ascii_lowercase();
+    let mut g = ACTIVE_PATHS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.get_or_insert_with(std::collections::HashSet::new).insert(key);
+}
+
+/// Clear runtime activation for `device` (on removal or when probing reveals another device).
+pub fn deactivate(device: &str) {
+    let key = device.to_ascii_lowercase();
+    if let Some(s) = ACTIVE_PATHS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+        s.remove(&key);
+    }
+}
+
+/// True when `device` is currently activated for `requires_activation` layouts.
+#[must_use]
+pub fn is_active(device: &str) -> bool {
+    let key = device.to_ascii_lowercase();
+    ACTIVE_PATHS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|s| s.contains(&key))
 }
 
 /// An axis: an unsigned little-endian bit field of the report, its raw range, and which
@@ -425,6 +457,8 @@ pub fn all() -> &'static [Layout] {
     })
 }
 
+static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Send a layout's start-up sequence. Each step is written as an output report padded to
 /// `report_len`. A step with a `reply` is re-sent up to five times, each waiting 100 ms for an input
 /// report starting with the reply, and fails the sequence if none ever comes (the retry rule SDL's
@@ -432,6 +466,11 @@ pub fn all() -> &'static [Layout] {
 /// short settle before the next.
 pub fn run_init(t: &dyn crate::transport::Transport, layout: &Layout, report_len: usize) -> anyhow::Result<()> {
     crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(layout.vendor_id))?;
+    let _init_guard = INIT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    run_init_locked(t, layout, report_len)
+}
+
+fn run_init_locked(t: &dyn crate::transport::Transport, layout: &Layout, report_len: usize) -> anyhow::Result<()> {
     for (i, step) in layout.init.iter().enumerate() {
         let mut buf = step.out.clone();
         if buf.len() < report_len {
@@ -464,10 +503,11 @@ pub fn run_init(t: &dyn crate::transport::Transport, layout: &Layout, report_len
     Ok(())
 }
 
-/// Whether layout start-up sequences may be sent (`NEURON_PAD_INIT`; see [`wake_silent_pads`]).
+/// Whether automatic layout start-up sequences are enabled (on by default; cold USB Switch Pro
+/// wake verified live on 2026-12-30; still subject to [`crate::safety::gate_write`]).
 #[must_use]
 pub fn pad_init_enabled() -> bool {
-    std::env::var_os("NEURON_PAD_INIT").is_some()
+    true
 }
 
 /// When each layout-described device last sent a report it describes, by `(vid, pid)`.
@@ -480,14 +520,10 @@ pub fn note_report(vid: u16, pid: u16) {
     g.get_or_insert_with(Default::default).insert((vid, pid), std::time::Instant::now());
 }
 
-/// Start every connected USB layout device that has a start-up sequence and hasn't streamed for
-/// two seconds. Bluetooth paths and devices another app keeps streaming are left alone. Gated
-/// behind `NEURON_PAD_INIT` until the USB handshake/stream start is verified on hardware (on
-/// 2026-09-30 every step answered on Switch Pro USB, yet no input stream was observed).
+/// Start every connected USB layout device that has a start-up sequence and isn't already
+/// streaming. Bluetooth paths, `requires_activation` shared-PID layouts, and devices another app
+/// keeps streaming are left alone; writes remain enforced by [`crate::safety::gate_write`].
 pub fn wake_silent_pads() {
-    if !pad_init_enabled() {
-        return;
-    }
     let Ok(infos) = crate::transport::enumerate() else { return };
     for i in infos {
         // The layout init sequences (e.g. Switch Pro 0x80 0x02) are USB-only; never spam BT pads.
@@ -495,7 +531,11 @@ pub fn wake_silent_pads() {
             continue;
         }
         let Some(layout) = find(i.vid, i.pid) else { continue };
-        if layout.init.is_empty() || i.output_len == 0 || !(i.usage_page == 0x01 && matches!(i.usage, 0x04 | 0x05)) {
+        if layout.requires_activation
+            || layout.init.is_empty()
+            || i.output_len == 0
+            || !(i.usage_page == 0x01 && matches!(i.usage, 0x04 | 0x05))
+        {
             continue;
         }
         let silent = LAST_REPORT
@@ -507,17 +547,36 @@ pub fn wake_silent_pads() {
         if !silent {
             continue;
         }
-        match crate::transport::open_path(&i.path).and_then(|t| run_init(t.as_ref(), layout, usize::from(i.output_len))) {
+        if crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(layout.vendor_id)).is_err() {
+            continue;
+        }
+        let _init_guard = INIT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(t) = crate::transport::open_path(&i.path) else {
+            continue;
+        };
+        // Re-check directly on the handle so a pad woken by another thread or app is left alone.
+        let mut buf = vec![0u8; 64.max(usize::from(i.input_len))];
+        if t.read_input(&mut buf, 120).is_ok_and(|n| n > 0 && buf[0] == layout.report_id) {
+            continue;
+        }
+        match run_init_locked(t.as_ref(), layout, usize::from(i.output_len)) {
             Ok(()) => eprintln!("[layout] started {} ({:04x}:{:04x})", layout.name, i.vid, i.pid),
             Err(e) => eprintln!("[layout] could not start {}: {e}", layout.name),
         }
     }
 }
 
-/// The layout for device `vid:pid`, if one is known.
+/// The layout for device `vid:pid`, if one is known (ignoring `requires_activation`).
 #[must_use]
 pub fn find(vid: u16, pid: u16) -> Option<&'static Layout> {
     all().iter().find(|l| l.claims(vid, pid))
+}
+
+/// The layout active for a specific `device` path and `vid:pid`. Layouts with
+/// `requires_activation = true` only match after [`activate`] has verified that unit.
+#[must_use]
+pub fn for_device(device: &str, vid: u16, pid: u16) -> Option<&'static Layout> {
+    all().iter().find(|l| l.claims(vid, pid) && (!l.requires_activation || is_active(device)))
 }
 
 #[cfg(test)]
@@ -617,8 +676,23 @@ mod tests {
         let outs: Vec<Vec<u8>> = l.init.iter().map(|s| s.out.clone()).collect();
         assert_eq!(outs[0], vec![0x80, 0x02], "handshake first");
         assert_eq!(l.init[0].reply.as_deref(), Some(&[0x81u8, 0x02][..]));
+        assert_eq!(l.init[1].reply.as_deref(), Some(&[0x81u8, 0x03][..]));
+        assert_eq!(l.init[2].reply.as_deref(), Some(&[0x81u8, 0x02][..]));
         assert_eq!(outs[outs.len() - 2][10..12], [0x03, 0x30], "selects full report mode");
+        assert_eq!(l.init[l.init.len() - 2].reply.as_deref(), Some(&[0x21u8][..]));
         assert_eq!(outs.last().unwrap(), &vec![0x80, 0x04], "and force-USB starts the stream");
+    }
+
+    #[test]
+    fn shared_pid_layout_requires_per_device_activation() {
+        let path = "test-shared-pid-057e-0330";
+        deactivate(path);
+        assert!(for_device(path, 0x057E, 0x0330).is_none());
+        assert!(for_device(path, 0x057E, 0x2009).is_some(), "Switch Pro needs no activation");
+        activate(path);
+        assert!(for_device(&path.to_ascii_uppercase(), 0x057E, 0x0330).is_some());
+        deactivate(path);
+        assert!(for_device(path, 0x057E, 0x0330).is_none());
     }
 
     #[test]

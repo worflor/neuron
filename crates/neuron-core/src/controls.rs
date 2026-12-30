@@ -37,8 +37,8 @@ pub enum Stream {
     Pointer,
     /// One HID collection's reports, by [`collection_id`] of its path.
     Collection(u32),
-    /// A pad delivered by a platform pad API.
-    Pad,
+    /// One pad delivered by a platform pad API, by [`collection_id`] of its unit path.
+    Pad(u32),
     /// Firmware-assigned private keys, delivered by the keyboard hook ([`crate::buttons`]).
     Private,
     /// Keys the keyboard or mouse hook took and delivered as their device ([`crate::intercept`]).
@@ -1954,7 +1954,9 @@ mod control_ref_tests {
         note_held("test:naga-kbd", Some(crate::registry::CanonicalPid::of(0xa8)), Stream::RawInput, &[]);
         note_held("test:naga-mouse", Some(crate::registry::CanonicalPid::of(0xa8)), Stream::RawInput, &[]);
         note_held("test:kbd", Some(crate::registry::CanonicalPid::of(0x221)), Stream::RawInput, &[]);
-        assert!(HELD.lock().unwrap().iter().all(|(s, _, _)| !s.starts_with("test:")));
+        assert!(HELD.lock().unwrap().iter().all(|(s, _, _)| {
+            !matches!(s.as_str(), "test:naga-kbd" | "test:naga-mouse" | "test:kbd")
+        }));
     }
 
     #[test]
@@ -4281,6 +4283,7 @@ pub(crate) mod win {
                         hid_preparsed.remove(&hdev);
                         hid_paths.remove(&hdev);
                         kbm_paths.remove(&hdev);
+                        crate::nintendo::schedule_reconcile();
                     }
                     if msg.hwnd == hwnd && msg.message == WM_INPUT_DEVICE_CHANGE && msg.wParam == GIDC_REMOVAL {
                         // A HID device left: whatever it held is released, and what was learned
@@ -4303,6 +4306,7 @@ pub(crate) mod win {
                             crate::analog::publish_sticks(&path, Vec::new());
                             crate::sensors::forget(&path);
                             crate::layout::forget_calibration(&path);
+                            crate::layout::deactivate(&path);
                             layout_battery_last.remove(&path);
                             layout_motion_at.remove(&path);
                             sensor_last.retain(|(p, _, _), _| *p != path);
@@ -4401,7 +4405,7 @@ pub(crate) mod win {
                                         let ids = u16::from_str_radix(&vid_from_path(&path), 16)
                                             .ok()
                                             .zip(u16::from_str_radix(&pid_from_path(&path), 16).ok());
-                                        let layout = ids.and_then(|(vid, pid)| crate::layout::find(vid, pid).map(|l| (l, vid, pid)));
+                                        let layout = ids.and_then(|(vid, pid)| crate::layout::for_device(&path, vid, pid).map(|l| (l, vid, pid)));
                                         if let Some((layout, vid, pid)) = layout {
                                             let Some(pad) = layout.decode_for(&path, &report) else {
                                                 break 'hid; // a report the layout doesn't describe
@@ -5006,5 +5010,54 @@ mod raw_input_filter_tests {
         assert!(!accept_raw_mouse(1, 0, 0));
         assert!(!accept_raw_mouse(1, 0x0001, crate::action::ACTION_SYNTH_SIG));
         assert!(!accept_raw_mouse(1, 0x0001, crate::intercept::INJECT_SIG));
+    }
+
+    #[test]
+    fn identical_gameinput_pads_keep_independent_hold_and_held_buckets() {
+        let pid = Some(crate::registry::CanonicalPid::of(0x543A));
+        let stream_a = super::Stream::Pad(super::collection_id("pad-a"));
+        let stream_b = super::Stream::Pad(super::collection_id("pad-b"));
+        assert_ne!(stream_a, stream_b);
+
+        let mut edges = super::HoldEdges::new();
+        let down_a = super::ControlEvent {
+            pid,
+            stream: stream_a,
+            hits: vec![(crate::pad::PAD_PAGE, crate::pad::button::SOUTH)],
+            raw: Vec::new(),
+        };
+        let down_b = super::ControlEvent {
+            pid,
+            stream: stream_b,
+            hits: vec![(crate::pad::PAD_PAGE, crate::pad::button::SOUTH)],
+            raw: Vec::new(),
+        };
+        let up_b = super::ControlEvent {
+            pid,
+            stream: stream_b,
+            hits: Vec::new(),
+            raw: Vec::new(),
+        };
+
+        assert_eq!(edges.edges(&down_a).len(), 1);
+        assert_eq!(edges.edges(&down_b).len(), 1);
+        let rel_b = edges.edges(&up_b);
+        assert_eq!(rel_b.len(), 1);
+        assert!(matches!(rel_b[0], super::InputEdge::Up(_)));
+        // Re-sending pad A's held button produces zero transitions; pad B releasing never cleared pad A.
+        assert!(edges.edges(&down_a).is_empty());
+
+        let src_a = format!("inject:{}:{stream_a:?}", down_a.pid_hex());
+        let src_b = format!("inject:{}:{stream_b:?}", down_b.pid_hex());
+        assert_ne!(src_a, src_b);
+        super::note_held(&src_a, pid, stream_a, &down_a.hits);
+        super::note_held(&src_b, pid, stream_b, &down_b.hits);
+        super::note_held(&src_b, pid, stream_b, &[]);
+        {
+            let g = super::HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(g.iter().any(|(s, p, h)| s == &src_a && *p == pid && h == &down_a.hits));
+            assert!(!g.iter().any(|(s, _, _)| s == &src_b));
+        }
+        super::note_held(&src_a, pid, stream_a, &[]);
     }
 }

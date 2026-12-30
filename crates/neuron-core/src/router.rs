@@ -627,9 +627,9 @@ fn classify_windows_metadata(
 pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeHint> {
     let vid = candidate.link.vid;
     let pid = candidate.link.pid;
-    let mut hints = if let Some(map) = candidate.report_map.as_deref() {
+    let mut hints = if let Some(map) = candidate.report_map() {
         classify_descriptor(vid, Some(map), candidate.feature_len)
-    } else if let Some(meta) = candidate.hid_meta.as_deref() {
+    } else if let Some(meta) = candidate.hid_meta() {
         classify_windows_metadata(
             vid,
             meta,
@@ -661,7 +661,7 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
     if dualsense::is_dualsense(vid, pid) && !hints.contains(&DescriptorProbeHint::DualSense) {
         let dualsense_shape = candidate.output_len >= 48
             || (candidate.usage_page == USAGE_PAGE_GENERIC_DESKTOP && candidate.usage == 0x05)
-            || candidate.report_map.as_deref().is_some_and(|m| {
+            || candidate.report_map().is_some_and(|m| {
                 m.fields
                     .values()
                     .flatten()
@@ -669,7 +669,7 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
                     || m.fields.contains_key(&(ReportKind::Output, dualsense::DUALSENSE_USB_REPORT_ID))
                     || m.fields.contains_key(&(ReportKind::Output, dualsense::DUALSENSE_BT_REPORT_ID))
             })
-            || candidate.hid_meta.as_deref().is_some_and(|m| {
+            || candidate.hid_meta().is_some_and(|m| {
                 m.fields.iter().any(|f| {
                     hid_meta_top_usage(m, f.link_collection) == (USAGE_PAGE_GENERIC_DESKTOP, 0x05)
                         || (f.kind == MetaReportKind::Output
@@ -980,7 +980,7 @@ pub fn classify_candidate(candidate: &CandidateEndpoint) -> Vec<DescriptorProbeH
         }
     }
 
-    if candidate.report_map.is_some() {
+    if candidate.report_map().is_some() {
         if hints.len() > 1 {
             hints.retain(|h| *h != DescriptorProbeHint::GenericHid);
         }
@@ -1153,8 +1153,8 @@ fn generic_backend(
 ) -> Box<dyn CapabilityBackend> {
     Box::new(GenericHidBackend {
         name: active_candidate.and_then(|c| c.name.clone()),
-        report_map: active_candidate.and_then(|c| c.report_map.clone()),
-        hid_meta: active_candidate.and_then(|c| c.hid_meta.clone()),
+        report_map: active_candidate.and_then(CandidateEndpoint::report_map_arc),
+        hid_meta: active_candidate.and_then(CandidateEndpoint::hid_meta_arc),
         has_haptics: hints.contains(&DescriptorProbeHint::HidHaptics),
     })
 }
@@ -1397,39 +1397,106 @@ pub fn redact_identifier_sha256(prefix: &str, value: &str) -> String {
     hex
 }
 
-/// One candidate OS HID endpoint supplied to [`UniversalDeviceRouter::route`] or
-/// [`UniversalSession::reconcile`].
-#[derive(Debug, Clone)]
-pub struct CandidateEndpoint {
-    pub link: TransportLink,
+/// Cold/shared per-endpoint descriptor, OS path, and Report-ID length metadata stored behind an
+/// `Arc` on [`CandidateEndpoint`] so the hot routing record stays compact (`<= 168B` on 64-bit)
+/// and cloning into `sibling_endpoints` is a refcount bump.
+#[derive(Debug, Clone, Default)]
+pub struct CandidateEndpointMeta {
     /// Exact OS HID path for this specific top-level collection (distinct across sibling TLCs
     /// even when `link.os_unit_key` is a shared Windows ContainerId or Linux `path_instance`).
     pub device_path: Option<crate::transport::DevicePath>,
-    pub name: Option<String>,
-    pub report_map: Option<std::sync::Arc<CompiledReportMap>>,
+    pub report_map: Option<Arc<CompiledReportMap>>,
     /// Normalized Windows `HidP_*` preparsed metadata (no raw bit offsets; zero kernel driver).
-    pub hid_meta: Option<std::sync::Arc<research::Metadata>>,
-    pub usage_page: u16,
-    pub usage: u16,
-    pub input_len: u16,
-    pub output_len: u16,
-    pub feature_len: u16,
+    pub hid_meta: Option<Arc<research::Metadata>>,
     /// Per-Report-ID Feature report lengths (wire bytes, Report ID included) when known.
     pub feature_reports: BTreeMap<u8, u16>,
     /// Per-Report-ID Output report lengths (wire bytes, Report ID included) when known.
     pub output_reports: BTreeMap<u8, u16>,
 }
 
+impl CandidateEndpointMeta {
+    /// True when no optional path, descriptor, metadata, or per-ID report length is populated.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.device_path.is_none()
+            && self.report_map.is_none()
+            && self.hid_meta.is_none()
+            && self.feature_reports.is_empty()
+            && self.output_reports.is_empty()
+    }
+
+    /// Wrap non-empty metadata in `Some(Arc::new(self))`; returns `None` without allocating when empty.
+    #[must_use]
+    pub fn into_opt_arc(self) -> Option<Arc<Self>> {
+        (!self.is_empty()).then(|| Arc::new(self))
+    }
+}
+
+/// One candidate OS HID endpoint supplied to [`UniversalDeviceRouter::route`] or
+/// [`UniversalSession::reconcile`].
+#[derive(Debug, Clone)]
+pub struct CandidateEndpoint {
+    pub link: TransportLink,
+    pub name: Option<String>,
+    pub usage_page: u16,
+    pub usage: u16,
+    pub input_len: u16,
+    pub output_len: u16,
+    pub feature_len: u16,
+    pub extra: Option<Arc<CandidateEndpointMeta>>,
+}
+
 impl CandidateEndpoint {
+    #[must_use]
+    pub fn device_path(&self) -> Option<&crate::transport::DevicePath> {
+        self.extra.as_deref().and_then(|m| m.device_path.as_ref())
+    }
+
+    #[must_use]
+    pub fn report_map(&self) -> Option<&CompiledReportMap> {
+        self.extra.as_deref().and_then(|m| m.report_map.as_deref())
+    }
+
+    #[must_use]
+    pub fn report_map_arc(&self) -> Option<Arc<CompiledReportMap>> {
+        self.extra.as_deref().and_then(|m| m.report_map.clone())
+    }
+
+    #[must_use]
+    pub fn hid_meta(&self) -> Option<&research::Metadata> {
+        self.extra.as_deref().and_then(|m| m.hid_meta.as_deref())
+    }
+
+    #[must_use]
+    pub fn hid_meta_arc(&self) -> Option<Arc<research::Metadata>> {
+        self.extra.as_deref().and_then(|m| m.hid_meta.clone())
+    }
+
+    #[must_use]
+    pub fn feature_reports(&self) -> Option<&BTreeMap<u8, u16>> {
+        self.extra
+            .as_deref()
+            .map(|m| &m.feature_reports)
+            .filter(|m| !m.is_empty())
+    }
+
+    #[must_use]
+    pub fn output_reports(&self) -> Option<&BTreeMap<u8, u16>> {
+        self.extra
+            .as_deref()
+            .map(|m| &m.output_reports)
+            .filter(|m| !m.is_empty())
+    }
+
     /// True if this collection declares a Feature report for `report_id` of at least `min_len`
     /// wire bytes. Falls back to `feature_len >= min_len` only when no per-ID descriptor map
     /// (`feature_reports`, `report_map`, or `hid_meta`) is available.
     #[must_use]
     pub fn supports_feature_report(&self, report_id: u8, min_len: u16) -> bool {
-        if !self.feature_reports.is_empty() {
-            return self.feature_reports.get(&report_id).copied().unwrap_or(0) >= min_len;
+        if let Some(reports) = self.feature_reports() {
+            return reports.get(&report_id).copied().unwrap_or(0) >= min_len;
         }
-        if let Some(map) = self.report_map.as_deref() {
+        if let Some(map) = self.report_map() {
             if let Some(pipe) = map
                 .vendor_pipes
                 .iter()
@@ -1447,7 +1514,7 @@ impl CandidateEndpoint {
                     && self.feature_len >= min_len;
             }
         }
-        if let Some(meta) = self.hid_meta.as_deref() {
+        if let Some(meta) = self.hid_meta() {
             let has_any_feature = meta.fields.iter().any(|f| f.kind == MetaReportKind::Feature);
             if has_any_feature {
                 return meta
@@ -1465,10 +1532,10 @@ impl CandidateEndpoint {
     /// (`output_reports`, `report_map`, or `hid_meta`) is available.
     #[must_use]
     pub fn supports_output_report(&self, report_id: u8, min_len: u16) -> bool {
-        if !self.output_reports.is_empty() {
-            return self.output_reports.get(&report_id).copied().unwrap_or(0) >= min_len;
+        if let Some(reports) = self.output_reports() {
+            return reports.get(&report_id).copied().unwrap_or(0) >= min_len;
         }
-        if let Some(map) = self.report_map.as_deref() {
+        if let Some(map) = self.report_map() {
             if let Some(pipe) = map
                 .vendor_pipes
                 .iter()
@@ -1486,7 +1553,7 @@ impl CandidateEndpoint {
                     && self.output_len >= min_len;
             }
         }
-        if let Some(meta) = self.hid_meta.as_deref() {
+        if let Some(meta) = self.hid_meta() {
             let has_any_output = meta.fields.iter().any(|f| f.kind == MetaReportKind::Output);
             if has_any_output {
                 return meta
@@ -1576,14 +1643,14 @@ fn rank_with_hints<'a>(c: &'a CandidateEndpoint, hints: &[DescriptorProbeHint]) 
     (
         best_hint,
         wooting_collection_tiebreak(c.usage_page),
-        c.report_map.is_some(),
+        c.report_map().is_some(),
         c.feature_len,
         c.output_len,
         c.input_len,
         c.usage_page,
         c.usage,
         std::cmp::Reverse(c.link.os_unit_key.as_str()),
-        std::cmp::Reverse(c.device_path.as_ref().map(|p| p.as_os_str())),
+        std::cmp::Reverse(c.device_path().map(|p| p.as_os_str())),
     )
 }
 
@@ -1769,14 +1836,14 @@ impl<'a> GroupIndex<'a> {
                 ca.usage_page,
                 ca.usage,
                 ca.link.os_unit_key.as_str(),
-                ca.device_path.as_ref().map(|p| p.as_os_str()),
+                ca.device_path().map(|p| p.as_os_str()),
             )
                 .cmp(&(
                     std::cmp::Reverse(hb),
                     cb.usage_page,
                     cb.usage,
                     cb.link.os_unit_key.as_str(),
-                    cb.device_path.as_ref().map(|p| p.as_os_str()),
+                    cb.device_path().map(|p| p.as_os_str()),
                 ))
         });
         sibling_idxs
@@ -1803,7 +1870,7 @@ pub fn schema_source_for(candidate: Option<&CandidateEndpoint>) -> SchemaSource 
     let Some(c) = candidate else {
         return SchemaSource::CapsOnly;
     };
-    if let Some(map) = c.report_map.as_deref() {
+    if let Some(map) = c.report_map() {
         return match map.origin {
             crate::transport::hid_schema::ReportMapOrigin::RawDescriptor => {
                 SchemaSource::RawDescriptorMap
@@ -1813,7 +1880,7 @@ pub fn schema_source_for(candidate: Option<&CandidateEndpoint>) -> SchemaSource 
             }
         };
     }
-    if c.hid_meta.is_some() {
+    if c.hid_meta().is_some() {
         SchemaSource::WindowsHidParser
     } else {
         SchemaSource::CapsOnly
@@ -1944,7 +2011,7 @@ impl UniversalDeviceRouter {
             | DescriptorProbeHint::UsbScale
             | DescriptorProbeHint::PcSensorFootSwitch => true,
             DescriptorProbeHint::HidUps
-            | DescriptorProbeHint::HidTelephony => candidate.report_map.is_some(),
+            | DescriptorProbeHint::HidTelephony => candidate.report_map().is_some(),
             // Explicitly classified non-wire / descriptor-only / passive hints (no wildcard arm so
             // any new `DescriptorProbeHint` fails to compile until wired here):
             DescriptorProbeHint::Razer
@@ -1991,7 +2058,7 @@ impl UniversalDeviceRouter {
                                 USAGE_PAGE_WOOTING_ANALOG_V2 => Some(HallEffectProtocol::WootingV2),
                                 USAGE_PAGE_WOOTING_ANALOG_V1 => Some(HallEffectProtocol::WootingV1),
                                 USAGE_PAGE_WOOTING_ARM_CFG => Some(HallEffectProtocol::WootingArmCfg),
-                                _ => candidate.report_map.as_ref().and_then(|m| {
+                                _ => candidate.report_map().and_then(|m| {
                                     if m.vendor_pipes.iter().any(|p| p.usage_page == USAGE_PAGE_WOOTING_ANALOG_V2) {
                                         Some(HallEffectProtocol::WootingV2)
                                     } else if m.vendor_pipes.iter().any(|p| p.usage_page == USAGE_PAGE_WOOTING_ARM_CFG) {
@@ -2065,8 +2132,7 @@ impl UniversalDeviceRouter {
                             }
                             let uses_ids = transport.output_report_len(0x01).is_some()
                                 || candidate
-                                    .report_map
-                                    .as_ref()
+                                    .report_map()
                                     .is_some_and(|m| m.kind_uses_report_ids(ReportKind::Output));
                             let report_id = if uses_ids { 0x01 } else { 0x00 };
                             return Some(Box::new(crate::budget_peripherals::BragiBackend::new(
@@ -2149,8 +2215,7 @@ impl UniversalDeviceRouter {
                             }
                             let uses_ids = transport.output_report_len(0x03).is_some()
                                 || candidate
-                                    .report_map
-                                    .as_ref()
+                                    .report_map()
                                     .is_some_and(|m| m.kind_uses_report_ids(ReportKind::Output));
                             let report_id = if uses_ids { 0x03 } else { 0x00 };
                             return Some(Box::new(crate::argb_ecosystem::AsusRogWirelessBackend::new(
@@ -2474,7 +2539,7 @@ impl UniversalDeviceRouter {
                             }
                         }
                         DescriptorProbeHint::HidHaptics => {
-                            if let Some(map) = &candidate.report_map {
+                            if let Some(map) = candidate.report_map() {
                                 if let Some(ctrl) =
                                     SimpleHapticsController::discover(map, candidate.name.clone())
             .map(|c| c.with_vid(Some(candidate.link.vid)))
@@ -2496,8 +2561,7 @@ impl UniversalDeviceRouter {
                                 continue;
                             }
                             let uses_ids = candidate
-                                .report_map
-                                .as_ref()
+                                .report_map()
                                 .is_some_and(|m| m.kind_uses_report_ids(ReportKind::Output));
                             let report_id = if uses_ids { 0x01 } else { 0x00 };
                             let cells = if uses_ids {
@@ -2520,7 +2584,7 @@ impl UniversalDeviceRouter {
                             ));
                         }
                         DescriptorProbeHint::HidUps => {
-                            if let Some(map) = &candidate.report_map {
+                            if let Some(map) = candidate.report_map() {
                                 if let Some(parser) = crate::hid_ups::HidUpsParser::discover(map) {
                                     return Some(Box::new(crate::hid_ups::HidUpsBackend::new(
                                         candidate.name.clone(),
@@ -2531,7 +2595,7 @@ impl UniversalDeviceRouter {
                             }
                         }
                         DescriptorProbeHint::HidTelephony => {
-                            if let Some(map) = &candidate.report_map {
+                            if let Some(map) = candidate.report_map() {
                                 if let Some(ctrl) =
                                     crate::hid_telephony::HidTelephonyController::discover(map)
                                 {
@@ -2562,7 +2626,7 @@ impl UniversalDeviceRouter {
         }
         // Fallback when only HidHaptics matched (needs_wire == false).
         if hints.contains(&DescriptorProbeHint::HidHaptics) {
-            if let Some(map) = &candidate.report_map {
+            if let Some(map) = candidate.report_map() {
                 if let Some(ctrl) = SimpleHapticsController::discover(map, candidate.name.clone()) {
             let ctrl = ctrl.with_vid(Some(candidate.link.vid));
                     return Some(Box::new(ctrl));
@@ -2730,7 +2794,7 @@ impl UniversalSession {
                                 g.members
                                     .iter()
                                     .copied()
-                                    .find(|&idx| index.permitted[idx].device_path.as_ref() == Some(p))
+                                    .find(|&idx| index.permitted[idx].device_path() == Some(p))
                             })
                         })
                         .or(best_idx);
@@ -2739,7 +2803,7 @@ impl UniversalSession {
                         || existing.sibling_endpoints.iter().zip(&sibling_idxs).any(|(a, &idx)| {
                             let b = index.permitted[idx];
                             a.link.os_unit_key != b.link.os_unit_key
-                                || a.device_path != b.device_path
+                                || a.device_path() != b.device_path()
                                 || a.usage_page != b.usage_page
                                 || a.usage != b.usage
                                 || a.input_len != b.input_len
@@ -2782,7 +2846,7 @@ impl UniversalSession {
                 existing.hints = hints;
                 existing.best_hints = best_hints_slice.to_vec();
                 existing.active_device_path =
-                    opened_idx.and_then(|i| index.permitted[i].device_path.clone());
+                    opened_idx.and_then(|i| index.permitted[i].device_path().cloned());
                 existing.raw_backend = raw_backend;
                 existing.sibling_endpoints = index.siblings_for_indices(&sibling_idxs);
                 existing.auxiliary_backends = auxiliary_backends;
@@ -2805,7 +2869,7 @@ impl UniversalSession {
                         hints,
                         best_hints: best_hints_slice.to_vec(),
                         active_device_path: opened_idx
-                            .and_then(|i| index.permitted[i].device_path.clone()),
+                            .and_then(|i| index.permitted[i].device_path().cloned()),
                         raw_backend,
                         sibling_endpoints,
                         auxiliary_backends,
@@ -2913,18 +2977,14 @@ mod tests {
                 os_battery: None,
             },
             name: Some("Razer Audio".into()),
-            device_path: None,
-            report_map: None,
-            hid_meta: None,
             usage_page,
             usage,
             input_len: 0,
             output_len: 0,
             feature_len,
-            feature_reports: BTreeMap::new(),
-            output_reports: BTreeMap::new(),
+            extra: None,
+        }
     }
-}
 
 #[test]
 fn windows_hid_meta_classifies_nested_usages_and_populates_generic_caps() {
@@ -2992,7 +3052,11 @@ fn windows_hid_meta_classifies_nested_usages_and_populates_generic_caps() {
 
     // Top-level HIDP_CAPS says generic vendor/desktop, but HidP_* metadata exposes UPS + battery.
     let mut ep = cap_candidate(0x051D, 0x0001, 0x0000, 0);
-    ep.hid_meta = Some(std::sync::Arc::new(meta));
+    ep.extra = CandidateEndpointMeta {
+        hid_meta: Some(std::sync::Arc::new(meta)),
+        ..CandidateEndpointMeta::default()
+    }
+    .into_opt_arc();
     let routed = UniversalDeviceRouter::route(&[ep], |_, _| None);
     assert_eq!(routed.len(), 1);
     assert_eq!(routed[0].schema_source, SchemaSource::WindowsHidParser);

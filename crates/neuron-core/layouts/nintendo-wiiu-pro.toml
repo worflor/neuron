@@ -14,6 +14,9 @@ name = "Nintendo Wii U Pro Controller"
 vendor_id = 0x057E
 product_ids = [0x0330]
 report_id = 0x34
+# PID 0x0330 is shared with Wii Remote Plus (RVL-CNT-01-TR); activate per device path only after
+# reading extension ID 0x04A400FA confirms a Wii U Pro Controller.
+requires_activation = true
 
 # Extension bytes 8..10 sit at report bytes 11..13; pressed clears the bit (active-low).
 [[buttons]]

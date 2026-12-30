@@ -498,16 +498,12 @@ fn desk_rescue_routing_and_community_pain_point_codecs() {
             os_battery: None,
         },
         name: Some("Stream Dock N3".into()),
-        device_path: None,
-        report_map: None,
-        hid_meta: None,
         usage_page: USAGE_PAGE_STREAM_DOCK,
         usage: USAGE_STREAM_DOCK,
         input_len: 512,
         output_len: 1024,
         feature_len: 0,
-        feature_reports: std::collections::BTreeMap::new(),
-        output_reports: std::collections::BTreeMap::new(),
+        extra: None,
     };
     let pedal = CandidateEndpoint {
         link: TransportLink {
@@ -521,16 +517,12 @@ fn desk_rescue_routing_and_community_pain_point_codecs() {
             os_battery: None,
         },
         name: Some("VEC Infinity Foot Pedal".into()),
-        device_path: None,
-        report_map: None,
-        hid_meta: None,
         usage_page: 0x000C,
         usage: 0x0001,
         input_len: 2,
         output_len: 0,
         feature_len: 0,
-        feature_reports: std::collections::BTreeMap::new(),
-        output_reports: std::collections::BTreeMap::new(),
+        extra: None,
     };
 
     let probed = UniversalDeviceRouter::route(&[stream_dock, pedal], |cand, hints| {
@@ -641,16 +633,12 @@ fn all_expanded_niche_and_retro_backends_route_cleanly() {
                 os_battery: None,
             },
             name: Some(name.into()),
-            device_path: None,
-            report_map: None,
-            hid_meta: None,
             usage_page: up,
             usage: u,
             input_len: in_len,
             output_len: out_len,
             feature_len: out_len,
-            feature_reports: std::collections::BTreeMap::new(),
-            output_reports: std::collections::BTreeMap::new(),
+            extra: None,
         })
         .collect();
 
@@ -695,16 +683,12 @@ fn composite_devices_respect_priority_and_shape_guards() {
             os_battery: None,
         },
         name: Some("Logitech R500".into()),
-        device_path: None,
-        report_map: None,
-        hid_meta: None,
         usage_page: 0xFF00,
         usage: 0x0001,
         input_len: 20,
         output_len: 20,
         feature_len: 0,
-        feature_reports: std::collections::BTreeMap::new(),
-        output_reports: std::collections::BTreeMap::new(),
+        extra: None,
     };
     let h_hidpp = classify_candidate(&r500_hidpp);
     assert_eq!(h_hidpp.first().copied(), Some(DescriptorProbeHint::Hidpp20));
@@ -738,16 +722,12 @@ fn composite_devices_respect_priority_and_shape_guards() {
             os_battery: None,
         },
         name: Some("Flirc".into()),
-        device_path: None,
-        report_map: None,
-        hid_meta: None,
         usage_page: 0x0001,
         usage: 0x0006,
         input_len: 8,
         output_len: 1,
         feature_len: 0,
-        feature_reports: std::collections::BTreeMap::new(),
-        output_reports: std::collections::BTreeMap::new(),
+        extra: None,
     };
     assert!(!classify_candidate(&flirc_kb).contains(&DescriptorProbeHint::MediaRemote));
 
@@ -764,16 +744,12 @@ fn composite_devices_respect_priority_and_shape_guards() {
             os_battery: None,
         },
         name: Some("SpaceMouse Compact".into()),
-        device_path: None,
-        report_map: None,
-        hid_meta: None,
         usage_page: 0x0001,
         usage: 0x0008,
         input_len: 13,
         output_len: 2,
         feature_len: 0,
-        feature_reports: std::collections::BTreeMap::new(),
-        output_reports: std::collections::BTreeMap::new(),
+        extra: None,
     };
     let sm_hints = classify_candidate(&sm);
     assert_eq!(sm_hints.first().copied(), Some(DescriptorProbeHint::SpaceMouse));
@@ -793,16 +769,12 @@ fn composite_devices_respect_priority_and_shape_guards() {
             os_battery: None,
         },
         name: Some("Pro Controller".into()),
-        device_path: None,
-        report_map: None,
-        hid_meta: None,
         usage_page: 0x0001,
         usage: 0x0005,
         input_len: 64,
         output_len: 64,
         feature_len: 0,
-        feature_reports: std::collections::BTreeMap::new(),
-        output_reports: std::collections::BTreeMap::new(),
+        extra: None,
     };
     let backend = UniversalDeviceRouter::open_live_backend(
         &sw,
@@ -826,16 +798,12 @@ fn composite_devices_respect_priority_and_shape_guards() {
             os_battery: None,
         },
         name: Some("Custom V-USB Device".into()),
-        device_path: None,
-        report_map: None,
-        hid_meta: None,
         usage_page: 0xFF00,
         usage: 0x0001,
         input_len: 8,
         output_len: 8,
         feature_len: 8,
-        feature_reports: std::collections::BTreeMap::new(),
-        output_reports: std::collections::BTreeMap::new(),
+        extra: None,
     };
     assert!(UniversalDeviceRouter::open_live_backend(
         &vusb_unknown,
@@ -869,16 +837,12 @@ fn composite_devices_respect_priority_and_shape_guards() {
             os_battery: None,
         },
         name: Some("Focus 40 Blue".into()),
-        device_path: None,
-        report_map: None,
-        hid_meta: None,
         usage_page: 0x0041,
         usage: 0x0001,
         input_len: 41,
         output_len: 0,
         feature_len: 0,
-        feature_reports: std::collections::BTreeMap::new(),
-        output_reports: std::collections::BTreeMap::new(),
+        extra: None,
     };
     assert!(UniversalDeviceRouter::open_live_backend(
         &braille_zero_out,

@@ -129,8 +129,8 @@ pub fn start_platform_sources() {
         crate::sensa::register_wideband();
         crate::nintendo::register_switch_haptics();
         crate::worker::spawn_detached(
-            "neuron-switch-cal",
-            crate::nintendo::probe_and_register_switch_calibrations,
+            "neuron-nintendo-reconcile",
+            crate::nintendo::reconcile_connected_controllers,
         );
         #[cfg(windows)]
         {

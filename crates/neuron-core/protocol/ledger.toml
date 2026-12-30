@@ -3187,11 +3187,12 @@ evidence = [
 key = "nintendo/mode/usb-start-up"
 dialect = "nintendo"
 kind = "mode"
-layout = "output 80 02 (reply 81 02), 80 03, 80 02 (reply 81 02), 80 04, then 01 <pkt> <8 rumble> 03 30"
-meaning = "USB start-up for a Switch Pro no other app is driving: handshake, baud, force USB, full report mode. Sent only to a silent pad, and gated behind NEURON_PAD_INIT: through neuron every step answered (2026-09-30) but the full-mode stream was not seen start."
+layout = "output 80 02 (reply 81 02), 80 03 (reply 81 03), 80 02 (reply 81 02), 80 04, then 01 <pkt> <8 rumble> 03 30 (reply 21), then 80 04"
+meaning = "USB start-up for a Switch Pro no other app is driving: handshake, baud, force USB, full report mode, hold USB. Runs automatically on silent USB pads (skips Bluetooth and already-streaming pads, enforces safety::gate_write)."
 devices = ["057e:2009"]
-grade = "agreed"
+grade = "live"
 evidence = [
+  { kind = "live", date = "2026-12-30", what = "Cold silent Switch Pro 057e:2009 over USB with Steam closed (Windows 11): ACK-verified layout::run_init answered every step (`81 02`, `81 03`, `81 02`, `21`), read-only 0x10 SPI calibration loaded (`cal=true`), and sustained 298 0x30 reports in 4s (~74.5 Hz) with zero resting drift (`L (0,0) R (0,-0)`) and 100% charging battery." },
   { kind = "source", src = "sdl", at = "src/joystick/hidapi/SDL_hidapi_switch.c", what = "USB init sequence and SetInputReportMode(0x30)" },
   { kind = "source", src = "linux-hid-nintendo", at = "drivers/hid/hid-nintendo.c", what = "joycon_send_usb handshake sequence" },
 ]
@@ -3704,7 +3705,7 @@ note = "3DConnexion SpaceMouse and Griffin PowerMate indicator LED backends."
 file = "nintendo.rs"
 risk = "hardware-config"
 status = "experimental"
-ungated_debt = "Wii U Pro BT pairing/status/extension/LED/rumble/0x34 and Switch Pro USB 0x02/0x10/0x40/0x48/0x10/0x38 verified live 2026-12-30 on Windows 11 under safety::gate_write; Switch BT, Joy-Con L/R, Balance Board, and cold USB Switch wake without Steam remain experimental."
+ungated_debt = "Wii U Pro BT pairing/status/extension/LED/rumble/0x34 and Switch Pro USB cold wake (`0x80`/`0x01 0x03 0x30`) + `0x02`/`0x10`/`0x40`/`0x48`/`0x10`/`0x38` verified live 2026-12-30 on Windows 11 under safety::gate_write; Switch BT, Joy-Con L/R, and Balance Board remain experimental."
 note = "Nintendo Wii Remote, Wii U Pro, and Switch Pro/Joy-Con backends."
 
 [[experimental_module]]

@@ -32,7 +32,11 @@ use neuron::via::{self, ViaBackend};
 use proptest::prelude::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+
+/// Serializes tests that temporarily override process-global `WorkplacePolicy` against every
+/// routing test in this binary so parallel test threads never observe a transient allowlist.
+static TEST_POLICY_LOCK: RwLock<()> = RwLock::new(());
 
 // ── 1. Stateful Virtual Logitech HID++ 2.0 Mouse & 6-Slot Lightspeed Receiver ────────────────
 
@@ -286,6 +290,7 @@ impl Transport for VirtualLightspeedReceiver {
 
 #[test]
 fn virtual_hidpp_direct_mouse_fault_injection_and_readback_verification() {
+    let _policy_rd = TEST_POLICY_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut dev = VirtualHidppDevice::superlight("Logitech G PRO X SUPERLIGHT 2");
     for seq in 0..4u8 {
         let mut note = [0u8; 20];
@@ -324,6 +329,7 @@ fn virtual_hidpp_direct_mouse_fault_injection_and_readback_verification() {
 
 #[test]
 fn virtual_lightspeed_receiver_enumerates_multiple_slots_skipping_empty() {
+    let _policy_rd = TEST_POLICY_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut slots: [Option<VirtualHidppDevice>; 6] = Default::default();
     slots[1] = Some(VirtualHidppDevice::superlight("G502 X PLUS"));
     slots[4] = Some(VirtualHidppDevice::superlight("G915 X TKL"));
@@ -465,6 +471,7 @@ impl Transport for VirtualVialKeyboard {
 
 #[test]
 fn virtual_vial_keyboard_probe_chunked_definition_encoders_and_backend() {
+    let _policy_rd = TEST_POLICY_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     enc.write_all(br#"{"name":"Keychron Q1 Pro","matrix":{"rows":6,"cols":16},"encoders":1}"#)
         .unwrap();
@@ -593,6 +600,7 @@ impl Transport for VirtualLampArrayLightbar {
 
 #[test]
 fn virtual_lamparray_3d_lightbar_surveys_and_projects_spatial3d_zone() {
+    let _policy_rd = TEST_POLICY_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let bar = VirtualLampArrayLightbar::new();
     let backend = LampArrayBackend::from_transport(&bar, Some("Chassis RGB Bar".into())).expect("survey");
     let dyn_dev: &dyn CapabilityBackend = &backend;
@@ -862,6 +870,7 @@ fn raw_byte_fingerprint_classifier_identifies_six_peripheral_archetypes_without_
 
 #[test]
 fn virtual_hidpp_next_tier_reprog_smartshift_hires_and_hosts_info() {
+    let _policy_rd = TEST_POLICY_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     use neuron::hidpp::{
         change_host, parse_diverted_buttons_event, parse_diverted_raw_xy_event,
         parse_hires_wheel_event, read_cid_count, read_cid_info, read_cid_reporting,
@@ -1086,6 +1095,7 @@ fn virtual_hidpp_next_tier_reprog_smartshift_hires_and_hosts_info() {
 
 #[test]
 fn vial_unlock_status_fail_closed_and_dynamic_counts_and_xz_magic() {
+    let _policy_rd = TEST_POLICY_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     use neuron::via::{
         is_valid_xz_header, vial_get_dynamic_counts, vial_get_unlock_status, VIAL_XZ_MAGIC,
     };
@@ -1210,6 +1220,7 @@ fn universal_router_deduplicates_transports_composes_os_battery_and_blocks_razer
         voltage_mv: None,
         source: "bluez-battery1",
     };
+    let _policy_rd = TEST_POLICY_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let candidates = vec![
         CandidateEndpoint {
             link: TransportLink {
@@ -1223,16 +1234,12 @@ fn universal_router_deduplicates_transports_composes_os_battery_and_blocks_razer
                 os_battery: Some(bt_batt),
             },
             name: Some("Dual-Mode Mouse".into()),
-            device_path: None,
-            report_map: None,
-            hid_meta: None,
             usage_page: 0,
             usage: 0,
             input_len: 0,
             output_len: 0,
             feature_len: 0,
-            feature_reports: std::collections::BTreeMap::new(),
-            output_reports: std::collections::BTreeMap::new(),
+            extra: None,
         },
         CandidateEndpoint {
             link: TransportLink {
@@ -1246,16 +1253,16 @@ fn universal_router_deduplicates_transports_composes_os_battery_and_blocks_razer
                 os_battery: None,
             },
             name: Some("Dual-Mode Mouse".into()),
-            device_path: None,
-            report_map: Some(std::sync::Arc::new(ff00_map)),
-            hid_meta: None,
             usage_page: 0xFF00,
             usage: 0x02,
             input_len: 20,
             output_len: 20,
             feature_len: 0,
-            feature_reports: std::collections::BTreeMap::new(),
-            output_reports: std::collections::BTreeMap::new(),
+            extra: neuron::router::CandidateEndpointMeta {
+                report_map: Some(std::sync::Arc::new(ff00_map)),
+                ..neuron::router::CandidateEndpointMeta::default()
+            }
+            .into_opt_arc(),
         },
         // Two identical BLE mice with placeholder serial "00000000" -> MUST stay separate
         CandidateEndpoint {
@@ -1270,16 +1277,12 @@ fn universal_router_deduplicates_transports_composes_os_battery_and_blocks_razer
                 os_battery: None,
             },
             name: Some("Clone A".into()),
-            device_path: None,
-            report_map: None,
-            hid_meta: None,
             usage_page: 0,
             usage: 0,
             input_len: 0,
             output_len: 0,
             feature_len: 0,
-            feature_reports: std::collections::BTreeMap::new(),
-            output_reports: std::collections::BTreeMap::new(),
+            extra: None,
         },
         CandidateEndpoint {
             link: TransportLink {
@@ -1293,16 +1296,12 @@ fn universal_router_deduplicates_transports_composes_os_battery_and_blocks_razer
                 os_battery: None,
             },
             name: Some("Clone B".into()),
-            device_path: None,
-            report_map: None,
-            hid_meta: None,
             usage_page: 0,
             usage: 0,
             input_len: 0,
             output_len: 0,
             feature_len: 0,
-            feature_reports: std::collections::BTreeMap::new(),
-            output_reports: std::collections::BTreeMap::new(),
+            extra: None,
         },
     ];
 
@@ -1461,10 +1460,7 @@ fn hutrr63_simple_haptics_controller_discovers_encodes_and_stops_without_vid_pid
     ctrl.stop(&rec).expect("stop remains allowed");
 
     // Enterprise VID allowlist still blocks unallowlisted controllers when vid is attached.
-    static POLICY_LOCK: Mutex<()> = Mutex::new(());
-    let _gate = POLICY_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _policy_wr = TEST_POLICY_LOCK.write().unwrap_or_else(std::sync::PoisonError::into_inner);
     struct PolicyReset(neuron::ambient_workplace::WorkplacePolicy);
     impl Drop for PolicyReset {
         fn drop(&mut self) {
@@ -1516,6 +1512,7 @@ fn hid_physical_unit_conversion_scales_logical_to_si_with_signed_exponent() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_sysfs_enumerate_candidates_feeds_universal_router_end_to_end() {
+    let _policy_rd = TEST_POLICY_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     use neuron::ble_hid::TransportLinkKind;
     use neuron::router::{DescriptorProbeHint, UniversalDeviceRouter};
     use neuron::transport::enumerate_candidates_in;
@@ -1618,6 +1615,7 @@ fn windows_hidp_caps_classification_and_multi_collection_priority_ranking() {
     let _ = std::fs::remove_dir_all(&root);
 
     // 3. Windows HIDP_CAPS-only (report_map: None) classification for all 5 protocols
+    let _policy_rd = TEST_POLICY_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mk = |vid, up, u, il, ol, fl| CandidateEndpoint {
         link: TransportLink {
             kind: TransportLinkKind::WiredUsb,
@@ -1630,16 +1628,12 @@ fn windows_hidp_caps_classification_and_multi_collection_priority_ranking() {
             os_battery: None,
         },
         name: None,
-        device_path: None,
-        report_map: None,
-        hid_meta: None,
         usage_page: up,
         usage: u,
         input_len: il,
         output_len: ol,
         feature_len: fl,
-        feature_reports: std::collections::BTreeMap::new(),
-        output_reports: std::collections::BTreeMap::new(),
+        extra: None,
     };
     assert!(classify_candidate(&mk(0x1234, 0x0059, 0x01, 0, 0, 20)).contains(&DescriptorProbeHint::LampArray));
     assert!(classify_candidate(&mk(0xFEED, 0xFF60, 0x61, 33, 33, 0)).contains(&DescriptorProbeHint::ViaVial));
@@ -1663,6 +1657,7 @@ fn windows_hidp_caps_classification_and_multi_collection_priority_ranking() {
 
 #[test]
 fn universal_router_expands_multi_slot_hidpp_receiver_via_shared_transport() {
+    let _policy_rd = TEST_POLICY_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     use neuron::ble_hid::{ResolvedUnit, TransportLink, TransportLinkKind};
     use neuron::router::UniversalDeviceRouter;
 
@@ -1710,6 +1705,7 @@ fn universal_session_reconciles_unplug_promotion_replug_and_standby_battery_refr
     use neuron::router::{CandidateEndpoint, UniversalSession};
     use std::cell::Cell;
 
+    let _policy_rd = TEST_POLICY_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mk_link = |kind, key: &str, batt: Option<u8>| CandidateEndpoint {
         link: TransportLink {
             kind,
@@ -1727,16 +1723,12 @@ fn universal_session_reconciles_unplug_promotion_replug_and_standby_battery_refr
             }),
         },
         name: Some("Tri-Mode Mouse".into()),
-        device_path: None,
-        report_map: None,
-        hid_meta: None,
         usage_page: 0xFF00,
         usage: 0x02,
         input_len: 20,
         output_len: 20,
         feature_len: 0,
-        feature_reports: std::collections::BTreeMap::new(),
-        output_reports: std::collections::BTreeMap::new(),
+        extra: None,
     };
 
     let opens = Cell::new(0u32);
@@ -1841,6 +1833,7 @@ fn red_team_regression_killers_utf8_rollover_haptics_scaling_and_standby_dedup()
     assert_eq!(hctrl.encode_trigger(HapticsCommand::one_shot(99, 50)), None);
 
     // 4. P1 Sibling Windows TLCs must NOT pollute standby_links + late control TLC triggers upgrade
+    let _policy_rd = TEST_POLICY_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mk = |up, u, fl| CandidateEndpoint {
         link: TransportLink {
             kind: TransportLinkKind::WiredUsb,
@@ -1853,16 +1846,12 @@ fn red_team_regression_killers_utf8_rollover_haptics_scaling_and_standby_dedup()
             os_battery: None,
         },
         name: None,
-        device_path: None,
-        report_map: None,
-        hid_meta: None,
         usage_page: up,
         usage: u,
         input_len: 8,
         output_len: 0,
         feature_len: fl,
-        feature_reports: std::collections::BTreeMap::new(),
-        output_reports: std::collections::BTreeMap::new(),
+        extra: None,
     };
     let mouse = mk(0x01, 0x02, 0);
     let kbd = mk(0x01, 0x06, 0);
@@ -1970,33 +1959,26 @@ fn multi_endpoint_device_composes_primary_and_auxiliary_backends_without_droppin
     };
 
     // IF1 analog pipe (HallEffect p52) + IF2 Razer 91B control pipe (Razer p40)
+    let _policy_rd = TEST_POLICY_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let analog_ep = CandidateEndpoint {
         link: base_link.clone(),
-        device_path: None,
         name: Some("Huntsman V2 Analog IF1".to_string()),
-        report_map: None,
-        hid_meta: None,
         usage_page: 0x0001,
         usage: 0x0000,
         input_len: 16,
         output_len: 0,
         feature_len: 0,
-        feature_reports: std::collections::BTreeMap::new(),
-        output_reports: std::collections::BTreeMap::new(),
+        extra: None,
     };
     let razer_ctrl_ep = CandidateEndpoint {
         link: base_link,
-        device_path: None,
         name: Some("Huntsman V2 Analog IF2".to_string()),
-        report_map: None,
-        hid_meta: None,
         usage_page: 0xFF00,
         usage: 0x0001,
         input_len: 0,
         output_len: 0,
         feature_len: 91,
-        feature_reports: std::collections::BTreeMap::new(),
-        output_reports: std::collections::BTreeMap::new(),
+        extra: None,
     };
 
     let probed = UniversalDeviceRouter::route(&[analog_ep, razer_ctrl_ep], |_cand, hints| {
@@ -2121,17 +2103,20 @@ proptest::proptest! {
                 pnp_id: None,
                 os_battery: None,
             },
-            device_path: Some(info.path.clone()),
             name: None,
-            report_map: None,
-            hid_meta: None,
             usage_page,
             usage,
             input_len: 0,
             output_len,
             feature_len,
-            feature_reports: info.feature_reports.clone(),
-            output_reports: info.output_reports.clone(),
+            extra: neuron::router::CandidateEndpointMeta {
+                device_path: Some(info.path.clone()),
+                report_map: None,
+                hid_meta: None,
+                feature_reports: info.feature_reports.clone(),
+                output_reports: info.output_reports.clone(),
+            }
+            .into_opt_arc(),
         };
         let router_hints = neuron::router::classify_candidate(&cand);
         proptest::prop_assert_eq!(
@@ -2162,13 +2147,14 @@ fn router_permutation_invariance_and_fallback_prevent_sibling_shadowing() {
     use neuron::ble_hid::{TransportLink, TransportLinkKind};
     use neuron::facet::{CapabilityBackend, HardwareDescriptor};
     use neuron::router::{
-        classify_candidate, CandidateEndpoint, DescriptorProbeHint, UniversalDeviceRouter,
-        UniversalSession,
+        classify_candidate, CandidateEndpoint, CandidateEndpointMeta, DescriptorProbeHint,
+        UniversalDeviceRouter, UniversalSession,
     };
     use neuron::transport::DevicePath;
     use std::cell::Cell;
     use std::collections::BTreeMap;
 
+    let _policy_rd = TEST_POLICY_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     struct TaggedBackend(&'static str);
     impl CapabilityBackend for TaggedBackend {
         fn dialect(&self) -> &'static str {
@@ -2199,31 +2185,34 @@ fn router_permutation_invariance_and_fallback_prevent_sibling_shadowing() {
     // output pipe in router ranking regardless of enumeration order.
     let lian_decoy = CandidateEndpoint {
         link: base_link(0x0CF2, 0xA102, "win-container:{lian-1}"),
-        device_path: Some(DevicePath::from_str_for_tests(r"\\?\hid#vid_0cf2&pid_a102&col01#1#{g}")),
         name: Some("Lian Li Decoy".into()),
-        report_map: None,
-        hid_meta: None,
         usage_page: 0xFF00,
         usage: 0x0001,
         input_len: 64,
         output_len: 64,
         feature_len: 65,
-        feature_reports: BTreeMap::from([(0x01, 65)]),
-        output_reports: BTreeMap::from([(0x01, 64)]),
+        extra: CandidateEndpointMeta {
+            device_path: Some(DevicePath::from_str_for_tests(r"\\?\hid#vid_0cf2&pid_a102&col01#1#{g}")),
+            feature_reports: BTreeMap::from([(0x01, 65)]),
+            output_reports: BTreeMap::from([(0x01, 64)]),
+            ..CandidateEndpointMeta::default()
+        }
+        .into_opt_arc(),
     };
     let lian_real = CandidateEndpoint {
         link: base_link(0x0CF2, 0xA102, "win-container:{lian-1}"),
-        device_path: Some(DevicePath::from_str_for_tests(r"\\?\hid#vid_0cf2&pid_a102&col02#1#{g}")),
         name: Some("Lian Li SL-INF".into()),
-        report_map: None,
-        hid_meta: None,
         usage_page: 0xFF00,
         usage: 0x0001,
         input_len: 0,
         output_len: 353,
         feature_len: 0,
-        feature_reports: BTreeMap::new(),
-        output_reports: BTreeMap::from([(0xE0, 353)]),
+        extra: CandidateEndpointMeta {
+            device_path: Some(DevicePath::from_str_for_tests(r"\\?\hid#vid_0cf2&pid_a102&col02#1#{g}")),
+            output_reports: BTreeMap::from([(0xE0, 353)]),
+            ..CandidateEndpointMeta::default()
+        }
+        .into_opt_arc(),
     };
     assert!(!classify_candidate(&lian_decoy).contains(&DescriptorProbeHint::OemRgb));
     assert!(classify_candidate(&lian_real).contains(&DescriptorProbeHint::OemRgb));
@@ -2233,7 +2222,7 @@ fn router_permutation_invariance_and_fallback_prevent_sibling_shadowing() {
     ] {
         let routed = UniversalDeviceRouter::route(&order, |cand, hints| {
             if hints.contains(&DescriptorProbeHint::OemRgb) {
-                assert_eq!(cand.device_path, lian_real.device_path);
+                assert_eq!(cand.device_path(), lian_real.device_path());
                 Some(Box::new(TaggedBackend("oem-keyboard-rgb")))
             } else {
                 None
@@ -2248,31 +2237,34 @@ fn router_permutation_invariance_and_fallback_prevent_sibling_shadowing() {
     // GenericHid, so open_backend is ONLY ever invoked for the real 65B output 0x00 pipe.
     let lg_decoy = CandidateEndpoint {
         link: base_link(0x043E, 0x9A8A, "win-container:{lg-1}"),
-        device_path: Some(DevicePath::from_str_for_tests(r"\\?\hid#vid_043e&pid_9a8a&col01#1#{g}")),
         name: Some("LG Decoy".into()),
-        report_map: None,
-        hid_meta: None,
         usage_page: 0xFF00,
         usage: 0x0001,
         input_len: 0,
         output_len: 64,
         feature_len: 65,
-        feature_reports: BTreeMap::from([(0x02, 65)]),
-        output_reports: BTreeMap::from([(0x02, 64)]),
+        extra: CandidateEndpointMeta {
+            device_path: Some(DevicePath::from_str_for_tests(r"\\?\hid#vid_043e&pid_9a8a&col01#1#{g}")),
+            feature_reports: BTreeMap::from([(0x02, 65)]),
+            output_reports: BTreeMap::from([(0x02, 64)]),
+            ..CandidateEndpointMeta::default()
+        }
+        .into_opt_arc(),
     };
     let lg_real = CandidateEndpoint {
         link: base_link(0x043E, 0x9A8A, "win-container:{lg-1}"),
-        device_path: Some(DevicePath::from_str_for_tests(r"\\?\hid#vid_043e&pid_9a8a&col02#1#{g}")),
         name: Some("LG UltraGear".into()),
-        report_map: None,
-        hid_meta: None,
         usage_page: 0xFF00,
         usage: 0x0001,
         input_len: 0,
         output_len: 65,
         feature_len: 0,
-        feature_reports: BTreeMap::new(),
-        output_reports: BTreeMap::from([(0x00, 65)]),
+        extra: CandidateEndpointMeta {
+            device_path: Some(DevicePath::from_str_for_tests(r"\\?\hid#vid_043e&pid_9a8a&col02#1#{g}")),
+            output_reports: BTreeMap::from([(0x00, 65)]),
+            ..CandidateEndpointMeta::default()
+        }
+        .into_opt_arc(),
     };
     assert_eq!(classify_candidate(&lg_decoy), vec![DescriptorProbeHint::GenericHid]);
     assert!(classify_candidate(&lg_real).contains(&DescriptorProbeHint::OemRgb));
@@ -2282,7 +2274,7 @@ fn router_permutation_invariance_and_fallback_prevent_sibling_shadowing() {
     ] {
         let routed = UniversalDeviceRouter::route(&order, |cand, hints| {
             if hints.contains(&DescriptorProbeHint::OemRgb) {
-                assert_eq!(cand.device_path, lg_real.device_path);
+                assert_eq!(cand.device_path(), lg_real.device_path());
                 Some(Box::new(TaggedBackend("oem-keyboard-rgb")))
             } else {
                 None
@@ -2296,23 +2288,25 @@ fn router_permutation_invariance_and_fallback_prevent_sibling_shadowing() {
     // OemRgb nor AsusRogWireless, while 0x5D (0x0079) wins in all 6 orders.
     let mk_asus = |col: &str, usage: u16, rid: u8, out_len: u16| CandidateEndpoint {
         link: base_link(0x0B05, 0x1866, "win-container:{asus-1}"),
-        device_path: Some(DevicePath::from_str_for_tests(&format!(
-            r"\\?\hid#vid_0b05&pid_1866&{col}#1#{{g}}"
-        ))),
         name: Some("ITE Device(8910)".into()),
-        report_map: None,
-        hid_meta: None,
         usage_page: 0xFF31,
         usage,
         input_len: 6,
         output_len: out_len,
         feature_len: 64,
-        feature_reports: BTreeMap::from([(rid, 64)]),
-        output_reports: if out_len > 0 {
-            BTreeMap::from([(rid, out_len)])
-        } else {
-            BTreeMap::new()
-        },
+        extra: CandidateEndpointMeta {
+            device_path: Some(DevicePath::from_str_for_tests(&format!(
+                r"\\?\hid#vid_0b05&pid_1866&{col}#1#{{g}}"
+            ))),
+            feature_reports: BTreeMap::from([(rid, 64)]),
+            output_reports: if out_len > 0 {
+                BTreeMap::from([(rid, out_len)])
+            } else {
+                BTreeMap::new()
+            },
+            ..CandidateEndpointMeta::default()
+        }
+        .into_opt_arc(),
     };
     let asus_5a = mk_asus("col01", 0x0076, 0x5A, 0);
     let asus_5d = mk_asus("col02", 0x0079, 0x5D, 64);
@@ -2327,7 +2321,7 @@ fn router_permutation_invariance_and_fallback_prevent_sibling_shadowing() {
     ] {
         let routed = UniversalDeviceRouter::route(&[a.clone(), b.clone(), c.clone()], |cand, _| {
             Some(Box::new(TaggedBackend(
-                if cand.device_path == asus_5d.device_path {
+                if cand.device_path() == asus_5d.device_path() {
                     "oem-keyboard-rgb"
                 } else {
                     "wrong"
@@ -2345,21 +2339,25 @@ fn router_permutation_invariance_and_fallback_prevent_sibling_shadowing() {
     // permutation-invariant across [col01, col02] vs [col02, col01].
     let rz_col01 = CandidateEndpoint {
         link: base_link(0x1532, 0x00A8, "win-container:{naga-1}"),
-        device_path: Some(DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_00a8&col01#1#{g}")),
         name: Some("Naga Col01".into()),
-        report_map: None,
-        hid_meta: None,
         usage_page: 0xFF00,
         usage: 0x0001,
         input_len: 0,
         output_len: 0,
         feature_len: 91,
-        feature_reports: BTreeMap::new(),
-        output_reports: BTreeMap::new(),
+        extra: CandidateEndpointMeta {
+            device_path: Some(DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_00a8&col01#1#{g}")),
+            ..CandidateEndpointMeta::default()
+        }
+        .into_opt_arc(),
     };
     let rz_col02 = CandidateEndpoint {
-        device_path: Some(DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_00a8&col02#1#{g}")),
         name: Some("Naga Col02".into()),
+        extra: CandidateEndpointMeta {
+            device_path: Some(DevicePath::from_str_for_tests(r"\\?\hid#vid_1532&pid_00a8&col02#1#{g}")),
+            ..CandidateEndpointMeta::default()
+        }
+        .into_opt_arc(),
         ..rz_col01.clone()
     };
     for order in [
@@ -2368,8 +2366,8 @@ fn router_permutation_invariance_and_fallback_prevent_sibling_shadowing() {
     ] {
         let tried = std::cell::RefCell::new(Vec::new());
         let routed = UniversalDeviceRouter::route(&order, |cand, _| {
-            tried.borrow_mut().push(cand.device_path.clone());
-            if cand.device_path == rz_col02.device_path {
+            tried.borrow_mut().push(cand.device_path().cloned());
+            if cand.device_path() == rz_col02.device_path() {
                 Some(Box::new(TaggedBackend("razer")))
             } else {
                 None
@@ -2380,16 +2378,16 @@ fn router_permutation_invariance_and_fallback_prevent_sibling_shadowing() {
         // col01 sorts before col02 by Reverse(device_path), fails open, then falls back to col02.
         assert_eq!(
             tried.into_inner(),
-            vec![rz_col01.device_path.clone(), rz_col02.device_path.clone()]
+            vec![rz_col01.device_path().cloned(), rz_col02.device_path().cloned()]
         );
     }
 
     let opens = Cell::new(0u32);
     let mut session = UniversalSession::default();
-    let col02_path = rz_col02.device_path.clone();
+    let col02_path = rz_col02.device_path().cloned();
     let opener = |cand: &CandidateEndpoint, _: &[DescriptorProbeHint]| -> Option<Box<dyn CapabilityBackend>> {
         opens.set(opens.get() + 1);
-        if cand.device_path == col02_path {
+        if cand.device_path() == col02_path.as_ref() {
             Some(Box::new(TaggedBackend("razer")))
         } else {
             None

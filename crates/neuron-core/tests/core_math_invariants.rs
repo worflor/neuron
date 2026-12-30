@@ -67,16 +67,12 @@ fn make_candidate(
             }),
         },
         name: Some(format!("dev-{os_unit_key}")),
-        device_path: None,
         usage_page,
         usage,
         feature_len,
         output_len: 0,
         input_len: 64,
-        feature_reports: std::collections::BTreeMap::new(),
-        output_reports: std::collections::BTreeMap::new(),
-        report_map: None,
-        hid_meta: None,
+        extra: None,
     }
 }
 

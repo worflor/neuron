@@ -255,14 +255,14 @@ fn known_capabilities_for(vid: u16, pid: u16) -> Vec<&'static str> {
 
 /// Resolve the exact OS [`transport::HidDeviceInfo`] for a routed [`neuron::router::CandidateEndpoint`].
 ///
-/// Prefers `cand.device_path` (exact per-TLC path on both Windows and Linux), then an exact
+/// Prefers `cand.device_path()` (exact per-TLC path on both Windows and Linux), then an exact
 /// `path == os_unit_key` match, and finally a unique per-unit + per-collection shape match —
 /// never matching bare `path_instance(&path) == os_unit_key` across arbitrary sibling collections.
 fn select_os_device_for_candidate<'a>(
     cand: &neuron::router::CandidateEndpoint,
     os_devices: &'a [transport::HidDeviceInfo],
 ) -> Option<&'a transport::HidDeviceInfo> {
-    if let Some(target_path) = cand.device_path.as_ref() {
+    if let Some(target_path) = cand.device_path() {
         if let Some(hit) = os_devices.iter().find(|d| &d.path == target_path) {
             return Some(hit);
         }
@@ -303,7 +303,7 @@ fn select_receiver_path<'a>(
     primary: Option<&'a neuron::router::CandidateEndpoint>,
     os_devices: &'a [transport::HidDeviceInfo],
 ) -> Option<&'a transport::DevicePath> {
-    if let Some(path) = primary.and_then(|c| c.device_path.as_ref()) {
+    if let Some(path) = primary.and_then(neuron::router::CandidateEndpoint::device_path) {
         return Some(path);
     }
     let is_hidpp_pipe = |d: &&transport::HidDeviceInfo| {
@@ -329,7 +329,7 @@ fn run_list(live: bool) -> Result<()> {
     let probed: Vec<_> = if live {
         let os_devices = transport::enumerate().unwrap_or_default();
         let open_for_cand = |cand: &neuron::router::CandidateEndpoint| {
-            if let Some(path) = cand.device_path.as_ref() {
+            if let Some(path) = cand.device_path() {
                 return transport::open_path(path).ok();
             }
             select_os_device_for_candidate(cand, &os_devices)
@@ -836,7 +836,7 @@ fn run_capture(vid_filter: Option<&str>, pid_filter: Option<&str>) -> Result<()>
                 c.input_len,
                 c.output_len,
                 c.feature_len,
-                c.report_map.as_deref().map(summarize_report_map),
+                c.report_map().map(summarize_report_map),
             ),
             None => (0, 0, 0, 0, 0, None),
         };
@@ -1660,17 +1660,13 @@ mod light_tests {
                 pnp_id: None,
                 os_battery: None,
             },
-            device_path: None,
             name: None,
-            report_map: None,
-            hid_meta: None,
             usage_page: 0xFF31,
             usage: 0x0079,
             input_len: 0,
             output_len: 64,
             feature_len: 64,
-            feature_reports: BTreeMap::new(),
-            output_reports: BTreeMap::new(),
+            extra: None,
         };
         let expected_5d_path = col_5d.path.clone();
         let os = [col_5a, col_5d];
@@ -1688,7 +1684,11 @@ mod light_tests {
                 os_unit_key: "win-container:{unit-b}".into(),
                 ..cand_no_path.link.clone()
             },
-            device_path: Some(expected_win_b_path.clone()),
+            extra: neuron::router::CandidateEndpointMeta {
+                device_path: Some(expected_win_b_path.clone()),
+                ..neuron::router::CandidateEndpointMeta::default()
+            }
+            .into_opt_arc(),
             ..cand_no_path
         };
         assert_eq!(

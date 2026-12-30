@@ -1600,17 +1600,20 @@ pub fn enumerate_candidates() -> Result<Vec<crate::router::CandidateEndpoint>> {
                     pnp_id: None,
                     os_battery: None,
                 },
-                device_path: Some(info.path),
                 name: (!info.product.is_empty()).then_some(info.product),
-                report_map: report_map.map(std::sync::Arc::new),
-                hid_meta: hid_meta.map(std::sync::Arc::new),
                 usage_page: info.usage_page,
                 usage: info.usage,
                 input_len: info.input_len,
                 output_len: info.output_len,
                 feature_len: info.feature_len,
-                feature_reports: info.feature_reports,
-                output_reports: info.output_reports,
+                extra: crate::router::CandidateEndpointMeta {
+                    device_path: Some(info.path),
+                    report_map: report_map.map(std::sync::Arc::new),
+                    hid_meta: hid_meta.map(std::sync::Arc::new),
+                    feature_reports: info.feature_reports,
+                    output_reports: info.output_reports,
+                }
+                .into_opt_arc(),
             });
         }
     }

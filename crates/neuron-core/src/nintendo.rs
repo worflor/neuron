@@ -2317,31 +2317,99 @@ pub fn register_switch_haptics() {
     });
 }
 
-/// Read-only SPI calibration loader for every connected Switch-family controller.
-/// Registers per-unit asymmetric stick and 6-axis IMU calibration into [`crate::layout`]
-/// so `controls.rs` normalizes sticks and motion identically to any other calibrated layout pad.
-pub fn probe_and_register_switch_calibrations() {
+static RECONCILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static RECONCILE_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Reconcile connected Nintendo controllers (serialized across startup and hotplug arrivals):
+/// - Switch-family controllers: wake a silent USB unit automatically (under `safety::gate_write`),
+///   then load read-only SPI stick/IMU calibration into [`crate::layout`].
+/// - Shared-PID `057E:0330` units: verify `0x04A400FA` before activating the Wii U Pro `0x34`
+///   layout (leaving Wii Remote Plus `0x30`/`0x31` reports untouched) and re-enable `0x34`
+///   continuous reporting if a Wii U Pro woke in core mode.
+pub fn reconcile_connected_controllers() {
+    let Ok(_guard) = RECONCILE_LOCK.lock() else {
+        return;
+    };
     let Ok(devices) = crate::transport::enumerate() else {
         return;
     };
     for d in devices {
-        if !is_known_switch_family(d.vid, d.pid) || d.output_len == 0 {
+        if d.vid != VID_NINTENDO || d.output_len == 0 {
             continue;
         }
-        let prod = (!d.product.trim().is_empty()).then_some(d.product.trim());
-        let Some(model) = NintendoModel::detect(d.vid, d.pid, prod) else {
-            continue;
-        };
-        let Ok(tx) = crate::transport::open_path(&d.path) else {
-            continue;
-        };
-        let backend = SwitchControllerBackend::new(tx.into(), model);
-        let cal = backend.read_calibration().to_pad_calibration();
-        if !cal.axes.is_empty() || cal.imu.is_some() {
-            let key = d.path.as_os_str().to_string_lossy();
-            crate::layout::register_calibration(&key, cal);
+        let key = d.path.as_os_str().to_string_lossy().into_owned();
+        if is_known_switch_family(d.vid, d.pid) {
+            if crate::layout::calibration_for(&key).is_some() {
+                continue;
+            }
+            let prod = (!d.product.trim().is_empty()).then_some(d.product.trim());
+            let Some(model) = NintendoModel::detect(d.vid, d.pid, prod) else {
+                continue;
+            };
+            let Ok(tx) = crate::transport::open_path(&d.path) else {
+                continue;
+            };
+            let tx: Arc<dyn Transport> = tx.into();
+            let is_bt = crate::transport::is_bluetooth_path(&d.path);
+            let mut buf = [0u8; 64];
+            let mut streaming = tx
+                .read_input(&mut buf, 120)
+                .is_ok_and(|n| n > 0 && buf[0] == SWITCH_IN_STANDARD_FULL);
+            if !streaming && !is_bt {
+                if let Some(layout) = crate::layout::find(d.vid, d.pid) {
+                    if !layout.init.is_empty()
+                        && crate::layout::run_init(tx.as_ref(), layout, usize::from(d.output_len)).is_ok()
+                    {
+                        streaming = true;
+                    }
+                }
+            }
+            if !streaming && !is_bt {
+                continue;
+            }
+            let backend = SwitchControllerBackend::new(tx, model);
+            let cal = backend.read_calibration().to_pad_calibration();
+            if !cal.axes.is_empty() || cal.imu.is_some() {
+                crate::layout::register_calibration(&key, cal);
+            }
+        } else if d.pid == PID_WIIMOTE_TR_OR_WIIU_PRO {
+            let Ok(tx) = crate::transport::open_path(&d.path) else {
+                continue;
+            };
+            let tx: Arc<dyn Transport> = tx.into();
+            let mut buf = [0u8; 32];
+            let streaming_ext19 = tx
+                .read_input(&mut buf, 120)
+                .is_ok_and(|n| n >= 14 && buf[0] == WIIMOTE_IN_CORE_EXT19);
+            if streaming_ext19 && crate::layout::is_active(&key) {
+                continue;
+            }
+            let w = WiimoteBackend::new(tx, NintendoModel::WiimoteTr);
+            match w.probe_extension(true) {
+                Ok(WiimoteExtension::WiiUProController) => {
+                    crate::layout::activate(&key);
+                    if !streaming_ext19 {
+                        let _ = w.set_data_reporting_mode(true, WIIMOTE_IN_CORE_EXT19);
+                    }
+                }
+                Ok(_) => crate::layout::deactivate(&key),
+                Err(_) => {}
+            }
         }
     }
+}
+
+/// Schedule a coalesced background pass of [`reconcile_connected_controllers`] after a brief
+/// settle window (safe to call from the `WM_INPUT` loop on `GIDC_ARRIVAL`).
+pub fn schedule_reconcile() {
+    if RECONCILE_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    crate::worker::spawn_detached("neuron-nintendo-reconcile", || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        RECONCILE_PENDING.store(false, Ordering::Release);
+        reconcile_connected_controllers();
+    });
 }
 
 #[cfg(test)]

@@ -132,25 +132,25 @@ sample_stride = 12
 accel_scale = 0.000244
 gyro_scale = 0.00106517
 
-# USB start-up, for a pad no other app is driving (SDL_hidapi_switch.c at 11b6a629). Through
-# neuron on 2026-09-30 every step was answered, but the stream it should start was not seen, so it
-# stays gated (NEURON_PAD_INIT): handshake (the one step that must answer: silence means Bluetooth),
-# 3 Mbit baud, handshake again, force USB (no Bluetooth timeout), full report mode (output report
-# 0x01: packet counter, neutral rumble, subcommand 0x03 = 0x30), then force USB again, which is
-# what starts the stream.
+# USB start-up, for a pad no other app is driving (SDL_hidapi_switch.c at 11b6a629). Verified live on
+# a cold USB Switch Pro (Steam closed) on 2026-12-30: every step answered and streamed 298 0x30
+# reports in 4s (~74.5 Hz) with SPI calibration applied.
+# Order: handshake (silence means Bluetooth), 3 Mbit baud, handshake again, force USB (no Bluetooth
+# timeout), full report mode (output report 0x01: packet counter, neutral rumble, subcommand 0x03 =
+# 0x30), then force USB again to hold the stream open.
 [[init]]
 out = [0x80, 0x02]
 reply = [0x81, 0x02]
 [[init]]
 out = [0x80, 0x03]
-wait_ms = 100
+reply = [0x81, 0x03]
 [[init]]
 out = [0x80, 0x02]
-wait_ms = 100
+reply = [0x81, 0x02]
 [[init]]
 out = [0x80, 0x04]
 [[init]]
 out = [0x01, 0x00, 0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40, 0x03, 0x30]
-wait_ms = 50
+reply = [0x21]
 [[init]]
 out = [0x80, 0x04]

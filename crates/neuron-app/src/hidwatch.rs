@@ -596,10 +596,8 @@ fn arm_new(
     if spawned > 0 {
         crate::buttonfw::reapply();
     }
-    // A pad that needs a start-up sequence to stream (gated; see `layout::wake_silent_pads`).
-    if neuron::layout::pad_init_enabled() {
-        crate::worker::spawn_detached("neuron-pad-wake", neuron::layout::wake_silent_pads);
-    }
+    // Wake silent USB layout pads automatically (skips BT and already-streaming pads; gated by `safety::gate_write`).
+    crate::worker::spawn_detached("neuron-pad-wake", neuron::layout::wake_silent_pads);
     Some(audio_seeds)
 }
 

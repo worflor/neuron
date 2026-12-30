@@ -420,6 +420,9 @@ fn verify_zero_alloc_hotpaths_and_measure_latency() {
     let tx = UdpSocket::bind("127.0.0.1:0").expect("bind");
     let wled = WledBackend::new("s", rx.local_addr().expect("a"), ZoneGeometry::Linear { count: 64 }, WledProtocol::Ddp);
     let artnet = ArtNetBackend::try_new("a", rx.local_addr().expect("a"), 1, ZoneGeometry::Linear { count: 64 }).expect("an");
+    // Warm up one-time lazy TLS/policy initialization before asserting steady-state 0-alloc sends.
+    let _ = wled.send_frame(&tx, &resampled);
+    let _ = artnet.send_frame(&tx, &resampled);
     let (_, net_allocs) = count_allocs(|| {
         let _ = wled.send_frame(&tx, &resampled);
         let _ = artnet.send_frame(&tx, &resampled);

@@ -76,6 +76,7 @@ proptest! {
             vendor_id: 1,
             product_ids: vec![2],
             report_id: report.first().copied().unwrap_or(0),
+            requires_activation: false,
             buttons: buttons.into_iter().map(|(byte, mask, n, active_low)| ButtonBit { byte, mask, pad: button_names[n].into(), active_low }).collect(),
             axes: axes
                 .into_iter()

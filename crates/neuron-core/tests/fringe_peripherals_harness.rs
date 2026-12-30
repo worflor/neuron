@@ -89,16 +89,16 @@ fn make_candidate(
             os_battery: None,
         },
         name: Some(key.to_string()),
-        device_path: None,
-        report_map: report_map.map(std::sync::Arc::new),
-        hid_meta: None,
         usage_page,
         usage,
         input_len,
         output_len,
         feature_len,
-        feature_reports: std::collections::BTreeMap::new(),
-        output_reports: std::collections::BTreeMap::new(),
+        extra: neuron::router::CandidateEndpointMeta {
+            report_map: report_map.map(std::sync::Arc::new),
+            ..neuron::router::CandidateEndpointMeta::default()
+        }
+        .into_opt_arc(),
     }
 }
 
@@ -639,16 +639,12 @@ fn router_wooting_multi_collection_preserves_siblings_and_opens_hall_effect() {
             os_battery: None,
         },
         name: Some("Wooting 60HE".into()),
-        device_path: None,
-        report_map: None,
-        hid_meta: None,
         usage_page,
         usage: 0x01,
         input_len: 64,
         output_len: 64,
         feature_len: 0,
-        feature_reports: std::collections::BTreeMap::new(),
-        output_reports: std::collections::BTreeMap::new(),
+        extra: None,
     };
 
     // Pass ARM config first, then V1, then V2 — router must deterministically pick V2 as primary
@@ -719,16 +715,12 @@ fn router_keychron_he_beats_via_when_probe_succeeds_and_falls_back_to_via_otherw
             os_battery: None,
         },
         name: Some("Keychron Q1 HE".into()),
-        device_path: None,
-        report_map: None,
-        hid_meta: None,
         usage_page: 0xFF60,
         usage: 0x61,
         input_len: 33,
         output_len: 33,
         feature_len: 0,
-        feature_reports: std::collections::BTreeMap::new(),
-        output_reports: std::collections::BTreeMap::new(),
+        extra: None,
     };
 
     // Case 1: Board responds to Keychron HE AMC_GET_VERSION (0xA9 0x01) -> HallEffectBackend wins.
@@ -821,16 +813,12 @@ fn universal_session_tracks_sibling_hotplug_and_keeps_dual_bt_mice_distinct() {
             os_battery: None,
         },
         name: Some("Wooting 60HE".into()),
-        device_path: None,
-        report_map: None,
-        hid_meta: None,
         usage_page,
         usage: 0x01,
         input_len: 64,
         output_len: 64,
         feature_len: 0,
-        feature_reports: std::collections::BTreeMap::new(),
-        output_reports: std::collections::BTreeMap::new(),
+        extra: None,
     };
 
     let mut session = UniversalSession::default();
@@ -861,16 +849,12 @@ fn universal_session_tracks_sibling_hotplug_and_keeps_dual_bt_mice_distinct() {
             os_battery: None,
         },
         name: Some("BT Mouse".into()),
-        device_path: None,
-        report_map: None,
-        hid_meta: None,
         usage_page: 0x01,
         usage: 0x02,
         input_len: 8,
         output_len: 0,
         feature_len: 0,
-        feature_reports: std::collections::BTreeMap::new(),
-        output_reports: std::collections::BTreeMap::new(),
+        extra: None,
     };
     let mice = [
         bt_mouse("AA:BB:CC:DD:EE:01"),
@@ -947,16 +931,12 @@ fn razer_analog_report_07_and_push_events_project_onto_single_spine() {
             os_battery: None,
         },
         name: Some("Razer Huntsman V2 Analog".into()),
-        device_path: None,
-        report_map: None,
-        hid_meta: None,
         usage_page: 0x0001,
         usage: 0x0000,
         input_len: 32,
         output_len: 0,
         feature_len: 0,
-        feature_reports: std::collections::BTreeMap::new(),
-        output_reports: std::collections::BTreeMap::new(),
+        extra: None,
     };
     let routed = UniversalDeviceRouter::route(std::slice::from_ref(&analog_ep), |c, hints| {
         assert!(hints.contains(&DescriptorProbeHint::HallEffect));

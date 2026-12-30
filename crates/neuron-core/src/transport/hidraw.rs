@@ -427,17 +427,18 @@ pub fn enumerate_candidates_in(
                     pnp_id: None,
                     os_battery,
                 },
-                device_path: Some(encode_path(&canonical_str, 1)),
                 name,
-                report_map: Some(report_map),
-                hid_meta: None,
                 usage_page: 0,
                 usage: 0,
                 input_len: 0,
                 output_len: 0,
                 feature_len: 0,
-                feature_reports: BTreeMap::new(),
-                output_reports: BTreeMap::new(),
+                extra: crate::router::CandidateEndpointMeta {
+                    device_path: Some(encode_path(&canonical_str, 1)),
+                    report_map: Some(report_map),
+                    ..crate::router::CandidateEndpointMeta::default()
+                }
+                .into_opt_arc(),
             });
             continue;
         }
@@ -458,17 +459,20 @@ pub fn enumerate_candidates_in(
                     pnp_id: None,
                     os_battery,
                 },
-                device_path: Some(encode_path(&canonical_str, (i + 1) as u32)),
                 name: name.clone(),
-                report_map: Some(std::sync::Arc::clone(&report_map)),
-                hid_meta: None,
                 usage_page: caps.usage_page,
                 usage: caps.usage,
                 input_len: caps.input_len,
                 output_len: caps.output_len,
                 feature_len: caps.feature_len,
-                feature_reports: caps.feature_reports,
-                output_reports: caps.output_reports,
+                extra: crate::router::CandidateEndpointMeta {
+                    device_path: Some(encode_path(&canonical_str, (i + 1) as u32)),
+                    report_map: Some(std::sync::Arc::clone(&report_map)),
+                    hid_meta: None,
+                    feature_reports: caps.feature_reports,
+                    output_reports: caps.output_reports,
+                }
+                .into_opt_arc(),
             });
         }
     }

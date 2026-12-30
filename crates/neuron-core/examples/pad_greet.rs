@@ -11,16 +11,14 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let secs: u64 = args.first().and_then(|s| s.parse().ok()).unwrap_or(20);
     let greet = !args.iter().any(|a| a == "--no-init");
-    neuron::nintendo::probe_and_register_switch_calibrations();
     for i in neuron::transport::enumerate()? {
         let Some(l) = layout::find(i.vid, i.pid) else { continue };
         if !(i.usage_page == 0x01 && matches!(i.usage, 0x04 | 0x05)) || i.output_len == 0 {
             continue;
         }
         let path_key = i.path.as_os_str().to_string_lossy().into_owned();
-        let has_cal = layout::calibration_for(&path_key).is_some();
-        println!("{} ({:04x}:{:04x}) out={} in={} cal={has_cal}", l.name, i.vid, i.pid, i.output_len, i.input_len);
-        let t = neuron::transport::open_path(&i.path)?;
+        println!("{} ({:04x}:{:04x}) out={} in={}", l.name, i.vid, i.pid, i.output_len, i.input_len);
+        let t: std::sync::Arc<dyn neuron::transport::Transport> = neuron::transport::open_path(&i.path)?.into();
         // What is it doing before we say anything?
         let mut buf = vec![0u8; 64.max(usize::from(i.input_len))];
         match t.read_input(&mut buf, 300) {
@@ -60,6 +58,18 @@ fn main() -> anyhow::Result<()> {
                 Err(e) => println!("  greeting failed: {e}"),
             }
         }
+        if neuron::nintendo::is_known_switch_family(i.vid, i.pid) && layout::calibration_for(&path_key).is_none() {
+            let prod = (!i.product.trim().is_empty()).then_some(i.product.trim());
+            if let Some(model) = neuron::nintendo::NintendoModel::detect(i.vid, i.pid, prod) {
+                let sw = neuron::nintendo::SwitchControllerBackend::new(std::sync::Arc::clone(&t), model);
+                let cal = sw.read_calibration().to_pad_calibration();
+                if !cal.axes.is_empty() || cal.imu.is_some() {
+                    layout::register_calibration(&path_key, cal);
+                }
+            }
+        }
+        let has_cal = layout::calibration_for(&path_key).is_some();
+        println!("  cal={has_cal}");
         let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
         let mut last = None;
         let mut reports = 0u32;
