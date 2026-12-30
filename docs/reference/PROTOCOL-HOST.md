@@ -42,6 +42,10 @@ portable copy stays open and retains Chroma REST and OpenRGB without the native
 shared-memory face. Matching repeat installs reuse the verified broker without another
 prompt.
 
+On a successful upgrade from the Connections card, the tray releases its legacy native
+Chroma session so the new broker can create the WYVRN ring. The tray reconnects when the
+sections are available. Chroma REST remains available during the handoff.
+
 The broker and startup task are machine-wide. One Windows user owns their installation;
 the installer, updater, and uninstaller refuse to replace or remove another user's copy.
 Separate per-user Neuron installations on the same machine are not supported yet.

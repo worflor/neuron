@@ -3,6 +3,25 @@
 // Additional permission: Neuron-Woflo Research Components Exception 1.0.
 // See ../../../LICENSE.md.
 
+use std::time::{Duration, Instant};
+
+fn finish_broker_install(
+    release_legacy: impl FnOnce(),
+    mut sections_ready: impl FnMut() -> bool,
+    timeout: Duration,
+) -> Result<(), String> {
+    // The broker retries every five seconds while a native Chroma server owns the mutex.
+    release_legacy();
+    let deadline = Instant::now() + timeout;
+    while !sections_ready() {
+        if Instant::now() >= deadline {
+            return Err("broker installed, but the native Chroma sections did not become ready".into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
+}
+
 /// Live status of the protected Chroma broker elevation helper, surfaced in SYSTEM → CONNECTIONS
 /// so a user sees whether setup is checking, awaiting UAC, or failed (with a retry trigger).
 #[cfg(not(test))]
@@ -12,12 +31,13 @@ pub enum SetupState {
     Idle,
     Checking,
     Elevating,
+    Attaching,
     Failed(String),
 }
 
 #[cfg(not(test))]
 mod live {
-    use super::SetupState;
+    use super::{finish_broker_install, SetupState};
     use base64::Engine;
     use sha2::{Digest, Sha256};
     use std::ffi::OsString;
@@ -59,7 +79,11 @@ mod live {
     }
 
     pub fn in_progress() -> bool {
-        matches!(state(), SetupState::Checking | SetupState::Elevating)
+        matches!(state(), SetupState::Checking | SetupState::Elevating | SetupState::Attaching)
+    }
+
+    pub fn waiting_for_sections() -> bool {
+        matches!(state(), SetupState::Attaching)
     }
 
     pub fn status_line() -> String {
@@ -67,6 +91,7 @@ mod live {
             SetupState::Idle => String::new(),
             SetupState::Checking => "checking protected broker…".into(),
             SetupState::Elevating => "waiting for Windows elevation…".into(),
+            SetupState::Attaching => "waiting for native Chroma to reconnect…".into(),
             SetupState::Failed(err) => format!("broker setup failed: {err}"),
         }
     }
@@ -83,7 +108,7 @@ mod live {
         if std::env::args().any(|arg| arg == "--safe") { return; }
         {
             let mut g = GATE.lock().unwrap_or_else(PoisonError::into_inner);
-            if matches!(g.state, SetupState::Checking | SetupState::Elevating) {
+            if matches!(g.state, SetupState::Checking | SetupState::Elevating | SetupState::Attaching) {
                 return;
             }
             if !force_retry && g.requested {
@@ -102,7 +127,15 @@ mod live {
                 return;
             }
             set_state(SetupState::Elevating, false);
-            match request_elevation() {
+            let outcome = request_elevation().and_then(|()| {
+                set_state(SetupState::Attaching, false);
+                finish_broker_install(
+                    crate::host::release_legacy_chroma,
+                    neuron_host::adapters::chroma_shm::server::seeded_sections_present,
+                    Duration::from_secs(15),
+                )
+            });
+            match outcome {
                 Ok(()) => set_state(SetupState::Idle, false),
                 Err(err) => {
                     eprintln!("neuron-host: native Chroma broker setup unavailable: {err}");
@@ -252,7 +285,7 @@ mod live {
 }
 
 #[cfg(not(test))]
-pub use live::{in_progress, request, retry, status_line};
+pub use live::{in_progress, request, retry, status_line, waiting_for_sections};
 
 // The suite must never launch a privileged helper, even if a host test hits the OS error path.
 #[cfg(test)]
@@ -263,12 +296,30 @@ pub fn retry() {}
 pub fn status_line() -> String { String::new() }
 #[cfg(test)]
 pub fn in_progress() -> bool { false }
+#[cfg(test)]
+pub fn waiting_for_sections() -> bool { false }
 
 #[cfg(test)]
 mod tests {
     const INSTALLER: &str = include_str!("../../../packaging/windows/install-chroma-broker.ps1");
     const UNINSTALLER: &str = include_str!("../../../packaging/windows/uninstall-chroma-broker.ps1");
     const SETUP: &str = include_str!("../../../packaging/windows/neuron.iss");
+
+    #[test]
+    fn upgraded_broker_gets_the_mutex_before_the_tray_checks_readiness() {
+        use std::cell::Cell;
+        use std::time::Duration;
+
+        let tray_holds_mutex = Cell::new(true);
+        let result = super::finish_broker_install(
+            || tray_holds_mutex.set(false),
+            || !tray_holds_mutex.get(),
+            Duration::ZERO,
+        );
+        assert_eq!(result, Ok(()));
+        let result = super::finish_broker_install(|| {}, || false, Duration::ZERO);
+        assert!(result.is_err());
+    }
 
     #[test]
     fn broker_first_install_has_a_recoverable_ownership_transaction() {

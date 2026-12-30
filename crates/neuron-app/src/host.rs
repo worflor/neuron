@@ -730,6 +730,37 @@ fn game_device_scope(bridge: &Bridge) -> Vec<GameDeviceScope> {
 /// and falsely reports `AlreadyServing`. Lock order: ALWAYS `SHM_LIFECYCLE` before `HOST`.
 static SHM_LIFECYCLE: Mutex<()> = Mutex::new(());
 
+fn retire_native_chroma(s: &mut HostState) -> Option<ChromaShm> {
+    let shm = s.chroma_shm.take()?;
+    s.handle.release_owner(shm.src);
+    #[cfg(windows)]
+    {
+        if let Some(ref pump) = shm.wyvrn {
+            pump.stop.store(true, Ordering::Release);
+        }
+        let wyvrn_id = shm.wyvrn_owner.load(Ordering::Acquire);
+        if wyvrn_id != 0 {
+            s.handle.release_owner(SourceId(wyvrn_id));
+        }
+    }
+    Some(shm)
+}
+
+#[cfg(all(windows, not(test)))]
+pub(crate) fn release_legacy_chroma() {
+    let _lifecycle = SHM_LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut g = guard();
+    let Some(s) = g.as_mut() else { return };
+    if wyvrn_ring_ready(s.chroma_shm.as_ref()) {
+        return;
+    }
+    // A limited tray holding the old native server's mutex prevents the new broker from seeding.
+    let retired = retire_native_chroma(s);
+    s.chroma_native_retry_at = Instant::now();
+    drop(g);
+    drop(retired);
+}
+
 pub fn apply_protocol_prefs() {
     let _shm_lifecycle = SHM_LIFECYCLE
         .lock()
@@ -786,20 +817,7 @@ pub fn apply_protocol_prefs() {
             s.chroma_native_retry_at = Instant::now() + Duration::from_secs(5);
         }
         (false, true) => {
-            if let Some(shm) = s.chroma_shm.take() {
-                s.handle.release_owner(shm.src);
-                #[cfg(windows)]
-                {
-                    if let Some(ref pump) = shm.wyvrn {
-                        pump.stop.store(true, Ordering::Release);
-                    }
-                    let wyvrn_id = shm.wyvrn_owner.load(Ordering::Acquire);
-                    if wyvrn_id != 0 {
-                        s.handle.release_owner(SourceId(wyvrn_id));
-                    }
-                }
-                retired_shm = Some(shm);
-            }
+            retired_shm = retire_native_chroma(s);
             s.chroma_native_error = None;
         }
         (false, false) => {
@@ -1506,6 +1524,12 @@ fn spawn_chroma_shm(
     use neuron_host::adapters::chroma_shm::server::{ChromaShmLayer, CreateError, ShmServer};
     use neuron_host::api::SurfaceKind;
     use std::sync::Arc;
+
+    if crate::chroma_setup::waiting_for_sections()
+        && !neuron_host::adapters::chroma_shm::server::seeded_sections_present()
+    {
+        return (None, None);
+    }
 
     // Surface the underlying I/O error separately from another live server's mask claim.
     let server: ChromaShmHandle = match ShmServer::create() {
@@ -2954,18 +2978,7 @@ pub fn heartbeat() {
     {
         s.chroma_native_retry_at = now + Duration::from_secs(5);
         if neuron_host::adapters::chroma_shm::server::seeded_sections_present() {
-            // Drop any older 14-slot server (releasing its arbiter claims) before mapping all 15 sections.
-            if let Some(old) = s.chroma_shm.take() {
-                s.handle.release_owner(old.src);
-                if let Some(ref pump) = old.wyvrn {
-                    pump.stop.store(true, Ordering::Release);
-                }
-                let wyvrn_id = old.wyvrn_owner.load(Ordering::Acquire);
-                if wyvrn_id != 0 {
-                    s.handle.release_owner(SourceId(wyvrn_id));
-                }
-                drop(old);
-            }
+            drop(retire_native_chroma(s));
             let mut h = s.handle.clone();
             let (shm, err) = spawn_chroma_shm(
                 &s.bridge, &mut h, Arc::clone(&s.chroma_policy), false,
