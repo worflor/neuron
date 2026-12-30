@@ -66,7 +66,7 @@ proptest! {
     #[test]
     fn layouts_decode_any_report_into_range(
         report in prop::collection::vec(any::<u8>(), 0..64),
-        buttons in prop::collection::vec((any::<usize>(), any::<u8>(), 0usize..4), 0..8),
+        buttons in prop::collection::vec((any::<usize>(), any::<u8>(), 0usize..4, any::<bool>()), 0..8),
         axes in prop::collection::vec((0usize..600, 1u8..=32, any::<u32>(), any::<u32>(), any::<bool>(), 0usize..6), 0..6),
     ) {
         let button_names = ["south", "left_trigger", "home", "dpad_up"];
@@ -76,12 +76,14 @@ proptest! {
             vendor_id: 1,
             product_ids: vec![2],
             report_id: report.first().copied().unwrap_or(0),
-            buttons: buttons.into_iter().map(|(byte, mask, n)| ButtonBit { byte, mask, pad: button_names[n].into() }).collect(),
+            buttons: buttons.into_iter().map(|(byte, mask, n, active_low)| ButtonBit { byte, mask, pad: button_names[n].into(), active_low }).collect(),
             axes: axes
                 .into_iter()
                 .filter(|(_, _, a, b, _, _)| a != b)
                 .map(|(bit, bits, a, b, invert, n)| AxisBits { pad: axis_names[n].into(), bit, bits, min: a.min(b), max: a.max(b), invert })
                 .collect(),
+            battery: None,
+            motion: None,
             init: Vec::new(),
         };
         if let Some(pad) = layout.decode(&report) {

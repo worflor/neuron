@@ -26,6 +26,12 @@ pub struct Layout {
     pub buttons: Vec<ButtonBit>,
     #[serde(default)]
     pub axes: Vec<AxisBits>,
+    /// Optional battery level / charging bitfield embedded in the same input report.
+    #[serde(default)]
+    pub battery: Option<BatteryBits>,
+    /// Optional 6-axis IMU payload (`[ax, ay, az, gx, gy, gz]` signed 16-bit LE) in the report.
+    #[serde(default)]
+    pub motion: Option<MotionSpec>,
     /// Output reports that start the device streaming this layout, for a device that is silent
     /// until told (a Switch Pro over USB with no other app driving it). Each is zero-padded to the
     /// device's output report length.
@@ -46,12 +52,116 @@ pub struct InitStep {
 }
 
 /// A button: `report[byte] & mask`, and the standard-pad control it is.
+/// Set `active_low = true` for controllers whose pressed state clears the bit (e.g. Wii U Pro).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ButtonBit {
     pub byte: usize,
     pub mask: u8,
     pub pad: String,
+    #[serde(default)]
+    pub active_low: bool,
+}
+
+/// Battery charge and optional charging indicator inside a layout input report.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatteryBits {
+    pub byte: usize,
+    #[serde(default)]
+    pub shift: u8,
+    pub mask: u8,
+    pub max: u8,
+    #[serde(default)]
+    pub charging_byte: Option<usize>,
+    #[serde(default)]
+    pub charging_mask: u8,
+    #[serde(default)]
+    pub charging_active_low: bool,
+}
+
+fn default_motion_samples() -> usize { 1 }
+fn default_motion_stride() -> usize { 12 }
+
+/// Packed 6-axis IMU samples (`[ax, ay, az, gx, gy, gz]` little-endian `i16`) inside a layout report.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MotionSpec {
+    pub offset: usize,
+    #[serde(default = "default_motion_samples")]
+    pub sample_count: usize,
+    #[serde(default = "default_motion_stride")]
+    pub sample_stride: usize,
+    /// Default acceleration scale in `g` per LSB (overridden when per-unit calibration is present).
+    pub accel_scale: f32,
+    /// Default angular velocity scale in `rad/s` per LSB (overridden by per-unit calibration).
+    pub gyro_scale: f32,
+}
+
+/// Per-unit asymmetric analog axis calibration (center + below/above throw spans).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AxisCalibration {
+    pub center: f32,
+    pub min_below: f32,
+    pub max_above: f32,
+}
+
+impl AxisCalibration {
+    /// Normalize a raw reading to `[-1.0, 1.0]` around `center` using asymmetric throws.
+    #[must_use]
+    pub fn normalize(self, raw: f32) -> f32 {
+        let d = raw - self.center;
+        if d >= 0.0 {
+            (d / self.max_above.max(1.0)).clamp(0.0, 1.0)
+        } else {
+            (d / self.min_below.max(1.0)).clamp(-1.0, 0.0)
+        }
+    }
+}
+
+/// Per-unit 6-axis IMU calibration (origins and physical scales in `g/LSB` and `rad/s/LSB`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImuCalibration {
+    pub accel_origin: [f32; 3],
+    pub accel_scale: [f32; 3],
+    pub gyro_origin: [f32; 3],
+    pub gyro_scale: [f32; 3],
+}
+
+/// Generic per-device runtime calibration attached to any layout-described pad.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PadCalibration {
+    pub axes: std::collections::HashMap<String, AxisCalibration>,
+    pub imu: Option<ImuCalibration>,
+}
+
+type CalibrationCache = std::collections::HashMap<String, PadCalibration>;
+static CALIBRATIONS: std::sync::Mutex<Option<CalibrationCache>> = std::sync::Mutex::new(None);
+
+/// Attach per-unit calibration (`axes` and/or `imu`) for a live layout device path or unit key.
+pub fn register_calibration(device: &str, cal: PadCalibration) {
+    let key = device.to_ascii_lowercase();
+    let mut g = CALIBRATIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.get_or_insert_with(std::collections::HashMap::new).insert(key, cal);
+}
+
+/// Look up registered per-unit calibration for `device`, if any.
+#[must_use]
+pub fn calibration_for(device: &str) -> Option<PadCalibration> {
+    let key = device.to_ascii_lowercase();
+    CALIBRATIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|m| m.get(&key).cloned())
+}
+
+/// Remove cached per-unit calibration when `device` disconnects.
+pub fn forget_calibration(device: &str) {
+    let key = device.to_ascii_lowercase();
+    if let Some(m) = CALIBRATIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+        m.remove(&key);
+    }
 }
 
 /// An axis: an unsigned little-endian bit field of the report, its raw range, and which
@@ -91,15 +201,30 @@ impl Layout {
         self.vendor_id == vid && self.product_ids.contains(&pid)
     }
 
-    /// Decode one report. `None` for a report this layout doesn't describe.
+    /// Decode one report using uncalibrated linear axis bounds. `None` for a report this layout doesn't describe.
     #[must_use]
     pub fn decode(&self, report: &[u8]) -> Option<StandardPad> {
+        self.decode_calibrated(report, None)
+    }
+
+    /// Decode one report using any per-unit calibration registered for `device`.
+    #[must_use]
+    pub fn decode_for(&self, device: &str, report: &[u8]) -> Option<StandardPad> {
+        let cal = calibration_for(device);
+        self.decode_calibrated(report, cal.as_ref())
+    }
+
+    /// Decode one report, applying optional per-unit asymmetric axis calibration when present.
+    #[must_use]
+    pub fn decode_calibrated(&self, report: &[u8], cal: Option<&PadCalibration>) -> Option<StandardPad> {
         if report.first() != Some(&self.report_id) {
             return None;
         }
         let mut pad = StandardPad::default();
         for b in &self.buttons {
-            if report.get(b.byte)? & b.mask == 0 {
+            let bit_set = (report.get(b.byte)? & b.mask) != 0;
+            let pressed = if b.active_low { !bit_set } else { bit_set };
+            if !pressed {
                 continue;
             }
             match b.pad.as_str() {
@@ -110,8 +235,12 @@ impl Layout {
         }
         for a in &self.axes {
             let raw = bits(report, a.bit, a.bits)?.clamp(a.min, a.max);
-            let span = (a.max - a.min) as f32;
-            let mut v = ((raw - a.min) as f32 / span) * 2.0 - 1.0;
+            let mut v = if let Some(axis_cal) = cal.and_then(|c| c.axes.get(&a.pad)) {
+                axis_cal.normalize(raw as f32)
+            } else {
+                let span = (a.max - a.min) as f32;
+                ((raw - a.min) as f32 / span) * 2.0 - 1.0
+            };
             if a.invert {
                 v = -v;
             }
@@ -128,6 +257,86 @@ impl Layout {
         Some(pad)
     }
 
+    /// Decode battery charge / charging state when this layout declares `[battery]`.
+    #[must_use]
+    pub fn decode_battery(&self, report: &[u8]) -> Option<crate::sensors::Reading> {
+        if report.first() != Some(&self.report_id) {
+            return None;
+        }
+        let b = self.battery.as_ref()?;
+        let raw = ((*report.get(b.byte)?) >> b.shift) & b.mask;
+        let level = (f32::from(raw) / f32::from(b.max.max(1))).clamp(0.0, 1.0);
+        let charging = b.charging_byte.and_then(|idx| {
+            let bit = (*report.get(idx)? & b.charging_mask) != 0;
+            Some(if b.charging_active_low { !bit } else { bit })
+        });
+        Some(crate::sensors::Reading::Battery { level, charging })
+    }
+
+    /// Decode averaged 6-axis motion (`accel` in `g`, `gyro` in `rad/s`) when `[motion]` is declared.
+    #[must_use]
+    pub fn decode_motion(&self, report: &[u8], cal: Option<&PadCalibration>) -> Option<crate::sensors::Reading> {
+        if report.first() != Some(&self.report_id) {
+            return None;
+        }
+        let m = self.motion.as_ref()?;
+        let end = m.offset.checked_add(m.sample_count.checked_mul(m.sample_stride)?)?;
+        if report.len() < end {
+            return None;
+        }
+        // When a controller's IMU is powered off (e.g. Switch Pro 0x30 without 0x40 0x01),
+        // the IMU slice is all zero; skip instead of emitting a bogus -gyro_origin ghost reading.
+        let mut all_zero = true;
+        for s in 0..m.sample_count {
+            let base = m.offset + s * m.sample_stride;
+            if report[base..base + 12].iter().any(|&b| b != 0) {
+                all_zero = false;
+                break;
+            }
+        }
+        if all_zero {
+            return None;
+        }
+        let imu_cal = cal.and_then(|c| c.imu);
+        let mut accel = [0.0f32; 3];
+        let mut gyro = [0.0f32; 3];
+        for s in 0..m.sample_count {
+            let base = m.offset + s * m.sample_stride;
+            let raw_a = [
+                f32::from(i16::from_le_bytes([report[base], report[base + 1]])),
+                f32::from(i16::from_le_bytes([report[base + 2], report[base + 3]])),
+                f32::from(i16::from_le_bytes([report[base + 4], report[base + 5]])),
+            ];
+            let raw_g = [
+                f32::from(i16::from_le_bytes([report[base + 6], report[base + 7]])),
+                f32::from(i16::from_le_bytes([report[base + 8], report[base + 9]])),
+                f32::from(i16::from_le_bytes([report[base + 10], report[base + 11]])),
+            ];
+            for i in 0..3 {
+                if let Some(c) = imu_cal {
+                    accel[i] += raw_a[i] * c.accel_scale[i];
+                    gyro[i] += (raw_g[i] - c.gyro_origin[i]) * c.gyro_scale[i];
+                } else {
+                    accel[i] += raw_a[i] * m.accel_scale;
+                    gyro[i] += raw_g[i] * m.gyro_scale;
+                }
+            }
+        }
+        let n = m.sample_count as f32;
+        for i in 0..3 {
+            accel[i] /= n;
+            gyro[i] /= n;
+        }
+        Some(crate::sensors::Reading::Motion { accel, gyro })
+    }
+
+    /// Decode 6-axis motion using any per-unit IMU calibration registered for `device`.
+    #[must_use]
+    pub fn decode_motion_for(&self, device: &str, report: &[u8]) -> Option<crate::sensors::Reading> {
+        let cal = calibration_for(device);
+        self.decode_motion(report, cal.as_ref())
+    }
+
     /// Every name this layout uses must mean something; a typo refuses the layout at load.
     fn validate(&self) -> Result<(), String> {
         for b in &self.buttons {
@@ -141,6 +350,22 @@ impl Layout {
             }
             if a.bits == 0 || a.bits > 32 || a.max <= a.min {
                 return Err(format!("{}: axis '{}' has an empty range", self.name, a.pad));
+            }
+        }
+        if let Some(bat) = &self.battery {
+            if bat.mask == 0 || bat.max == 0 {
+                return Err(format!("{}: battery spec must have non-zero mask and max", self.name));
+            }
+        }
+        if let Some(m) = &self.motion {
+            if m.sample_count == 0
+                || m.sample_stride < 12
+                || !m.accel_scale.is_finite()
+                || m.accel_scale <= 0.0
+                || !m.gyro_scale.is_finite()
+                || m.gyro_scale <= 0.0
+            {
+                return Err(format!("{}: invalid motion spec", self.name));
             }
         }
         Ok(())
@@ -401,5 +626,101 @@ mod tests {
         let mut l = switch_pro();
         l.buttons[0].pad = "souht".into();
         assert!(l.validate().is_err());
+    }
+
+    #[test]
+    fn calibration_battery_motion_and_active_low_work_generically() {
+        let l = switch_pro();
+        let mut r = resting();
+        // Put resting right stick at (1952, 1987) — matches live 057E:2009 factory center.
+        r[9] = (1952 & 0xFF) as u8;
+        r[10] = ((1952 >> 8) & 0x0F) as u8 | (((1987 & 0x0F) as u8) << 4);
+        r[11] = (1987 >> 4) as u8;
+        // Put 1.0 G on accel_x and 1000 raw on gyro_z across all 3 samples.
+        for s in 0..3 {
+            let b = 13 + s * 12;
+            r[b..b + 2].copy_from_slice(&4096i16.to_le_bytes());
+            r[b + 10..b + 12].copy_from_slice(&1000i16.to_le_bytes());
+        }
+
+        let mut cal = PadCalibration::default();
+        cal.axes.insert(
+            "right_x".into(),
+            AxisCalibration { center: 1952.0, min_below: 1563.0, max_above: 1592.0 },
+        );
+        cal.axes.insert(
+            "right_y".into(),
+            AxisCalibration { center: 1987.0, min_below: 1544.0, max_above: 1555.0 },
+        );
+        cal.imu = Some(ImuCalibration {
+            accel_origin: [0.0; 3],
+            accel_scale: [4.0 / 16384.0; 3],
+            gyro_origin: [0.0, 0.0, 10.0],
+            gyro_scale: [(936.0 / 15326.0f32).to_radians(); 3],
+        });
+
+        register_calibration("test-switch-pro-cal", cal.clone());
+        let pad = l.decode_for("TEST-SWITCH-PRO-CAL", &r).unwrap();
+        assert!(pad.right_x.abs() < 1e-6, "calibrated right_x must sit at 0.0, got {}", pad.right_x);
+        assert!(pad.right_y.abs() < 1e-6, "calibrated right_y must sit at 0.0, got {}", pad.right_y);
+
+        assert_eq!(
+            l.decode_battery(&r),
+            Some(crate::sensors::Reading::Battery { level: 1.0, charging: Some(true) })
+        );
+        let Some(crate::sensors::Reading::Motion { accel, gyro }) = l.decode_motion_for("test-switch-pro-cal", &r) else {
+            panic!("expected calibrated motion reading");
+        };
+        assert!((accel[0] - 1.0).abs() < 0.01);
+        let expected_gz = (990.0 * (936.0 / 15326.0f32)).to_radians();
+        assert!((gyro[2] - expected_gz).abs() < 1e-4);
+        // All-zero IMU payload (IMU disabled on controller) must not emit ghost -gyro_origin motion.
+        let mut r_no_imu = r.clone();
+        r_no_imu[13..49].fill(0);
+        assert!(l.decode_motion_for("test-switch-pro-cal", &r_no_imu).is_none());
+        forget_calibration("test-switch-pro-cal");
+        assert!(calibration_for("test-switch-pro-cal").is_none());
+
+        // Active-low button support (e.g. Wii U Pro / Classic Controller bitmasks).
+        let active_low_toml = r#"
+            name = "Active Low Test"
+            vendor_id = 0x057E
+            product_ids = [0x0330]
+            report_id = 0x34
+            [[buttons]]
+            byte = 12
+            mask = 0x10
+            pad = "east"
+            active_low = true
+        "#;
+        let al: Layout = toml::from_str(active_low_toml).unwrap();
+        al.validate().unwrap();
+        let mut rep_idle = vec![0xFFu8; 22];
+        rep_idle[0] = 0x34;
+        assert_eq!(al.decode(&rep_idle).unwrap().buttons, 0);
+        let mut rep_pressed = rep_idle.clone();
+        rep_pressed[12] &= !0x10;
+        assert_eq!(al.decode(&rep_pressed).unwrap().buttons, 1 << button::EAST);
+
+        // Live-captured 2026-12-30 Wii U Pro 0x34 resting report decoded via embedded TOML layout.
+        let wiiu = EMBEDDED
+            .iter()
+            .map(|src| toml::from_str::<Layout>(src).unwrap())
+            .find(|l| l.claims(0x057E, 0x0330))
+            .expect("embedded nintendo-wiiu-pro.toml");
+        wiiu.validate().unwrap();
+        let mut live_wiiu = vec![0x34, 0x00, 0x00, 0xF9, 0x07, 0x04, 0x08, 0xBD, 0x07, 0x1D, 0x08, 0xFF, 0xFF, 0x4F];
+        live_wiiu.resize(22, 0xFF);
+        let pad_wiiu = wiiu.decode(&live_wiiu).unwrap();
+        assert_eq!(pad_wiiu.buttons, 0);
+        assert_eq!(pad_wiiu.left_trigger, 0.0);
+        assert_eq!(pad_wiiu.right_trigger, 0.0);
+        for v in [pad_wiiu.left_x, pad_wiiu.left_y, pad_wiiu.right_x, pad_wiiu.right_y] {
+            assert!(v.abs() < 0.05, "live Wii U Pro resting stick off centre: {v}");
+        }
+        assert_eq!(
+            wiiu.decode_battery(&live_wiiu),
+            Some(crate::sensors::Reading::Battery { level: 1.0, charging: Some(false) })
+        );
     }
 }

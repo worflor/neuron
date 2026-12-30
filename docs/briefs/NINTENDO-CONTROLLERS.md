@@ -1,6 +1,6 @@
 # Nintendo Controllers — Hardware R&D & First-Party Architecture
 
-**Status:** investigation / live hardware R&D in progress (2026-12-29). Design working memory; not all findings are built or hardware-verified yet. See [`docs/STATUS.md`](../STATUS.md) for what ships today.
+**Status:** live Windows 11 hardware verification completed for Switch Pro USB (`057E:2009`) and Wii U Pro Bluetooth (`057E:0330`) on 2026-12-30; Switch Pro Bluetooth, Joy-Con L/R, Balance Board, and cold USB Switch wake without Steam remain experimental. See [`docs/STATUS.md`](../STATUS.md) for what ships today.
 
 ## 1. Nintendo's Controller Philosophy (20 Years of One Lineage)
 
@@ -23,6 +23,23 @@ Five recurring Nintendo firmware invariants show up across every generation:
 ---
 
 ## 2. Live Windows Hardware Findings
+
+### 2026-12-30 — Live Windows 11 Breakthroughs (USB Recovery, Switch Pro USB, Wii U Pro BT, PowerA)
+Tested on the same ROG Strix G10CE desktop (`ASUSTeK G10CE`, BIOS `G10CE.335`) after uninstalling `USBPcap 1.5.4.0` (which `neuron universal doctor` flagged in USB class `UpperFilters` alongside `VBoxUSBMon`, deadlocking `USBHUB3` hotplug):
+
+1. **Host USB recovery:** `neuron universal doctor` confirmed `0 ghost port(s)` and both wired controllers immediately enumerated cleanly (`24C6:543A` PowerA Xbox One wired controller + `057E:2009` Nintendo Switch Pro Controller over a USB-C data cable).
+2. **Nintendo Switch Pro Controller (`057E:2009`, USB) — verified live:**
+   - `0x02` Request Device Info: firmware `3.72`, Bluetooth MAC `DC:68:EB:F3:1A:8A`.
+   - `0x10` Read-only SPI flash: shell colors `body=#323232 buttons=#FFFFFF` (`0x6050`), left stick `center=(2058,2116) x=[-1556,+1563] y=[-1553,+1639] deadzone=150 range_ratio=3891` (`0x603D`/`0x6086`), right stick `center=(1952,1987) x=[-1563,+1592] y=[-1544,+1555] deadzone=150 range_ratio=3891` (`0x6046`/`0x6098`), IMU `accel_origin=[327,-125,1100] accel_sens=[16384,16384,16384] gyro_origin=[-8,13,9] gyro_sens=[15335,15335,15335]` (`0x6020` — 14.7% off generic `13371`).
+   - Applying SPI calibration through generic `layout::PadCalibration` eliminated the live `-0.1` right-stick resting drift (`R (0, 0)` at rest).
+   - Caught real-hardware IMU-off edge case: when Steam holds `0x30` without `0x40 0x01`, IMU bytes `13..48` are all zero; `layout::decode_motion` now skips all-zero IMU payloads instead of emitting a fake `-gyro_origin` reading.
+   - Live writes verified: `0x40 0x01` IMU enable (`|g|=0.855` on first settling sample, `<0.8 dps` rest gyro), `0x48 0x01` + `0x10` HD Rumble (`160 Hz @ 0.25` pulse + neutral stop), and `0x38` Home ring LED (`8/15` glow + off).
+   - Remaining check: cold USB wake (`NEURON_PAD_INIT`) with Steam completely exited.
+3. **Nintendo Wii U Pro Controller (`RVL-CNT-01-UC`, `40:D2:8A:E9:A1:29`, `057E:0330`, Bluetooth) — verified live:**
+   - Root cause of earlier CLI hang (`BTHUSB Event 37`): Windows SDK `bluetoothapis.h` documents that `BluetoothAuthenticateDeviceEx(..., pbtOobData = NULL, ...)` invokes interactive **"Wizard mode"**, hanging headless CLI invocations. Switching `win_bt_pair::pair_wiimote_headless` to legacy **"Blind mode"** `BluetoothAuthenticateDevice(NULL, hRadio, &dev_info, pass_wchars, 6)` + `BluetoothEnumerateInstalledServices` before `BluetoothSetServiceState(HID_SERVICE_GUID, ENABLE)` bonded `40:D2:8A:E9:A1:29` immediately (`bonded=true hid_service=true`, host MAC `F4:7B:09:39:1E:FC` -> reversed PIN `[0xFC, 0x1E, 0x39, 0x09, 0x7B, 0xF4]`).
+   - Real-hardware identity quirk: Windows `HidD_GetProductString` on a live Wii U Pro reports `"Nintendo RVL-CNT-01-TR"` (`0x057E:0x0330`), indistinguishable from a Wii Remote Plus by VID/PID/name alone. Reading extension register `0x04A400FA` via `0x17`/`0x21` reliably returns `WiiUProController` (`[.., 0xA4, 0x20, 0x01, 0x20]`).
+   - Live BT I/O verified: `0x15` status (`battery=100%`, `ext_conn=true`), `0x11` Player LED 1, `0x10` rumble pulse+stop, and `0x12` mode `0x34` live capture `34 00 00 F9 07 04 08 BD 07 1D 08 FF FF 4F` (`L=(2041,1981)`, `R=(2052,2077)`, 4/4 battery bars, not charging, zero held buttons) — now shipped as data-driven [`layouts/nintendo-wiiu-pro.toml`](../../crates/neuron-core/layouts/nintendo-wiiu-pro.toml).
+4. **PowerA / AmazonBasics Xbox One (`24C6:543A`) — verified live:** `neuron pads` (`GameInput`) and `neuron rumble --low 0.25 --ms 120` both worked cleanly.
 
 ### 2026-12-29 — Switch Pro Controller (`DC:68:EB:F3:1A:8A`) Bluetooth Investigation
 Tested on Windows 11 (`ASUSTeK ROG STRIX G10CE`, Intel Wireless-AC 9560 `USB\VID_8087&PID_0AAA`, MAC `F4:7B:09:39:1E:FC`, Intel Bluetooth driver `22.220.0.3` dated 2023-03-29):

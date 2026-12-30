@@ -3149,13 +3149,26 @@ key = "nintendo/frame/report-0x30"
 dialect = "nintendo"
 kind = "frame"
 layout = "0x30, timer, battery, buttons[3] (bytes 3-5), left stick bytes 6-8 and right 9-11 as 12-bit LE pairs, IMU 13-48"
-meaning = "Switch Pro full-mode input report; decoded by layouts/nintendo-switch-pro.toml."
+meaning = "Switch Pro full-mode input report; decoded by layouts/nintendo-switch-pro.toml with per-unit SPI calibration and battery/motion sensors."
 devices = ["057e:2009"]
 grade = "live"
 evidence = [
+  { kind = "live", date = "2026-12-30", what = "Switch Pro 057e:2009 USB on Windows 11 (fw 3.72, bt_mac DC:68:EB:F3:1A:8A): 0x02 device info, 0x10 read-only SPI colors (#323232/#FFFFFF), stick cal (L center 2058,2116; R center 1952,1987; deadzone 150, range_ratio 3891), IMU cal (gyro_sens 15335), 0x40 0x01 IMU enable (~0.855g first sample, <0.8 dps rest gyro), 0x48/0x10 HD Rumble pulse+stop, and 0x38 Home ring LED pulse+off all verified live; SPI calibration eliminated resting right-stick -0.1 drift." },
   { kind = "live", date = "2026-09-30", what = "live resting report 30 A8 91 00 80 00 2E 78 7F B9 F7 7B unpacks to sticks (2094, 2039) and (1977, 1983) of 0..4095 with no button held; byte 4 bit 0x80 is the charging-grip flag" },
   { kind = "source", src = "sdl", at = "src/joystick/hidapi/SDL_hidapi_switch.c", what = "SwitchStatePacket layout and 12-bit stick unpacking" },
   { kind = "source", src = "linux-hid-nintendo", at = "drivers/hid/hid-nintendo.c", what = "same byte and bit positions" },
+]
+
+[[fact]]
+key = "nintendo/frame/wiiu-pro-0x34"
+dialect = "nintendo"
+kind = "frame"
+layout = "0x34, core_btn[2], ext[0..19]: 12-bit LE LX/RX/LY/RY at bytes 3..10, active-low buttons at bytes 11..13, battery bars (bits 6..4) and active-low charging bit (bit 2) at byte 13"
+meaning = "Wii U Pro Controller Bluetooth HID report; decoded by layouts/nintendo-wiiu-pro.toml after Blind-mode reversed-MAC binary PIN bonding and 0x04A400FA extension probe."
+devices = ["057e:0330"]
+grade = "live"
+evidence = [
+  { kind = "live", date = "2026-12-30", what = "Wii U Pro RVL-CNT-01-UC (40:D2:8A:E9:A1:29) bonded headlessly on Windows 11 via BluetoothAuthenticateDevice Blind mode (bonded=true hid_service=true); HidD_GetProductString reported 'Nintendo RVL-CNT-01-TR' while 0x17 read of 0x04A400FA returned WiiUProController; 0x15 status returned 100%, 0x11 LED1 + 0x10 rumble pulse/stop + 0x12 mode 0x34 verified live with resting report `34 00 00 F9 07 04 08 BD 07 1D 08 FF FF 4F` (L=2041,1981 R=2052,2077 4 bars)." },
 ]
 
 [[fact]]
@@ -3691,8 +3704,8 @@ note = "3DConnexion SpaceMouse and Griffin PowerMate indicator LED backends."
 file = "nintendo.rs"
 risk = "hardware-config"
 status = "experimental"
-ungated_debt = "Wii Remote and Switch controller LED/rumble/subcommands gated by safety::gate_write; spec-derived, not yet run on real hardware."
-note = "Nintendo Wii Remote and Switch Pro/Joy-Con backends."
+ungated_debt = "Wii U Pro BT pairing/status/extension/LED/rumble/0x34 and Switch Pro USB 0x02/0x10/0x40/0x48/0x10/0x38 verified live 2026-12-30 on Windows 11 under safety::gate_write; Switch BT, Joy-Con L/R, Balance Board, and cold USB Switch wake without Steam remain experimental."
+note = "Nintendo Wii Remote, Wii U Pro, and Switch Pro/Joy-Con backends."
 
 [[experimental_module]]
 file = "oem_rgb.rs"

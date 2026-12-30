@@ -1356,6 +1356,12 @@ struct ShellColorRow {
 }
 
 #[derive(Serialize)]
+struct StickParamsRow {
+    deadzone: u16,
+    range_ratio: u16,
+}
+
+#[derive(Serialize)]
 struct NintendoInspectRow {
     model: &'static str,
     vid: String,
@@ -1363,6 +1369,10 @@ struct NintendoInspectRow {
     bus: &'static str,
     input_bytes: u16,
     output_bytes: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    firmware: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bt_mac: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     serial: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1372,7 +1382,15 @@ struct NintendoInspectRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     right_stick_cal: Option<StickCalRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    left_stick_params: Option<StickParamsRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    right_stick_params: Option<StickParamsRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     imu_cal: Option<ImuCalRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wii_battery_percent: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wii_extension: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     spi_dump_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1385,7 +1403,8 @@ fn fmt_rgb_hex(rgb: [u8; 3]) -> String {
 
 fn run_nintendo_inspect(dump_spi: Option<&std::path::Path>) -> Result<()> {
     use neuron::nintendo::{
-        NintendoModel, SwitchControllerBackend, SWITCH_SPI_FLASH_SIZE, VID_NINTENDO,
+        NintendoModel, SwitchControllerBackend, WiimoteBackend, WiimoteExtension,
+        SWITCH_SPI_FLASH_SIZE, VID_NINTENDO,
     };
 
     if let Some(p) = dump_spi {
@@ -1406,21 +1425,39 @@ fn run_nintendo_inspect(dump_spi: Option<&std::path::Path>) -> Result<()> {
             continue;
         }
         let prod = (!d.product.trim().is_empty()).then_some(d.product.trim());
-        let Some(model) = NintendoModel::detect(d.vid, d.pid, prod) else {
+        let Some(mut model) = NintendoModel::detect(d.vid, d.pid, prod) else {
             continue;
         };
         let is_bt = transport::is_bluetooth_path(&d.path);
+        let mut firmware = None;
+        let mut bt_mac = None;
         let mut serial = None;
         let mut colors = None;
         let mut left_stick_cal = None;
         let mut right_stick_cal = None;
+        let mut left_stick_params = None;
+        let mut right_stick_params = None;
         let mut imu_cal = None;
+        let mut wii_battery_percent = None;
+        let mut wii_extension = None;
         let mut spi_dump_path = None;
         let mut spi_dump_bytes = None;
 
         if model.is_switch_family() && d.output_len > 0 {
             if let Ok(tx) = transport::open_path(&d.path) {
                 let backend = SwitchControllerBackend::new(tx.into(), model);
+                if let Ok(info) = backend.read_device_info() {
+                    firmware = Some(format!("{}.{:02}", info.fw_major, info.fw_minor));
+                    bt_mac = Some(format!(
+                        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                        info.bt_mac[0],
+                        info.bt_mac[1],
+                        info.bt_mac[2],
+                        info.bt_mac[3],
+                        info.bt_mac[4],
+                        info.bt_mac[5]
+                    ));
+                }
                 let id = backend.read_device_identity();
                 serial = id.serial;
                 colors = id.colors.map(|c| ShellColorRow {
@@ -1446,6 +1483,15 @@ fn run_nintendo_inspect(dump_spi: Option<&std::path::Path>) -> Result<()> {
                     y_max_above: s.y_max_above,
                     y_min_below: s.y_min_below,
                 });
+                let (lp, rp) = backend.read_stick_factory_params();
+                left_stick_params = lp.map(|p| StickParamsRow {
+                    deadzone: p.deadzone,
+                    range_ratio: p.range_ratio,
+                });
+                right_stick_params = rp.map(|p| StickParamsRow {
+                    deadzone: p.deadzone,
+                    range_ratio: p.range_ratio,
+                });
                 imu_cal = cal.imu.map(|im| ImuCalRow {
                     accel_origin: im.accel_origin,
                     accel_sens: im.accel_sens,
@@ -1462,6 +1508,19 @@ fn run_nintendo_inspect(dump_spi: Option<&std::path::Path>) -> Result<()> {
                     }
                 }
             }
+        } else if model.is_wiimote_family() && d.output_len > 0 {
+            if let Ok(tx) = transport::open_path(&d.path) {
+                let backend = WiimoteBackend::new(tx.into(), model);
+                if let Ok(st) = backend.read_status() {
+                    wii_battery_percent = Some(st.battery_percent);
+                }
+                if let Ok(ext) = backend.probe_extension(true) {
+                    if ext == WiimoteExtension::WiiUProController {
+                        model = NintendoModel::WiiUPro;
+                    }
+                    wii_extension = Some(format!("{ext:?}"));
+                }
+            }
         }
 
         rows.push(NintendoInspectRow {
@@ -1471,11 +1530,17 @@ fn run_nintendo_inspect(dump_spi: Option<&std::path::Path>) -> Result<()> {
             bus: if is_bt { "bluetooth" } else { "usb" },
             input_bytes: d.input_len,
             output_bytes: d.output_len,
+            firmware,
+            bt_mac,
             serial,
             colors,
             left_stick_cal,
             right_stick_cal,
+            left_stick_params,
+            right_stick_params,
             imu_cal,
+            wii_battery_percent,
+            wii_extension,
             spi_dump_path,
             spi_dump_bytes,
         });
@@ -1495,6 +1560,10 @@ fn run_nintendo_inspect(dump_spi: Option<&std::path::Path>) -> Result<()> {
                 "{} ({}:{}) [{}] in={}B out={}B",
                 r.model, r.vid, r.pid, r.bus, r.input_bytes, r.output_bytes
             );
+            if let Some(fw) = &r.firmware {
+                let mac = r.bt_mac.as_deref().map(|m| format!(" bt_mac={m}")).unwrap_or_default();
+                println!("  firmware: {fw}{mac}");
+            }
             if let Some(s) = &r.serial {
                 println!("  serial: {s}");
             }
@@ -1506,14 +1575,20 @@ fn run_nintendo_inspect(dump_spi: Option<&std::path::Path>) -> Result<()> {
                 println!("  colors: body={} buttons={}{grips}", c.body, c.buttons);
             }
             if let Some(s) = &r.left_stick_cal {
+                let extra = r.left_stick_params.as_ref().map(|p| {
+                    format!(" deadzone={} range_ratio={}", p.deadzone, p.range_ratio)
+                }).unwrap_or_default();
                 println!(
-                    "  left-stick-cal:  center=({},{}) x=[-{},+{}] y=[-{},+{}]",
+                    "  left-stick-cal:  center=({},{}) x=[-{},+{}] y=[-{},+{}]{extra}",
                     s.x_center, s.y_center, s.x_min_below, s.x_max_above, s.y_min_below, s.y_max_above
                 );
             }
             if let Some(s) = &r.right_stick_cal {
+                let extra = r.right_stick_params.as_ref().map(|p| {
+                    format!(" deadzone={} range_ratio={}", p.deadzone, p.range_ratio)
+                }).unwrap_or_default();
                 println!(
-                    "  right-stick-cal: center=({},{}) x=[-{},+{}] y=[-{},+{}]",
+                    "  right-stick-cal: center=({},{}) x=[-{},+{}] y=[-{},+{}]{extra}",
                     s.x_center, s.y_center, s.x_min_below, s.x_max_above, s.y_min_below, s.y_max_above
                 );
             }
@@ -1522,6 +1597,12 @@ fn run_nintendo_inspect(dump_spi: Option<&std::path::Path>) -> Result<()> {
                     "  imu-cal: accel_origin={:?} accel_sens={:?} gyro_origin={:?} gyro_sens={:?}",
                     im.accel_origin, im.accel_sens, im.gyro_origin, im.gyro_sens
                 );
+            }
+            if let Some(batt) = r.wii_battery_percent {
+                let ext = r.wii_extension.as_deref().map(|e| format!(" extension={e}")).unwrap_or_default();
+                println!("  wii-status: battery={batt}%{ext}");
+            } else if let Some(ext) = &r.wii_extension {
+                println!("  wii-extension: {ext}");
             }
             if let (Some(p), Some(n)) = (&r.spi_dump_path, r.spi_dump_bytes) {
                 println!("  spi-backup: {p} ({n} bytes, read-only 0x10)");

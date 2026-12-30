@@ -87,6 +87,7 @@ pub const SWITCH_IN_SUBCMD_REPLY: u8 = 0x21;
 pub const SWITCH_IN_STANDARD_FULL: u8 = 0x30;
 pub const SWITCH_IN_USB_REPLY: u8 = 0x81;
 
+pub const SWITCH_SUBCMD_REQ_DEV_INFO: u8 = 0x02;
 pub const SWITCH_SUBCMD_SET_INPUT_MODE: u8 = 0x03;
 pub const SWITCH_SUBCMD_SPI_READ: u8 = 0x10;
 pub const SWITCH_SUBCMD_SET_PLAYER_LEDS: u8 = 0x30;
@@ -99,6 +100,8 @@ pub const SWITCH_SPI_FACTORY_IMU_CAL: u32 = 0x6020;
 pub const SWITCH_SPI_FACTORY_LEFT_STICK_CAL: u32 = 0x603D;
 pub const SWITCH_SPI_FACTORY_RIGHT_STICK_CAL: u32 = 0x6046;
 pub const SWITCH_SPI_COLORS: u32 = 0x6050;
+pub const SWITCH_SPI_FACTORY_STICK_PARAMS_L: u32 = 0x6086;
+pub const SWITCH_SPI_FACTORY_STICK_PARAMS_R: u32 = 0x6098;
 pub const SWITCH_SPI_USER_LEFT_STICK_CAL: u32 = 0x8010;
 pub const SWITCH_SPI_USER_RIGHT_STICK_CAL: u32 = 0x801B;
 pub const SWITCH_SPI_USER_IMU_CAL: u32 = 0x8026;
@@ -249,7 +252,16 @@ pub fn wiimote_binary_pin(
 
 /// Check whether a Bluetooth friendly device name belongs to a Nintendo Wii/Wii U HID device.
 pub fn is_nintendo_legacy_bt_name(name: &str) -> bool {
-    name.starts_with("Nintendo RVL-CNT-01") || name.starts_with("Nintendo RVL-WBC-01")
+    name.starts_with("Nintendo RVL-CNT-01")
+        || name.starts_with("Nintendo RVL-WBC-01")
+        || name.starts_with("RVL-CNT-01")
+        || name.starts_with("RVL-WBC-01")
+}
+
+/// Convert a 6-byte raw binary Wii/Wii U Bluetooth PIN into the non-null-terminated
+/// UTF-16 code unit array expected by Win32 `BluetoothAuthenticateDevice` ("Blind mode").
+pub fn wiimote_legacy_wchar_pin(pin_bytes: [u8; 6]) -> [u16; 6] {
+    pin_bytes.map(u16::from)
 }
 
 /// Outcome of a headless legacy Bluetooth pairing attempt.
@@ -259,7 +271,7 @@ pub struct WiimotePairOutcome {
     pub device_mac_msb: [u8; 6],
     pub bonded: bool,
     pub hid_service_enabled: bool,
-    /// Raw Win32 error code from `BluetoothAuthenticateDeviceEx` when bonding did not succeed.
+    /// Raw Win32 error code from `BluetoothAuthenticateDevice` when bonding did not succeed.
     pub auth_error: Option<u32>,
     /// Raw Win32 error code from `BluetoothSetServiceState(HID)` when HID activation failed.
     pub service_error: Option<u32>,
@@ -283,10 +295,14 @@ pub fn pair_wiimote_headless(_mode: WiimotePairMode) -> Result<Vec<WiimotePairOu
 pub mod win_bt_pair {
     //! Native Windows userspace binary-PIN Bluetooth pairer via `BluetoothAPIs.dll`
     //! and `bthprops.cpl` (loaded dynamically via `LoadLibraryW` — zero extra crates).
+    //!
+    //! Uses legacy `BluetoothAuthenticateDevice` in "Blind mode" (non-null 6-`WCHAR`
+    //! passkey, zero modal UI) instead of `BluetoothAuthenticateDeviceEx(..., NULL, ...)`,
+    //! which launches Windows' interactive Bluetooth Connection Wizard and blocks
+    //! indefinitely on CLI/headless invocations.
 
-    use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
-    use std::ptr::{null, null_mut};
+    use std::ptr::null_mut;
 
     use anyhow::{bail, Result};
     use windows_sys::Win32::Foundation::{
@@ -294,11 +310,12 @@ pub mod win_bt_pair {
     };
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
-    use super::{is_nintendo_legacy_bt_name, WiimotePairMode, WiimotePairOutcome};
+    use super::{
+        is_nintendo_legacy_bt_name, wiimote_legacy_wchar_pin, WiimotePairMode, WiimotePairOutcome,
+    };
 
-    const BLUETOOTH_AUTHENTICATION_METHOD_LEGACY: i32 = 1;
     const BLUETOOTH_SERVICE_ENABLE: u32 = 1;
-    const MITM_PROTECTION_NOT_REQUIRED: i32 = 0;
+    const ERROR_NO_MORE_ITEMS: u32 = 259;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -373,64 +390,6 @@ pub mod win_bt_pair {
         sz_name: [u16; 248],
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct BluetoothPinInfo {
-        pin: [u8; 16],
-        pin_length: u8,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct BluetoothOobDataInfo {
-        c: [u8; 16],
-        r: [u8; 16],
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    union BluetoothAuthCallbackParamsInner {
-        numeric_value: u32,
-        passkey: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct BluetoothAuthCallbackParams {
-        device_info: BluetoothDeviceInfo,
-        authentication_method: i32,
-        io_capability: i32,
-        authentication_requirements: i32,
-        inner: BluetoothAuthCallbackParamsInner,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    union BluetoothAuthResponseInner {
-        pin_info: BluetoothPinInfo,
-        oob_info: BluetoothOobDataInfo,
-        numeric_value: u32,
-        passkey: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct BluetoothAuthenticateResponse {
-        bth_address_remote: BluetoothAddress,
-        auth_method: i32,
-        inner: BluetoothAuthResponseInner,
-        negative_response: u8,
-    }
-
-    type PfnAuthCallbackEx = Option<
-        unsafe extern "system" fn(
-            pv_param: *const c_void,
-            p_auth_params: *const BluetoothAuthCallbackParams,
-        ) -> BOOL,
-    >;
-
-    const ERROR_NO_MORE_ITEMS: u32 = 259;
-
     type FnFindFirstRadio = unsafe extern "system" fn(*const BluetoothFindRadioParams, *mut HANDLE) -> isize;
     type FnFindNextRadio = unsafe extern "system" fn(isize, *mut HANDLE) -> BOOL;
     type FnFindRadioClose = unsafe extern "system" fn(isize) -> BOOL;
@@ -439,41 +398,17 @@ pub mod win_bt_pair {
         unsafe extern "system" fn(*const BluetoothDeviceSearchParams, *mut BluetoothDeviceInfo) -> isize;
     type FnFindNextDevice = unsafe extern "system" fn(isize, *mut BluetoothDeviceInfo) -> BOOL;
     type FnFindDeviceClose = unsafe extern "system" fn(isize) -> BOOL;
-    type FnRegisterAuthEx = unsafe extern "system" fn(
-        *const BluetoothDeviceInfo,
-        *mut isize,
-        PfnAuthCallbackEx,
-        *const c_void,
-    ) -> u32;
-    type FnUnregisterAuth = unsafe extern "system" fn(isize) -> BOOL;
-    type FnSendAuthResponseEx =
-        unsafe extern "system" fn(HANDLE, *const BluetoothAuthenticateResponse) -> u32;
+    type FnEnumerateInstalledServices =
+        unsafe extern "system" fn(HANDLE, *const BluetoothDeviceInfo, *mut u32, *mut Guid) -> u32;
     type FnSetServiceState =
         unsafe extern "system" fn(HANDLE, *const BluetoothDeviceInfo, *const Guid, u32) -> u32;
     type FnRemoveDevice = unsafe extern "system" fn(*const BluetoothAddress) -> u32;
-    type FnAuthenticateDeviceEx = unsafe extern "system" fn(
-        HWND,
-        HANDLE,
-        *mut BluetoothDeviceInfo,
-        *const BluetoothOobDataInfo,
-        i32,
-    ) -> u32;
+    type FnAuthenticateDevice =
+        unsafe extern "system" fn(HWND, HANDLE, *mut BluetoothDeviceInfo, *const u16, u32) -> u32;
 
-    #[derive(Clone, Copy)]
-    struct AuthContext {
-        h_radio_raw: usize,
-        target_addr: [u8; 6],
-        pin_bytes: [u8; 6],
-        send_response: FnSendAuthResponseEx,
-    }
-
-    /// Process-wide serialization lock preventing concurrent `pair_wiimote_headless` calls
-    /// from clobbering the shared authentication callback slot.
+    /// Process-wide serialization lock so concurrent pairing runs do not fight over
+    /// the same Bluetooth radio inquiry/auth state.
     static PAIRING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Static callback slot eliminates any stack-frame UAF if Windows delivers a late
-    /// authentication callback after `BluetoothUnregisterAuthentication`.
-    static ACTIVE_AUTH_CTX: std::sync::Mutex<Option<AuthContext>> = std::sync::Mutex::new(None);
 
     struct LibGuard(HMODULE);
     impl Drop for LibGuard {
@@ -509,61 +444,6 @@ pub mod win_bt_pair {
                 unsafe { (self.1)(self.0) };
             }
         }
-    }
-
-    struct AuthRegGuard(isize, FnUnregisterAuth);
-    impl Drop for AuthRegGuard {
-        fn drop(&mut self) {
-            if let Ok(mut slot) = ACTIVE_AUTH_CTX.lock() {
-                *slot = None;
-            }
-            if self.0 != 0 {
-                let _ = unsafe { (self.1)(self.0) };
-            }
-        }
-    }
-
-    unsafe extern "system" fn legacy_pin_callback(
-        _pv_param: *const c_void,
-        p_auth_params: *const BluetoothAuthCallbackParams,
-    ) -> BOOL {
-        if p_auth_params.is_null() {
-            return 0;
-        }
-        // Hold `ACTIVE_AUTH_CTX` for the entire duration of `send_response` so `AuthRegGuard::drop`
-        // cannot proceed to `CloseHandle(h_radio)` or `FreeLibrary(h_bt)` while a callback is in flight.
-        let guard = match ACTIVE_AUTH_CTX.lock() {
-            Ok(g) => g,
-            Err(_) => return 0,
-        };
-        let Some(ctx) = *guard else {
-            return 0;
-        };
-        // Read FFI struct fields by value via `read_unaligned` instead of holding `&*p_auth_params`
-        // across the re-entrant Win32 `send_response` call.
-        let auth_method = std::ptr::addr_of!((*p_auth_params).authentication_method).read_unaligned();
-        if auth_method != BLUETOOTH_AUTHENTICATION_METHOD_LEGACY {
-            return 0;
-        }
-        let remote_addr =
-            std::ptr::addr_of!((*p_auth_params).device_info.address).read_unaligned();
-        let remote_rg = remote_addr.inner.rg_bytes;
-        if remote_rg != ctx.target_addr {
-            return 0;
-        }
-        let mut pin = BluetoothPinInfo {
-            pin: [0u8; 16],
-            pin_length: 6,
-        };
-        pin.pin[..6].copy_from_slice(&ctx.pin_bytes);
-        let resp = BluetoothAuthenticateResponse {
-            bth_address_remote: remote_addr,
-            auth_method: BLUETOOTH_AUTHENTICATION_METHOD_LEGACY,
-            inner: BluetoothAuthResponseInner { pin_info: pin },
-            negative_response: 0,
-        };
-        let status = (ctx.send_response)(ctx.h_radio_raw as HANDLE, &resp);
-        if status == ERROR_SUCCESS { 1 } else { 0 }
     }
 
     fn utf16_z(s: &str) -> Vec<u16> {
@@ -610,12 +490,11 @@ pub mod win_bt_pair {
         let find_first_dev: FnFindFirstDevice = load_fn!(h_bt.0, "BluetoothFindFirstDevice", FnFindFirstDevice);
         let find_next_dev: FnFindNextDevice = load_fn!(h_bt.0, "BluetoothFindNextDevice", FnFindNextDevice);
         let find_dev_close: FnFindDeviceClose = load_fn!(h_bt.0, "BluetoothFindDeviceClose", FnFindDeviceClose);
-        let register_auth: FnRegisterAuthEx =
-            load_fn!(h_bt.0, "BluetoothRegisterForAuthenticationEx", FnRegisterAuthEx);
-        let unregister_auth: FnUnregisterAuth =
-            load_fn!(h_bt.0, "BluetoothUnregisterAuthentication", FnUnregisterAuth);
-        let send_auth_resp: FnSendAuthResponseEx =
-            load_fn!(h_bt.0, "BluetoothSendAuthenticationResponseEx", FnSendAuthResponseEx);
+        let enum_services: Option<FnEnumerateInstalledServices> = unsafe {
+            GetProcAddress(h_bt.0, c"BluetoothEnumerateInstalledServices".as_ptr().cast::<u8>()).map(|p| {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, FnEnumerateInstalledServices>(p)
+            })
+        };
         let set_service_state: FnSetServiceState =
             load_fn!(h_bt.0, "BluetoothSetServiceState", FnSetServiceState);
         let remove_device: Option<FnRemoveDevice> = unsafe {
@@ -623,8 +502,8 @@ pub mod win_bt_pair {
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, FnRemoveDevice>(p)
             })
         };
-        let authenticate_dev: FnAuthenticateDeviceEx =
-            load_fn!(h_bthprops.0, "BluetoothAuthenticateDeviceEx", FnAuthenticateDeviceEx);
+        let authenticate_dev: FnAuthenticateDevice =
+            load_fn!(h_bthprops.0, "BluetoothAuthenticateDevice", FnAuthenticateDevice);
 
         let radio_params = BluetoothFindRadioParams {
             dw_size: size_of::<BluetoothFindRadioParams>() as u32,
@@ -712,61 +591,39 @@ pub mod win_bt_pair {
                         WiimotePairMode::BondSync => host_rg_bytes,
                         WiimotePairMode::GuestOneTwo => dev_rg_bytes,
                     };
-                    if let Ok(mut slot) = ACTIVE_AUTH_CTX.lock() {
-                        *slot = Some(AuthContext {
-                            h_radio_raw: h_radio as usize,
-                            target_addr: dev_rg_bytes,
-                            pin_bytes,
-                            send_response: send_auth_resp,
-                        });
-                    }
-                    let mut reg_handle: isize = 0;
-                    let reg_err = unsafe {
-                        register_auth(
-                            &dev_info,
-                            &mut reg_handle,
-                            Some(legacy_pin_callback),
-                            null(),
+                    let pass_wchars = wiimote_legacy_wchar_pin(pin_bytes);
+                    // SAFETY: `pass_wchars` is a 6-element UTF-16 buffer matching `ulPasskeyLength = 6`.
+                    // Blind mode (`pszPasskey != NULL`) never opens a modal dialog.
+                    let auth_err = unsafe {
+                        authenticate_dev(
+                            null_mut(),
+                            h_radio,
+                            &mut dev_info,
+                            pass_wchars.as_ptr(),
+                            pass_wchars.len() as u32,
                         )
                     };
-                    let mut auth_error = None;
-                    let bonded = if reg_err == ERROR_SUCCESS {
-                        let _auth_guard = AuthRegGuard(reg_handle, unregister_auth);
-                        let auth_err = unsafe {
-                            authenticate_dev(
-                                null_mut(),
-                                h_radio,
-                                &mut dev_info,
-                                null(),
-                                MITM_PROTECTION_NOT_REQUIRED,
-                            )
-                        };
-                        let ok = auth_err == ERROR_SUCCESS
-                            || auth_err == ERROR_NO_MORE_ITEMS
-                            || dev_info.f_authenticated != 0;
-                        if !ok {
-                            auth_error = Some(auth_err);
-                        }
-                        ok
-                    } else {
-                        if let Ok(mut slot) = ACTIVE_AUTH_CTX.lock() {
-                            *slot = None;
-                        }
-                        let ok = dev_info.f_authenticated != 0;
-                        if !ok {
-                            auth_error = Some(reg_err);
-                        }
-                        ok
-                    };
+                    let bonded = auth_err == ERROR_SUCCESS
+                        || auth_err == ERROR_NO_MORE_ITEMS
+                        || dev_info.f_authenticated != 0;
+                    let auth_error = (!bonded).then_some(auth_err);
+
                     let mut service_error = None;
                     let hid_ok = if bonded {
-                        // Windows BTHPORT SDP enumeration can lag briefly behind legacy PIN
-                        // bonding; retry enabling HID_SERVICE_GUID before declaring failure.
+                        // Force SDP service enumeration before enabling HID_SERVICE_GUID, with
+                        // brief retries while Windows BTHPORT settles the new link key.
                         let mut enabled = false;
                         let mut last_err = 0u32;
                         for attempt in 0..3 {
                             if attempt > 0 {
                                 std::thread::sleep(std::time::Duration::from_millis(250));
+                            }
+                            if let Some(enum_svc) = enum_services {
+                                let mut svc_count: u32 = 16;
+                                let mut guids: [Guid; 16] = unsafe { zeroed() };
+                                let _ = unsafe {
+                                    enum_svc(h_radio, &dev_info, &mut svc_count, guids.as_mut_ptr())
+                                };
                             }
                             last_err = unsafe {
                                 set_service_state(
@@ -925,6 +782,30 @@ impl WiimoteCoreButtons {
             home: (b1 & 0x80) != 0,
         }
     }
+}
+
+/// Decoded Wiimote `0x21` memory/register read reply chunk (up to 16 bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WiimoteReadChunk {
+    pub error: u8,
+    pub addr_lo16: u16,
+    pub data: Vec<u8>,
+}
+
+/// Parse a Wiimote `0x21` memory/register read reply (`[0x21, btn0, btn1, size_err, addr_hi, addr_lo, data..]`).
+pub fn parse_wiimote_read_data(report: &[u8]) -> Option<WiimoteReadChunk> {
+    if report.len() < 7 || report[0] != WIIMOTE_IN_READ_DATA {
+        return None;
+    }
+    let size = usize::from((report[3] >> 4) & 0x0F) + 1;
+    let error = report[3] & 0x0F;
+    let addr_lo16 = u16::from_be_bytes([report[4], report[5]]);
+    let avail = (report.len() - 6).min(size);
+    Some(WiimoteReadChunk {
+        error,
+        addr_lo16,
+        data: report[6..6 + avail].to_vec(),
+    })
 }
 
 /// Decoded Wiimote `0x20` status report.
@@ -1201,12 +1082,85 @@ impl WiimoteBackend {
     }
 
     pub fn set_rumble(&self, on: bool) -> Result<()> {
-        crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(VID_NINTENDO))?;
+        let class = if on {
+            crate::safety::WriteClass::HardwareConfig
+        } else {
+            crate::safety::WriteClass::BlackoutOrRelease
+        };
+        crate::safety::gate_write(class, Some(VID_NINTENDO))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         self.transport.write_output(&[WIIMOTE_OUT_RUMBLE, u8::from(on)])?;
         self.rumble_active.store(on, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Read `1..=16` bytes read-only from Wiimote control register space (`0x04xxxxxx`) via `0x17`.
+    /// Never reads or writes EEPROM (`0x1700`), keeping Wii U Pro connections stable.
+    pub fn read_register(&self, addr: u32, len: u16) -> Result<Vec<u8>> {
+        if len == 0 || len > 16 {
+            bail!("Wiimote register read length must be 1..=16, got {len}");
+        }
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
+        let pkt = wiimote_register_read(addr, len, self.rumble_active.load(Ordering::Relaxed));
+        self.transport.write_output(&pkt)?;
+        let want_lo16 = (addr & 0xFFFF) as u16;
+        let mut buf = [0u8; 32];
+        for _ in 0..16 {
+            let n = self.transport.read_input(&mut buf, 60)?.min(buf.len());
+            if let Some(chunk) = parse_wiimote_read_data(&buf[..n]) {
+                if chunk.addr_lo16 == want_lo16 {
+                    if chunk.error != 0 {
+                        bail!("Wiimote register read at {addr:#010x} failed with error {}", chunk.error);
+                    }
+                    return Ok(chunk.data);
+                }
+            }
+        }
+        bail!("timed out waiting for Wiimote register read at {addr:#010x} ({len}B)")
+    }
+
+    /// Probe the 6-byte extension ID at `0x04A400FA` (distinguishes Wii U Pro from Wii Remote Plus
+    /// even when Windows `HidD_GetProductString` reports `"Nintendo RVL-CNT-01-TR"` for both).
+    /// Performs unencrypted extension init (`0x55`/`0x00`) if the first read-only probe returns
+    /// an uninitialized error or all `0xFF`.
+    pub fn probe_extension(&self, allow_init: bool) -> Result<WiimoteExtension> {
+        let try_read = || -> Result<[u8; 6]> {
+            let bytes = self.read_register(WIIMOTE_REG_EXT_ID, 6)?;
+            if bytes.len() < 6 {
+                bail!("short Wiimote extension ID ({}B)", bytes.len());
+            }
+            let mut id = [0u8; 6];
+            id.copy_from_slice(&bytes[..6]);
+            Ok(id)
+        };
+        match try_read() {
+            Ok(id) if id != [0xFF; 6] => Ok(WiimoteExtension::from_id_bytes(id)),
+            Ok(_) | Err(_) if allow_init => {
+                self.init_extension_unencrypted()?;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                Ok(WiimoteExtension::from_id_bytes(try_read()?))
+            }
+            Ok(id) => Ok(WiimoteExtension::from_id_bytes(id)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Query a single Wiimote `0x20` status report (`0x15`).
+    pub fn read_status(&self) -> Result<WiimoteStatus> {
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
+        let req = wiimote_status_request(self.rumble_active.load(Ordering::Relaxed));
+        self.transport.write_output(&req)?;
+        let mut buf = [0u8; 32];
+        for _ in 0..8 {
+            let n = self.transport.read_input(&mut buf, 60)?.min(buf.len());
+            if let Some(status) = parse_wiimote_status(&buf[..n]) {
+                return Ok(status);
+            }
+        }
+        bail!("timed out waiting for Wiimote status reply (0x20)")
     }
 
     /// Initialize attached extension controller in unencrypted mode (`0x55` -> `0xF0`, `0x00` -> `0xFB`).
@@ -1568,6 +1522,127 @@ pub struct SwitchCalibration {
     pub imu: Option<SwitchImuCalibration>,
 }
 
+impl SwitchCalibration {
+    /// Convert Switch SPI stick + IMU calibration into the generic [`crate::layout::PadCalibration`]
+    /// consumed by `layout.rs` and `controls.rs`.
+    #[must_use]
+    pub fn to_pad_calibration(&self) -> crate::layout::PadCalibration {
+        let mut out = crate::layout::PadCalibration::default();
+        if let Some(l) = self.left_stick {
+            out.axes.insert(
+                "left_x".into(),
+                crate::layout::AxisCalibration {
+                    center: f32::from(l.x_center),
+                    min_below: f32::from(l.x_min_below),
+                    max_above: f32::from(l.x_max_above),
+                },
+            );
+            out.axes.insert(
+                "left_y".into(),
+                crate::layout::AxisCalibration {
+                    center: f32::from(l.y_center),
+                    min_below: f32::from(l.y_min_below),
+                    max_above: f32::from(l.y_max_above),
+                },
+            );
+        }
+        if let Some(r) = self.right_stick {
+            out.axes.insert(
+                "right_x".into(),
+                crate::layout::AxisCalibration {
+                    center: f32::from(r.x_center),
+                    min_below: f32::from(r.x_min_below),
+                    max_above: f32::from(r.x_max_above),
+                },
+            );
+            out.axes.insert(
+                "right_y".into(),
+                crate::layout::AxisCalibration {
+                    center: f32::from(r.y_center),
+                    min_below: f32::from(r.y_min_below),
+                    max_above: f32::from(r.y_max_above),
+                },
+            );
+        }
+        if let Some(im) = self.imu {
+            let mut accel_scale = [0.000_244f32; 3];
+            let mut gyro_scale = [0.001_065_17f32; 3];
+            for i in 0..3 {
+                let a_den = f32::from(im.accel_sens[i]) - f32::from(im.accel_origin[i]);
+                let g_den = f32::from(im.gyro_sens[i]) - f32::from(im.gyro_origin[i]);
+                if a_den.abs() >= 100.0 {
+                    accel_scale[i] = 4.0 / a_den;
+                }
+                if g_den.abs() >= 100.0 {
+                    gyro_scale[i] = (936.0 / g_den).to_radians();
+                }
+            }
+            out.imu = Some(crate::layout::ImuCalibration {
+                accel_origin: im.accel_origin.map(f32::from),
+                accel_scale,
+                gyro_origin: im.gyro_origin.map(f32::from),
+                gyro_scale,
+            });
+        }
+        out
+    }
+}
+
+/// Read-only firmware and Bluetooth MAC metadata returned by Switch subcommand `0x02`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchDeviceInfo {
+    pub fw_major: u8,
+    pub fw_minor: u8,
+    /// `1` = Joy-Con (L), `2` = Joy-Con (R), `3` = Pro Controller.
+    pub controller_type: u8,
+    pub bt_mac: [u8; 6],
+    pub use_spi_colors: u8,
+}
+
+/// Parse a Switch `0x21` reply to read-only subcommand `0x02` (Request Device Info).
+pub fn parse_switch_device_info(report: &[u8]) -> Option<SwitchDeviceInfo> {
+    if report.len() < 27
+        || report[0] != SWITCH_IN_SUBCMD_REPLY
+        || (report[13] & 0x80) == 0
+        || report[14] != SWITCH_SUBCMD_REQ_DEV_INFO
+    {
+        return None;
+    }
+    Some(SwitchDeviceInfo {
+        fw_major: report[15],
+        fw_minor: report[16],
+        controller_type: report[17],
+        bt_mac: [
+            report[19],
+            report[20],
+            report[21],
+            report[22],
+            report[23],
+            report[24],
+        ],
+        use_spi_colors: report[26],
+    })
+}
+
+/// Factory stick deadzone and range ratio stored at Switch SPI `0x6086` (left) / `0x6098` (right).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchStickFactoryParams {
+    pub deadzone: u16,
+    pub range_ratio: u16,
+}
+
+impl SwitchStickFactoryParams {
+    /// Parse the 18-byte SPI block (`deadzone` and `range_ratio` sit as 12-bit LE fields at bytes `3..6`).
+    pub fn from_bytes(raw18: &[u8]) -> Option<Self> {
+        if raw18.len() < 6 || raw18[..6].iter().all(|&b| b == 0xFF) {
+            return None;
+        }
+        let deadzone = u16::from(raw18[3]) | ((u16::from(raw18[4]) & 0x0F) << 8);
+        let range_ratio = (u16::from(raw18[4]) >> 4) | (u16::from(raw18[5]) << 4);
+        Some(Self { deadzone, range_ratio })
+    }
+}
+
 /// Physical controller shell colors stored at Switch SPI `0x6050..=0x605B`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SwitchShellColors {
@@ -1853,6 +1928,34 @@ impl SwitchControllerBackend {
         Ok(out)
     }
 
+    /// Read firmware version, controller type, and Bluetooth MAC via read-only subcommand `0x02`.
+    pub fn read_device_info(&self) -> Result<SwitchDeviceInfo> {
+        let wire = self.transport.wire_lock();
+        let _wire = wire.as_ref().map(|w| w.acquire());
+        self.write_subcommand_unlocked(SWITCH_SUBCMD_REQ_DEV_INFO, &[])?;
+        let mut buf = [0u8; 64];
+        for _ in 0..12 {
+            let n = self.transport.read_input(&mut buf, 40)?.min(buf.len());
+            if let Some(info) = parse_switch_device_info(&buf[..n]) {
+                return Ok(info);
+            }
+        }
+        bail!("timed out waiting for Switch device info reply (0x02)")
+    }
+
+    /// Read factory stick deadzone and range ratio from Switch SPI `0x6086` (left) / `0x6098` (right).
+    pub fn read_stick_factory_params(&self) -> (Option<SwitchStickFactoryParams>, Option<SwitchStickFactoryParams>) {
+        let left = self
+            .read_spi_flash(SWITCH_SPI_FACTORY_STICK_PARAMS_L, 18)
+            .ok()
+            .and_then(|b| SwitchStickFactoryParams::from_bytes(&b));
+        let right = self
+            .read_spi_flash(SWITCH_SPI_FACTORY_STICK_PARAMS_R, 18)
+            .ok()
+            .and_then(|b| SwitchStickFactoryParams::from_bytes(&b));
+        (left, right)
+    }
+
     /// Load read-only serial (`0x6000`) and physical shell colors (`0x6050`) from SPI flash.
     pub fn read_device_identity(&self) -> SwitchDeviceIdentity {
         let serial = self
@@ -2038,11 +2141,11 @@ impl SwitchHdRumbleSink {
 
 impl crate::haptics::WidebandSink for SwitchHdRumbleSink {
     fn owns_wideband(&self, device: &str) -> bool {
-        device == self.device_id
+        device.eq_ignore_ascii_case(&self.device_id)
     }
 
     fn set_wideband(&self, device: &str, sample: crate::haptics::WidebandHaptic) -> bool {
-        if device != self.device_id {
+        if !device.eq_ignore_ascii_case(&self.device_id) {
             return false;
         }
         let amp = if sample.amplitude.is_finite() { sample.amplitude.max(0.0) } else { 0.0 };
@@ -2063,11 +2166,11 @@ impl crate::haptics::WidebandSink for SwitchHdRumbleSink {
 
 impl crate::haptics::Sink for SwitchHdRumbleSink {
     fn owns(&self, device: &str) -> bool {
-        device == self.device_id
+        device.eq_ignore_ascii_case(&self.device_id)
     }
 
     fn set(&self, device: &str, rumble: crate::haptics::Rumble) -> bool {
-        if device != self.device_id {
+        if !device.eq_ignore_ascii_case(&self.device_id) {
             return false;
         }
         // Map heavy low-band onto 85 Hz (left LRA) and light high-band onto 220 Hz (right LRA).
@@ -2114,6 +2217,130 @@ impl CapabilityBackend for SwitchControllerBackend {
             }
         }
         None
+    }
+}
+
+/// Dynamic Switch-family HD Rumble registry backend plugged into [`crate::haptics`].
+/// Discovers connected Switch Pro / Joy-Con / NSO HID paths on demand without hardcoding any unit.
+struct SwitchHapticsRegistry {
+    sinks: std::sync::Mutex<std::collections::HashMap<String, Arc<SwitchHdRumbleSink>>>,
+}
+
+impl SwitchHapticsRegistry {
+    fn new() -> Self {
+        Self {
+            sinks: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn connected_paths() -> Vec<(String, crate::transport::DevicePath)> {
+        let Ok(devices) = crate::transport::enumerate() else {
+            return Vec::new();
+        };
+        devices
+            .into_iter()
+            .filter(|d| is_known_switch_family(d.vid, d.pid) && d.output_len > 0)
+            .map(|d| (d.path.as_os_str().to_string_lossy().into_owned(), d.path))
+            .collect()
+    }
+
+    fn sink_for(&self, device: &str) -> Option<Arc<SwitchHdRumbleSink>> {
+        let norm = device.to_ascii_lowercase();
+        if let Some(existing) = self
+            .sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&norm)
+            .cloned()
+        {
+            return Some(existing);
+        }
+        let (key, path) = Self::connected_paths()
+            .into_iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(device))?;
+        let sink = Arc::new(SwitchHdRumbleSink::for_device_path(key, path));
+        self.sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(norm, Arc::clone(&sink));
+        Some(sink)
+    }
+}
+
+struct SharedSwitchHaptics(Arc<SwitchHapticsRegistry>);
+
+impl crate::haptics::WidebandSink for SharedSwitchHaptics {
+    fn owns_wideband(&self, device: &str) -> bool {
+        SwitchHapticsRegistry::connected_paths()
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case(device))
+    }
+
+    fn set_wideband(&self, device: &str, sample: crate::haptics::WidebandHaptic) -> bool {
+        let Some(sink) = self.0.sink_for(device) else {
+            return false;
+        };
+        sink.set_wideband(device, sample)
+    }
+
+    fn wideband_devices(&self) -> Vec<String> {
+        SwitchHapticsRegistry::connected_paths()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
+    }
+}
+
+impl crate::haptics::Sink for SharedSwitchHaptics {
+    fn owns(&self, device: &str) -> bool {
+        SwitchHapticsRegistry::connected_paths()
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case(device))
+    }
+
+    fn set(&self, device: &str, rumble: crate::haptics::Rumble) -> bool {
+        let Some(sink) = self.0.sink_for(device) else {
+            return false;
+        };
+        sink.set(device, rumble)
+    }
+}
+
+/// Register the dynamic Switch-family HD Rumble backend with both [`crate::haptics::Sink`]
+/// and [`crate::haptics::WidebandSink`] (idempotent).
+pub fn register_switch_haptics() {
+    static REGISTERED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    REGISTERED.get_or_init(|| {
+        let reg = Arc::new(SwitchHapticsRegistry::new());
+        crate::haptics::register(Box::new(SharedSwitchHaptics(Arc::clone(&reg))));
+        crate::haptics::register_wideband(Box::new(SharedSwitchHaptics(reg)));
+    });
+}
+
+/// Read-only SPI calibration loader for every connected Switch-family controller.
+/// Registers per-unit asymmetric stick and 6-axis IMU calibration into [`crate::layout`]
+/// so `controls.rs` normalizes sticks and motion identically to any other calibrated layout pad.
+pub fn probe_and_register_switch_calibrations() {
+    let Ok(devices) = crate::transport::enumerate() else {
+        return;
+    };
+    for d in devices {
+        if !is_known_switch_family(d.vid, d.pid) || d.output_len == 0 {
+            continue;
+        }
+        let prod = (!d.product.trim().is_empty()).then_some(d.product.trim());
+        let Some(model) = NintendoModel::detect(d.vid, d.pid, prod) else {
+            continue;
+        };
+        let Ok(tx) = crate::transport::open_path(&d.path) else {
+            continue;
+        };
+        let backend = SwitchControllerBackend::new(tx.into(), model);
+        let cal = backend.read_calibration().to_pad_calibration();
+        if !cal.axes.is_empty() || cal.imu.is_some() {
+            let key = d.path.as_os_str().to_string_lossy();
+            crate::layout::register_calibration(&key, cal);
+        }
     }
 }
 
@@ -2505,5 +2732,228 @@ mod tests {
         let pkts = sink_log.lock().unwrap();
         assert_eq!(pkts[0][0], SWITCH_OUT_RUMBLE);
         assert_eq!(&pkts[2][2..10], &SWITCH_NEUTRAL_RUMBLE);
+    }
+
+    #[test]
+    fn wiimote_legacy_name_and_wchar_pin_mapping() {
+        assert!(is_nintendo_legacy_bt_name("Nintendo RVL-CNT-01-UC"));
+        assert!(is_nintendo_legacy_bt_name("RVL-CNT-01-UC"));
+        assert!(is_nintendo_legacy_bt_name("Nintendo RVL-CNT-01-TR"));
+        assert!(is_nintendo_legacy_bt_name("RVL-WBC-01"));
+        assert!(!is_nintendo_legacy_bt_name("Pro Controller"));
+
+        let pin = wiimote_binary_pin(
+            NintendoModel::WiiUPro,
+            WiimotePairMode::BondSync,
+            [0xF4, 0x7B, 0x09, 0x39, 0x1E, 0xFC],
+            [0x40, 0xD2, 0x8A, 0xE9, 0xA1, 0x29],
+        )
+        .unwrap();
+        assert_eq!(pin, [0xFC, 0x1E, 0x39, 0x09, 0x7B, 0xF4]);
+        assert_eq!(
+            wiimote_legacy_wchar_pin(pin),
+            [0x00FC, 0x001E, 0x0039, 0x0009, 0x007B, 0x00F4]
+        );
+    }
+
+    #[test]
+    fn switch_device_info_factory_params_pad_cal_and_wiimote_register_probe_work() {
+        use std::sync::Mutex;
+
+        let mut info_rep = [0u8; 49];
+        info_rep[0] = SWITCH_IN_SUBCMD_REPLY;
+        info_rep[13] = 0x82;
+        info_rep[14] = SWITCH_SUBCMD_REQ_DEV_INFO;
+        info_rep[15] = 3;
+        info_rep[16] = 48;
+        info_rep[17] = 3;
+        info_rep[19..25].copy_from_slice(&[0x98, 0xB6, 0xE9, 0x11, 0x22, 0x33]);
+        info_rep[26] = 2;
+        let info = parse_switch_device_info(&info_rep).unwrap();
+        assert_eq!((info.fw_major, info.fw_minor, info.controller_type), (3, 48, 3));
+        assert_eq!(info.bt_mac, [0x98, 0xB6, 0xE9, 0x11, 0x22, 0x33]);
+        assert_eq!(info.use_spi_colors, 2);
+
+        // Factory deadzone = 0x0A8 (168), range_ratio = 0xF32 (3890).
+        let params = SwitchStickFactoryParams::from_bytes(&[0, 0, 0, 0xA8, 0x20, 0xF3]).unwrap();
+        assert_eq!(params.deadzone, 0x0A8);
+        assert_eq!(params.range_ratio, 0xF32);
+
+        let cal = SwitchCalibration {
+            left_stick: Some(SwitchStickCalibration {
+                x_center: 2058,
+                x_max_above: 1563,
+                x_min_below: 1556,
+                y_center: 2116,
+                y_max_above: 1639,
+                y_min_below: 1553,
+            }),
+            right_stick: None,
+            imu: Some(SwitchImuCalibration {
+                accel_origin: [0, 0, 0],
+                accel_sens: [16384, 16384, 16384],
+                gyro_origin: [-8, 13, 9],
+                gyro_sens: [15335, 15335, 15335],
+            }),
+        };
+        let pad_cal = cal.to_pad_calibration();
+        assert_eq!(pad_cal.axes["left_x"].center, 2058.0);
+        assert!(pad_cal.imu.is_some());
+
+        // Wiimote 0x21 read reply for 0x04A400FA -> Wii U Pro extension ID.
+        struct WiiMockTransport {
+            reply: Mutex<Option<Vec<u8>>>,
+        }
+        impl Transport for WiiMockTransport {
+            fn set_feature(&self, _buf: &[u8]) -> Result<()> { Ok(()) }
+            fn get_feature(&self, _buf: &mut [u8]) -> Result<usize> { Ok(0) }
+            fn write_output(&self, buf: &[u8]) -> Result<()> {
+                if buf.len() >= 7 && buf[0] == WIIMOTE_OUT_READ_MEM {
+                    let mut rep = vec![0u8; 22];
+                    rep[0] = WIIMOTE_IN_READ_DATA;
+                    rep[3] = 5 << 4; // 6 bytes, err=0
+                    rep[4] = buf[3];
+                    rep[5] = buf[4];
+                    rep[6..12].copy_from_slice(&[0x00, 0x00, 0xA4, 0x20, 0x01, 0x20]);
+                    *self.reply.lock().unwrap() = Some(rep);
+                }
+                Ok(())
+            }
+            fn read_input(&self, buf: &mut [u8], _timeout_ms: u32) -> Result<usize> {
+                if let Some(r) = self.reply.lock().unwrap().take() {
+                    let n = r.len().min(buf.len());
+                    buf[..n].copy_from_slice(&r[..n]);
+                    return Ok(n);
+                }
+                bail!("no reply")
+            }
+        }
+        let w = WiimoteBackend::new(
+            Arc::new(WiiMockTransport { reply: Mutex::new(None) }),
+            NintendoModel::WiimoteTr,
+        );
+        assert_eq!(w.probe_extension(false).unwrap(), WiimoteExtension::WiiUProController);
+    }
+
+    #[test]
+    #[ignore = "live Nintendo hardware verification (Switch Pro USB / Wii U Pro Bluetooth)"]
+    fn live_nintendo_hardware_probe() {
+        let _wire = crate::transport::allow_real_hardware();
+        let devices = crate::transport::enumerate().expect("HID enumerate");
+        let mut saw_any = false;
+        for d in devices {
+            if d.vid != VID_NINTENDO || d.output_len == 0 {
+                continue;
+            }
+            let prod = (!d.product.trim().is_empty()).then_some(d.product.trim());
+            let Some(model) = NintendoModel::detect(d.vid, d.pid, prod) else {
+                continue;
+            };
+            saw_any = true;
+            if model.is_switch_family() {
+                let tx = crate::transport::open_path(&d.path).expect("open Switch HID");
+                let sw = SwitchControllerBackend::new(tx.into(), model);
+                let info = sw.read_device_info().expect("0x02 device info");
+                let cal = sw.read_calibration();
+                println!(
+                    "[SWITCH LIVE] {} fw={}.{:02} mac={:02X?} cal_l={:?} cal_r={:?}",
+                    model.name(),
+                    info.fw_major,
+                    info.fw_minor,
+                    info.bt_mac,
+                    cal.left_stick.is_some(),
+                    cal.right_stick.is_some()
+                );
+                // Enable IMU (0x40 0x01) and verify live ~1.0G gravity + calibrated gyro.
+                sw.set_imu_enabled(true).expect("0x40 enable IMU");
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                let mut buf = [0u8; 64];
+                let mut got_imu = false;
+                for _ in 0..16 {
+                    if let Ok(n) = sw.transport.read_input(&mut buf, 40) {
+                        if let Some(rep) = parse_switch_standard_report(&buf[..n]) {
+                            let s0 = rep.imu_samples[0];
+                            if s0.accel_x != 0 || s0.accel_y != 0 || s0.accel_z != 0 {
+                                let (ag, gd) = if let Some(im) = cal.imu {
+                                    (im.accel_g(s0), im.gyro_dps(s0))
+                                } else {
+                                    (s0.accel_g(), s0.gyro_dps())
+                                };
+                                let g_mag = (ag[0] * ag[0] + ag[1] * ag[1] + ag[2] * ag[2]).sqrt();
+                                println!(
+                                    "[SWITCH LIVE] IMU accel=({:.3},{:.3},{:.3})g |g|={:.3} gyro=({:.2},{:.2},{:.2})dps",
+                                    ag[0], ag[1], ag[2], g_mag, gd[0], gd[1], gd[2]
+                                );
+                                assert!((0.75..=1.25).contains(&g_mag), "unexpected |g|={g_mag}");
+                                got_imu = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                assert!(got_imu, "expected live non-zero IMU sample after 0x40 0x01");
+                // Gentle volatile HD Rumble pulse (120ms @ 160 Hz / 0.25 amp) -> immediate neutral stop.
+                sw.set_vibration_enabled(true).expect("0x48 enable vibration");
+                sw.send_hd_rumble(160.0, 0.25, 160.0, 0.25).expect("0x10 HD rumble pulse");
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                sw.send_hd_rumble(160.0, 0.0, 160.0, 0.0).expect("0x10 HD rumble stop");
+                println!("[SWITCH LIVE] HD Rumble 160Hz/0.25 pulse + stop OK");
+                // Brief Home ring LED glow (8/15 for 350ms) -> off (0).
+                sw.set_home_led(8).expect("0x38 Home LED on");
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                sw.set_home_led(0).expect("0x38 Home LED off");
+                println!("[SWITCH LIVE] Home LED 0x38 pulse + off OK");
+            } else if model.is_wiimote_family() {
+                let tx = crate::transport::open_path(&d.path).expect("open Wii HID");
+                let w = WiimoteBackend::new(tx.into(), model);
+                let st = w.read_status().expect("0x15 status");
+                let ext = w.probe_extension(true).expect("0x04A400FA extension");
+                println!(
+                    "[WII LIVE] prod={:?} battery={}% ext_conn={} ext={ext:?}",
+                    prod, st.battery_percent, st.extension_connected
+                );
+                // Lock Player 1 LED solid (stops the 4 flashing pairing LEDs).
+                w.set_player_leds(0x01).expect("0x11 LED1");
+                // Brief 120ms rumble check -> off.
+                w.set_rumble(true).expect("0x10 rumble on");
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                w.set_rumble(false).expect("0x10 rumble off");
+                // Switch to 0x34 (19B extension) continuous briefly and decode real resting Wii U Pro state.
+                if ext == WiimoteExtension::WiiUProController {
+                    w.set_data_reporting_mode(true, WIIMOTE_IN_CORE_EXT19)
+                        .expect("0x12 mode 0x34");
+                    let mut buf = [0u8; 32];
+                    let mut got_ext = false;
+                    for _ in 0..20 {
+                        if let Ok(n) = w.transport.read_input(&mut buf, 80) {
+                            if n >= 14 && buf[0] == WIIMOTE_IN_CORE_EXT19 {
+                                let state = parse_wiiu_pro_ext(&buf[3..14]).expect("parse_wiiu_pro_ext");
+                                println!(
+                                    "[WII U PRO LIVE] 0x34 raw={:02X?} L=({},{}) R=({},{}) bars={} wired={} chg={} a={} b={} x={} y={}",
+                                    &buf[..14],
+                                    state.lx,
+                                    state.ly,
+                                    state.rx,
+                                    state.ry,
+                                    state.battery_bars,
+                                    state.wired,
+                                    state.charging,
+                                    state.a,
+                                    state.b,
+                                    state.x,
+                                    state.y
+                                );
+                                got_ext = true;
+                                break;
+                            }
+                        }
+                    }
+                    // Drop back to non-continuous 0x34 so idle battery isn't burned.
+                    let _ = w.set_data_reporting_mode(false, WIIMOTE_IN_CORE_EXT19);
+                    assert!(got_ext, "expected live 0x34 Wii U Pro extension report");
+                }
+            }
+        }
+        assert!(saw_any, "no live Nintendo HID device connected");
     }
 }

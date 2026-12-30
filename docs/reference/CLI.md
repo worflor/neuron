@@ -371,8 +371,10 @@ summary, hints). `forensics` reads SMBIOS Type 0/1/2 board identity and cross-bu
 classifications without writing. `doctor` runs read-only host USB xHCI root-hub ghost-port,
 USB class filter (`USBPcap`/`VBoxUSBMon`), `HidHide`/vendor-service, and Bluetooth radio/ghost
 diagnostics. `nintendo-inspect` inspects connected Nintendo Wii/Wii U/Switch HID controllers
-read-only (model, bus, Switch SPI shell colors, serial, stick/IMU calibration, and optional
-read-only 512 KiB `0x10` SPI archival backup via `--dump-spi`). `light` pushes a volatile RAM-only
+(model, bus, Switch `0x02` firmware/BT MAC, read-only `0x10` SPI shell colors, serial, stick/IMU
+calibration + deadzone/range params, optional 512 KiB `0x10` SPI archival backup via `--dump-spi`,
+and Wii/Wii U `0x15` status + `0x04A400FA` extension identification with volatile unencrypted
+extension unlock if uninitialized). `light` pushes a volatile RAM-only
 RGB colour (or `--off` blackout/restore) to matching OEM RGB controllers under `writes_paused()`
 and `WorkplacePolicy`. `pair-wiimote` and `pair-ds3` are explicit pairing writes.
 

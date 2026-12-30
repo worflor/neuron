@@ -4158,6 +4158,10 @@ pub(crate) mod win {
             let mut honesty: std::collections::HashMap<String, crate::honesty::Monitor> = std::collections::HashMap::new();
             // The last raw value of each non-control field, so a reading is published when it moves.
             let mut sensor_last: std::collections::HashMap<(String, u16, u16), i32> = std::collections::HashMap::new();
+            let mut layout_battery_last: std::collections::HashMap<String, crate::sensors::Reading> =
+                std::collections::HashMap::new();
+            let mut layout_motion_at: std::collections::HashMap<String, Instant> =
+                std::collections::HashMap::new();
             // Each HID device handle's path and preparsed descriptor, cached until GIDC_REMOVAL.
             let mut hid_paths: std::collections::HashMap<isize, String> = std::collections::HashMap::new();
             let mut hid_preparsed: std::collections::HashMap<isize, Vec<u8>> = std::collections::HashMap::new();
@@ -4298,6 +4302,9 @@ pub(crate) mod win {
                             let pid = super::source_pid(&pid_from_path(&path));
                             crate::analog::publish_sticks(&path, Vec::new());
                             crate::sensors::forget(&path);
+                            crate::layout::forget_calibration(&path);
+                            layout_battery_last.remove(&path);
+                            layout_motion_at.remove(&path);
                             sensor_last.retain(|(p, _, _), _| *p != path);
                             analog.forget(&path);
                             analog_fields.remove(&path);
@@ -4396,10 +4403,25 @@ pub(crate) mod win {
                                             .zip(u16::from_str_radix(&pid_from_path(&path), 16).ok());
                                         let layout = ids.and_then(|(vid, pid)| crate::layout::find(vid, pid).map(|l| (l, vid, pid)));
                                         if let Some((layout, vid, pid)) = layout {
-                                            let Some(pad) = layout.decode(&report) else {
+                                            let Some(pad) = layout.decode_for(&path, &report) else {
                                                 break 'hid; // a report the layout doesn't describe
                                             };
                                             crate::layout::note_report(vid, pid);
+                                            if let Some(bat) = layout.decode_battery(&report) {
+                                                if layout_battery_last.insert(path.clone(), bat) != Some(bat) {
+                                                    crate::sensors::publish(&path, "battery", bat);
+                                                }
+                                            }
+                                            if layout.motion.is_some()
+                                                && layout_motion_at
+                                                    .get(&path)
+                                                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(50))
+                                            {
+                                                if let Some(mot) = layout.decode_motion_for(&path, &report) {
+                                                    crate::sensors::publish(&path, "motion", mot);
+                                                    layout_motion_at.insert(path.clone(), Instant::now());
+                                                }
+                                            }
                                             hits.extend(pad.button_hits());
                                             let now = analog_epoch.elapsed().as_millis() as u64;
                                             let dev = analog.device(&path);

@@ -113,6 +113,25 @@ bits = 12
 max = 4095
 invert = true
 
+# Battery high nibble (byte 2 bits 7..5 = 0,2,4,6,8 -> 0..100%) + bit 4 = charging flag.
+[battery]
+byte = 2
+shift = 4
+mask = 0x0E
+max = 8
+charging_byte = 2
+charging_mask = 0x10
+
+# 3x LSM6DS3 6-axis IMU samples starting at byte 13 (12 bytes each: ax, ay, az, gx, gy, gz i16 LE).
+# Default scales: ±8g (0.000244 g/LSB) and ±2000 dps (0.06103 deg/s = 0.00106517 rad/s/LSB);
+# overridden per-unit when factory/user SPI IMU calibration is registered.
+[motion]
+offset = 13
+sample_count = 3
+sample_stride = 12
+accel_scale = 0.000244
+gyro_scale = 0.00106517
+
 # USB start-up, for a pad no other app is driving (SDL_hidapi_switch.c at 11b6a629). Through
 # neuron on 2026-09-30 every step was answered, but the stream it should start was not seen, so it
 # stays gated (NEURON_PAD_INIT): handshake (the one step that must answer: silence means Bluetooth),

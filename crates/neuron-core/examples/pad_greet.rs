@@ -11,12 +11,15 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let secs: u64 = args.first().and_then(|s| s.parse().ok()).unwrap_or(20);
     let greet = !args.iter().any(|a| a == "--no-init");
+    neuron::nintendo::probe_and_register_switch_calibrations();
     for i in neuron::transport::enumerate()? {
         let Some(l) = layout::find(i.vid, i.pid) else { continue };
         if !(i.usage_page == 0x01 && matches!(i.usage, 0x04 | 0x05)) || i.output_len == 0 {
             continue;
         }
-        println!("{} ({:04x}:{:04x}) out={} in={}", l.name, i.vid, i.pid, i.output_len, i.input_len);
+        let path_key = i.path.as_os_str().to_string_lossy().into_owned();
+        let has_cal = layout::calibration_for(&path_key).is_some();
+        println!("{} ({:04x}:{:04x}) out={} in={} cal={has_cal}", l.name, i.vid, i.pid, i.output_len, i.input_len);
         let t = neuron::transport::open_path(&i.path)?;
         // What is it doing before we say anything?
         let mut buf = vec![0u8; 64.max(usize::from(i.input_len))];
@@ -60,6 +63,7 @@ fn main() -> anyhow::Result<()> {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
         let mut last = None;
         let mut reports = 0u32;
+        let mut printed_sensors = false;
         while std::time::Instant::now() < until {
             let Ok(n) = t.read_input(&mut buf, 100) else { continue };
             reports += 1;
@@ -73,7 +77,17 @@ fn main() -> anyhow::Result<()> {
                 }
                 continue;
             }
-            if let Some(pad) = l.decode(&buf[..n]) {
+            if !printed_sensors {
+                if let Some(bat) = l.decode_battery(&buf[..n]) {
+                    println!("  sensor: {}", neuron::sensors::describe(&bat));
+                    printed_sensors = true;
+                }
+                if let Some(mot) = l.decode_motion_for(&path_key, &buf[..n]) {
+                    println!("  sensor: {}", neuron::sensors::describe(&mot));
+                    printed_sensors = true;
+                }
+            }
+            if let Some(pad) = l.decode_for(&path_key, &buf[..n]) {
                 let q = |v: f32| (v * 10.0).round() / 10.0;
                 let line = format!(
                     "buttons {:05x} L ({},{}) R ({},{}) ZL {} ZR {}",

@@ -1,0 +1,139 @@
+# SPDX-FileCopyrightText: 2026 Woflo Labs
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+# Nintendo Wii U Pro Controller (RVL-CNT-01-UC, 057E:0330 over Bluetooth), report 0x34
+# (core buttons + 19-byte unencrypted extension payload at bytes 3..22).
+# Verified live on 2026-12-30 against a real Wii U Pro Controller (40:D2:8A:E9:A1:29) on Windows 11:
+# resting report `34 00 00 F9 07 04 08 BD 07 1D 08 FF FF 4F` unpacked to L=(2041,1981),
+# R=(2052,2077), 4/4 battery bars, not charging, and zero held buttons.
+#
+# Buttons map by POSITION onto the standard pad: Nintendo's A is on the east face, B south.
+
+name = "Nintendo Wii U Pro Controller"
+vendor_id = 0x057E
+product_ids = [0x0330]
+report_id = 0x34
+
+# Extension bytes 8..10 sit at report bytes 11..13; pressed clears the bit (active-low).
+[[buttons]]
+byte = 11
+mask = 0x80
+pad = "dpad_right"
+active_low = true
+[[buttons]]
+byte = 11
+mask = 0x40
+pad = "dpad_down"
+active_low = true
+[[buttons]]
+byte = 11
+mask = 0x20
+pad = "left_shoulder"   # L
+active_low = true
+[[buttons]]
+byte = 11
+mask = 0x10
+pad = "back"            # minus
+active_low = true
+[[buttons]]
+byte = 11
+mask = 0x08
+pad = "home"
+active_low = true
+[[buttons]]
+byte = 11
+mask = 0x04
+pad = "start"           # plus
+active_low = true
+[[buttons]]
+byte = 11
+mask = 0x02
+pad = "right_shoulder"  # R
+active_low = true
+
+[[buttons]]
+byte = 12
+mask = 0x80
+pad = "left_trigger"    # ZL (digital)
+active_low = true
+[[buttons]]
+byte = 12
+mask = 0x40
+pad = "south"           # B
+active_low = true
+[[buttons]]
+byte = 12
+mask = 0x20
+pad = "west"            # Y
+active_low = true
+[[buttons]]
+byte = 12
+mask = 0x10
+pad = "east"            # A
+active_low = true
+[[buttons]]
+byte = 12
+mask = 0x08
+pad = "north"           # X
+active_low = true
+[[buttons]]
+byte = 12
+mask = 0x04
+pad = "right_trigger"   # ZR (digital)
+active_low = true
+[[buttons]]
+byte = 12
+mask = 0x02
+pad = "dpad_left"
+active_low = true
+[[buttons]]
+byte = 12
+mask = 0x01
+pad = "dpad_up"
+active_low = true
+
+[[buttons]]
+byte = 13
+mask = 0x02
+pad = "left_stick"      # L3
+active_low = true
+[[buttons]]
+byte = 13
+mask = 0x01
+pad = "right_stick"     # R3
+active_low = true
+
+# Sticks: 12-bit little-endian values at report bytes 3..10 (LX, RX, LY, RY). Raw Y grows upward.
+[[axes]]
+pad = "left_x"
+bit = 24
+bits = 12
+max = 4095
+[[axes]]
+pad = "right_x"
+bit = 40
+bits = 12
+max = 4095
+[[axes]]
+pad = "left_y"
+bit = 56
+bits = 12
+max = 4095
+invert = true
+[[axes]]
+pad = "right_y"
+bit = 72
+bits = 12
+max = 4095
+invert = true
+
+# Battery bars (byte 13 bits 6..4 = 0..4) + charging bit (byte 13 bit 2, active-low).
+[battery]
+byte = 13
+shift = 4
+mask = 0x07
+max = 4
+charging_byte = 13
+charging_mask = 0x04
+charging_active_low = true

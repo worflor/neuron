@@ -127,6 +127,11 @@ pub fn start_platform_sources() {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     STARTED.get_or_init(|| {
         crate::sensa::register_wideband();
+        crate::nintendo::register_switch_haptics();
+        crate::worker::spawn_detached(
+            "neuron-switch-cal",
+            crate::nintendo::probe_and_register_switch_calibrations,
+        );
         #[cfg(windows)]
         {
             crate::hid_haptics::register();
