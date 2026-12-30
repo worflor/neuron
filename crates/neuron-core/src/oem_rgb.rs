@@ -937,14 +937,18 @@ fn resample_zones<const N: usize>(pixels: &[[u8; 3]], blackout: bool) -> [[u8; 3
     out
 }
 
+const OEM_INIT_NONE: u8 = 0;
+const OEM_INIT_RUNNING: u8 = 1;
+const OEM_INIT_READY: u8 = 2;
+
 /// Unified policy-gated [`crate::facet::CapabilityBackend`] for OEM & budget Amazon keyboard RGB.
 pub struct OemKeyboardRgbBackend {
     pub name: Option<String>,
     pub vid: u16,
     pub family: OemRgbFamily,
     transport: Box<dyn crate::transport::Transport>,
-    initialized: std::sync::atomic::AtomicBool,
-    init_mu: std::sync::Mutex<()>,
+    // Packed into a single byte so LP64/LLP64 structs stay within the 48B layout budget.
+    init_state: std::sync::atomic::AtomicU8,
 }
 
 impl OemKeyboardRgbBackend {
@@ -960,22 +964,42 @@ impl OemKeyboardRgbBackend {
             vid,
             family,
             transport,
-            initialized: std::sync::atomic::AtomicBool::new(false),
-            init_mu: std::sync::Mutex::new(()),
+            init_state: std::sync::atomic::AtomicU8::new(OEM_INIT_NONE),
         }
     }
 
     #[inline]
     fn ensure_init_once(&self, init_fn: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        if self.initialized.load(std::sync::atomic::Ordering::Acquire) {
+        use std::sync::atomic::Ordering;
+        if self.init_state.load(Ordering::Acquire) == OEM_INIT_READY {
             return Ok(());
         }
-        let _guard = self.init_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.initialized.load(std::sync::atomic::Ordering::Acquire) {
-            init_fn()?;
-            self.initialized.store(true, std::sync::atomic::Ordering::Release);
+        loop {
+            match self.init_state.compare_exchange(
+                OEM_INIT_NONE,
+                OEM_INIT_RUNNING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    struct Reset<'a>(&'a std::sync::atomic::AtomicU8, bool);
+                    impl Drop for Reset<'_> {
+                        fn drop(&mut self) {
+                            if !self.1 {
+                                self.0.store(OEM_INIT_NONE, Ordering::Release);
+                            }
+                        }
+                    }
+                    let mut guard = Reset(&self.init_state, false);
+                    init_fn()?;
+                    guard.1 = true;
+                    self.init_state.store(OEM_INIT_READY, Ordering::Release);
+                    return Ok(());
+                }
+                Err(OEM_INIT_READY) => return Ok(()),
+                Err(_) => std::thread::yield_now(),
+            }
         }
-        Ok(())
     }
 
     /// Push a volatile RAM-only RGB frame using a pre-loaded policy (zero heap allocations
@@ -1189,7 +1213,7 @@ impl OemKeyboardRgbBackend {
             }
             OemRgbFamily::AsusAura => {
                 if is_explicit_blackout {
-                    if self.initialized.load(std::sync::atomic::Ordering::Acquire) {
+                    if self.init_state.load(std::sync::atomic::Ordering::Acquire) == OEM_INIT_READY {
                         let raw_pkt = encode_asus_aura_direct_rgb(0, [0, 0, 0]);
                         self.transport.set_feature(&raw_pkt[..64])?;
                         let mut commit = [0u8; 64];
@@ -1223,7 +1247,12 @@ impl OemKeyboardRgbBackend {
             Ok(())
         })();
         if result.is_err() || is_explicit_blackout {
-            self.initialized.store(false, std::sync::atomic::Ordering::Release);
+            let _ = self.init_state.compare_exchange(
+                OEM_INIT_READY,
+                OEM_INIT_NONE,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
         result
     }
