@@ -706,6 +706,8 @@ if _IS_WIN:
     _u.SetClipboardData.argtypes = [wintypes.UINT, _HANDLE]
     _u.SendInput.restype = wintypes.UINT
     _u.SendInput.argtypes = [wintypes.UINT, ctypes.c_void_p, ctypes.c_int]
+    _u.MapVirtualKeyW.restype = wintypes.UINT
+    _u.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
     _k.GlobalAlloc.restype = _HANDLE
     _k.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
     _k.GlobalFree.restype = _HANDLE
@@ -736,7 +738,10 @@ if _IS_WIN:
     _INPUT_MOUSE = 0
     _INPUT_KEYBOARD = 1
     _KEYEVENTF_KEYUP = 0x0002
+    _KEYEVENTF_SCANCODE = 0x0008
     _KEYEVENTF_UNICODE = 0x0004
+    _KEYEVENTF_EXTENDEDKEY = 0x0001
+    _MAPVK_VK_TO_VSC_EX = 4
     _MOUSEEVENTF_MOVE = 0x0001
     _MOUSEEVENTF_ABSOLUTE = 0x8000
     _MOUSEEVENTF_LEFTDOWN = 0x0002
@@ -778,13 +783,34 @@ if _IS_WIN:
 
     def _send_keys(inputs):
         n = len(inputs)
+        if not n:
+            return 0
         arr = (_INPUT * n)(*inputs)
-        _user32.SendInput(n, arr, ctypes.sizeof(_INPUT))
+        sent = int(_user32.SendInput(n, ctypes.cast(arr, ctypes.c_void_p), ctypes.sizeof(_INPUT)))
+        if sent != n:
+            raise RuntimeError("SendInput accepted %d of %d input events" % (sent, n))
+        return sent
 
     def _mk_key(vk, up):
         i = _INPUT()
         i.type = _INPUT_KEYBOARD
-        i.u.ki = _KEYBDINPUT(vk, 0, _KEYEVENTF_KEYUP if up else 0, 0, _ACTION_SYNTH_SIG)
+        # Games consuming Raw Input/DirectInput may ignore a virtual-key-only event with no
+        # hardware scan code. Match the native injector's layout-aware mapping and mark the scan
+        # code as authoritative so Python macro input behaves like a physical key edge.
+        sc = int(_user32.MapVirtualKeyW(int(vk), _MAPVK_VK_TO_VSC_EX))
+        nav = 0x21 <= vk <= 0x28 or vk in (0x2D, 0x2E)
+        prefix = (sc >> 8) & 0xFF
+        if prefix == 0xE1 or sc == 0:
+            # Pause has no single make code. Preserve the virtual-key path for it and unmapped VKs.
+            flags = _KEYEVENTF_KEYUP if up else 0
+            i.u.ki = _KEYBDINPUT(vk, 0, flags, 0, _ACTION_SYNTH_SIG)
+            return i
+        flags = _KEYEVENTF_SCANCODE
+        if prefix == 0xE0 or nav:
+            flags |= _KEYEVENTF_EXTENDEDKEY
+        if up:
+            flags |= _KEYEVENTF_KEYUP
+        i.u.ki = _KEYBDINPUT(0, sc & 0xFF, flags, 0, _ACTION_SYNTH_SIG)
         return i
 
     def _mk_unicode(ch, up):
