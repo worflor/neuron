@@ -663,6 +663,10 @@ impl Transport for Handle {
     fn wire_lock(&self) -> Option<Arc<WireLock>> {
         Some(Arc::clone(&self.collection.wire))
     }
+
+    fn is_synchronous(&self) -> bool {
+        true
+    }
 }
 
 /// A [`Backend`] serving phantom units.

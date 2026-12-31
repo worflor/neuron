@@ -1510,8 +1510,27 @@ fn batch_push_at(pid: u16, ev: Push, now: Instant) {
     batch_push_at_unit(pid, "", ev, now);
 }
 
+#[cfg(test)]
+static TEST_BASE_SETTLE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static TEST_PLATE_SETTLE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+fn active_settle_durations() -> (Duration, Duration) {
+    let b = TEST_BASE_SETTLE_MS.load(Ordering::Acquire);
+    let p = TEST_PLATE_SETTLE_MS.load(Ordering::Acquire);
+    (
+        if b == 0 { BATCH_SETTLE } else { Duration::from_millis(b) },
+        if p == 0 { PLATE_SETTLE } else { Duration::from_millis(p) },
+    )
+}
+
 fn batch_push_at_unit(pid: u16, unit: &str, ev: Push, now: Instant) {
-    batch_push_at_unit_with_settle(pid, unit, ev, now, BATCH_SETTLE, PLATE_SETTLE);
+    #[cfg(test)]
+    let (base, plate) = active_settle_durations();
+    #[cfg(not(test))]
+    let (base, plate) = (BATCH_SETTLE, PLATE_SETTLE);
+    batch_push_at_unit_with_settle(pid, unit, ev, now, base, plate);
 }
 
 fn batch_push_at_unit_with_settle(
@@ -2329,9 +2348,27 @@ mod tests {
     // Wait until every in-flight settle worker has finished — PROVABLE quiescence via the
     // PENDING_FLUSHES count, not a fixed sleep a loaded runner can outrun. When this returns,
     // every card the pipeline was going to emit has been emitted.
+    struct FastSettle {
+        prev_base: u64,
+        prev_plate: u64,
+    }
+    impl FastSettle {
+        fn new(base_ms: u64, plate_ms: u64) -> Self {
+            let prev_base = TEST_BASE_SETTLE_MS.swap(base_ms, Ordering::AcqRel);
+            let prev_plate = TEST_PLATE_SETTLE_MS.swap(plate_ms, Ordering::AcqRel);
+            Self { prev_base, prev_plate }
+        }
+    }
+    impl Drop for FastSettle {
+        fn drop(&mut self) {
+            TEST_BASE_SETTLE_MS.store(self.prev_base, Ordering::Release);
+            TEST_PLATE_SETTLE_MS.store(self.prev_plate, Ordering::Release);
+        }
+    }
+
     fn settle() {
         while PENDING_FLUSHES.load(Ordering::SeqCst) > 0 {
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -2351,6 +2388,7 @@ mod tests {
         // a single 05 0e <strap_id> is ONE kind alone — never a sync burst — so after the settle
         // window it reaches `confirm` and updates the readout.
         let _g = BATCH_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fast = FastSettle::new(10, 25);
         plate_report(0x03); // 12-button
         settle();
         assert_eq!(neuron::confirm::last_plate(NAGA_PID).as_deref(), Some("12-button"));
@@ -2362,6 +2400,7 @@ mod tests {
     #[test]
     fn recorded_plate_swaps_card_each_plate_by_name() {
         let _g = BATCH_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fast = FastSettle::new(10, 25);
         let (tx, rx) = std::sync::mpsc::channel();
         neuron::confirm::set_sink(Some(tx));
         settle();
@@ -2392,6 +2431,7 @@ mod tests {
     #[test]
     fn a_partial_contact_while_seating_never_names_the_wrong_plate() {
         let _g = BATCH_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fast = FastSettle::new(12, 80);
         let (tx, rx) = std::sync::mpsc::channel();
         neuron::confirm::set_sink(Some(tx));
         neuron::confirm::prime_side_plate(NAGA_PID, 4, &plate_label(NAGA_PID, 4));
@@ -2399,7 +2439,7 @@ mod tests {
         let _ = rx.try_iter().count();
         plate_report(0);
         plate_report(1);
-        thread::sleep(BATCH_SETTLE + Duration::from_millis(20)); // longer than the old window
+        thread::sleep(Duration::from_millis(25)); // longer than base settle, shorter than plate settle
         plate_report(3);
         settle();
         let named: Vec<String> = rx
@@ -2417,6 +2457,7 @@ mod tests {
     #[test]
     fn a_wake_burst_claiming_no_plate_keeps_the_seated_one() {
         let _g = BATCH_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fast = FastSettle::new(10, 25);
         neuron::confirm::prime_side_plate(NAGA_PID, 4, &plate_label(NAGA_PID, 4));
         let t0 = Instant::now();
         batch_push_at(NAGA_PID, Push::Dpi(800), t0);
@@ -2432,6 +2473,7 @@ mod tests {
         // overwrite the pending value (keeping first-seen), so only the FINAL stable code reaches
         // `confirm` — the flicker never does, and one kind alone is never mistaken for a sync.
         let _g = BATCH_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fast = FastSettle::new(10, 25);
         plate_report(0); // detached
         plate_report(1); // 2-button
         plate_report(0); // detached
@@ -2446,6 +2488,7 @@ mod tests {
         // calls land within microseconds — far inside BURST_SPAN). That's a STATE SYNC: zero cards,
         // but the state is still LEARNED (the readout reflects the synced plate).
         let _g = BATCH_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fast = FastSettle::new(10, 25);
         let (tx, rx) = std::sync::mpsc::channel();
         neuron::confirm::set_sink(Some(tx));
         // A wake re-announces the plate that is already on; a different plate in a burst is a swap

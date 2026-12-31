@@ -259,8 +259,12 @@ fn timed_exec(
     let start = Instant::now();
     t.set_feature(&out).ok()?;
     let mut foreign = false;
-    for i in 0..max_polls {
-        std::thread::sleep(Duration::from_millis(2));
+    let sync = t.is_synchronous();
+    let polls = if sync { max_polls.min(2) } else { max_polls };
+    for i in 0..polls {
+        if !sync {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let mut b = [0u8; BUF_LEN];
         if t.get_feature(&mut b).ok() == Some(BUF_LEN) {
             if stale_len == BUF_LEN

@@ -194,10 +194,13 @@ pub fn ask(t: &dyn Transport, g: &Getter, tx: u8, window: Duration) -> Outcome {
     if let Err(e) = t.set_feature(&request) {
         return Outcome::Error { message: e.to_string() };
     }
-    let polls = (window.as_millis() / 2).max(1);
+    let sync = t.is_synchronous();
+    let polls = if sync { 2 } else { (window.as_millis() / 2).max(1) };
     let mut foreign = None;
     for i in 0..polls {
-        std::thread::sleep(Duration::from_millis(2));
+        if !sync {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         // A board still busy with another program's write drops a request; re-send, as synthesis's
         // probe does.
         if foreign.is_some() && i % 8 == 7 {

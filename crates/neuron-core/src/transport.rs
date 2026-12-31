@@ -544,6 +544,14 @@ pub trait Transport {
     fn feature_layout(&self) -> Result<FeatureLayout> {
         anyhow::bail!("transport does not expose its report layout")
     }
+
+    /// Whether `set_feature` populates the reply buffer synchronously before returning (e.g. an
+    /// in-memory firmware double). When `true`, probe loops like `synth::timed_exec` skip
+    /// hardware inter-poll sleeps and cap silent-miss polls. Real HID transports always return
+    /// `false`.
+    fn is_synchronous(&self) -> bool {
+        false
+    }
 }
 
 /// Execute `f` while holding `t`'s cross-process [`WireLock`] (when present).
