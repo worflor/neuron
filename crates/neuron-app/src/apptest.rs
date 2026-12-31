@@ -576,16 +576,19 @@ fn activation_rhythm_sets_and_persists() {
 #[test]
 #[ignore = "run by gui_tests_in_fresh_processes"]
 fn hypershift_stance_sets_and_persists() {
-    let Some(app) = try_window() else { return };
     let _cwd = crate::testsupport::cwd_guard("apptest_stance");
+    ensure_sta();
+    let Some(app) = try_window() else { return };
     let _shared = glue::install(&app);
     let st = app.global::<State>();
     assert_eq!(st.get_hypershift_mode(), "hold", "Razer-compatible default");
     st.invoke_set_hypershift_mode("smart".into());
     assert_eq!(st.get_hypershift_mode(), "smart");
-    assert_eq!(
-        neuron::feel::FeelConfig::load().hypershift,
-        neuron::feel::LayerMode::Smart,
+    assert!(
+        pump_until(
+            2000,
+            || neuron::feel::FeelConfig::load().hypershift == neuron::feel::LayerMode::Smart,
+        ),
         "the stance persists"
     );
     assert!(st.get_status_line().contains("tap latches"));
