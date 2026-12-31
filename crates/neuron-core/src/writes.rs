@@ -685,8 +685,11 @@ pub fn reassert_feel(d: &Device, intent: &crate::feel_intent::FeelIntent) -> Res
                 let want = level.min(2);
                 let cur = lift_off_distance(d);
                 let matches = matches!(cur, Ok(v) if v == want);
-                let supported = cur.is_ok() || lift_off_async(d).is_some();
-                if !matches && supported && lod_write_enabled(d.pid) {
+                // A verified, persisted symmetric intent is evidence that this device accepted
+                // this LOD mode before. Battery removal can reset the mode byte to zero, making
+                // both getters look unsupported even though the device can still accept the SET.
+                // The normal write gate plus SET/read-back verification remains authoritative.
+                if !matches && lod_write_enabled(d.pid) {
                     set_lift_off_distance_inner(d, want, false)
                         .map_err(|e| anyhow::anyhow!("lod reassert failed: {e}"))?;
                     done.push(format!("lod {want}"));
@@ -2633,6 +2636,20 @@ mod tests {
         let healed = reassert_feel(&dpi_device(&matching, LOD_REASSERT_PID), &intent).unwrap();
         assert!(healed.is_empty(), "matching LOD skips SET write");
         assert!(!matching.asked().contains(&(CLASS_SENSOR, ID_LOD_SET)));
+
+        // After a battery swap both getters can be unusable. A saved symmetric intent still
+        // receives a gated SET attempt; if read-back remains invalid, verification reports failure.
+        let reset_mode = Arc::new(
+            MockDevice::razer(LOD_REASSERT_PID, "phantom reset lod mode")
+                .answering(CLASS_DEVICE_MODE, ID_DEVICE_MODE_GET, &[NORMAL_MODE])
+                .answering(CLASS_SENSOR, ID_LOD_SET, &[])
+                .answering(CLASS_SENSOR, ID_LOD_GET, &[0x00, 0x00, 0x00, 0x00])
+                .answering(CLASS_SENSOR, ID_LOD_GET_ALT, &[0x00, 0x04, 0x00, 0x00]),
+        );
+        let reset_err = reassert_feel(&dpi_device(&reset_mode, LOD_REASSERT_PID), &intent)
+            .expect_err("unusable read-back must not be accepted as a restored level");
+        assert!(reset_err.to_string().contains("lod reassert failed"), "{reset_err}");
+        assert!(reset_mode.asked().contains(&(CLASS_SENSOR, ID_LOD_SET)));
 
         // Asymmetric reassert must NEVER trigger 0x0B/0x05 writes on a non-Focus-Pro PID just because 0x0B/0x8B answered.
         let unproven_basilisk = Arc::new(
