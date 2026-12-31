@@ -9,7 +9,8 @@
 //!   * ASK ROUND TRIP — install a listener, answer the Ask event through `macro_host::answer`, and
 //!     the blocking macro resumes with that verdict (True / False / default-on-dismiss).
 //!   * CONCURRENCY — a macro blocked on its worker (sleep/ask) does NOT stall other macros
-//!     (per-macro serial queues), and one macro's rapid fires execute IN ORDER.
+//!     (per-macro serial queues), generic rapid fires execute IN ORDER, and live-trigger fires
+//!     cancel/restart instead of queueing.
 //!   * NOTIFY — `neuron.notify` surfaces as a `BeaconEvent` + a macro-log line.
 //!
 //! Skips cleanly (not a failure) when no python runtime is resolvable.
@@ -208,6 +209,36 @@ fn beacon_protocol_round_trips_without_a_gui() {
     assert!(
         seq[0].contains("app1") && seq[1].contains("app2") && seq[2].contains("app3"),
         "one macro's rapid fires must execute IN ORDER: {seq:?}"
+    );
+
+    // Live trigger fires have latest-press-wins semantics without changing the general fire_async
+    // queue contract above. Use neuron.sleep so cancellation is cooperative and deterministic.
+    host.register(
+        "e2e_latest",
+        "def macro(ctx):\n    print('latest start %s' % ctx.app)\n    neuron.sleep(400)\n    print('latest done %s' % ctx.app)\n",
+    )
+    .unwrap();
+    host.drain_log();
+    let c1 = Context::synthetic(Some("latest1.exe".into()), None, None, None, None);
+    let c2 = Context::synthetic(Some("latest2.exe".into()), None, None, None, None);
+    let c3 = Context::synthetic(Some("latest3.exe".into()), None, None, None, None);
+    assert!(host
+        .fire_latest_async("e2e_latest", &c1)
+        .contains("dispatched"));
+    let mut latest_log = log_until(|l| lines_with(l, "latest start latest1.exe") > 0);
+    assert!(host
+        .fire_latest_async("e2e_latest", &c2)
+        .contains("dispatched"));
+    latest_log.extend(log_until(|l| lines_with(l, "latest start latest2.exe") > 0));
+    assert!(host
+        .fire_latest_async("e2e_latest", &c3)
+        .contains("dispatched"));
+    latest_log.extend(log_until(|l| lines_with(l, "latest done latest3.exe") > 0));
+    assert!(
+        lines_with(&latest_log, "latest done latest1.exe") == 0
+            && lines_with(&latest_log, "latest done latest2.exe") == 0
+            && lines_with(&latest_log, "latest done latest3.exe") == 1,
+        "each live trigger replaces the previous run: {latest_log:?}"
     );
 
     // ── PHASE H: MANY BEACONS AT ONCE (the power-user load) ──
