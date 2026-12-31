@@ -310,19 +310,32 @@ impl Shared {
         // this thread resumes — "mark_dead racing register", the opposite-side sibling of the
         // pending_insert.before window in the request paths (see `macro_host_death_race_*` tests).
         crate::failpoint!("macro_host.mark_dead.before_clear");
+        // Hold `state` across `pending.clear()` (strict lock order: `state` -> `pending`) so
+        // `try_insert_pending` can never observe `!dead` and then insert an orphaned waiter after
+        // the clear has already run.
         {
             let mut s = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             s.dead = true;
             s.warm = false;
+            self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         }
         self.cv.notify_all();
-        // fail every in-flight waiter so no blocking caller hangs past the sidecar's death.
-        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         // Race window (b): freezing HERE (after the clear) while a concurrent request's insert has
         // NOT happened yet lets that request insert its waiter into an already-cleared map — and
         // this reader thread is about to exit for good, so nothing will ever route that waiter's
         // reply. Bounded only by the request's own recv_timeout (see FIRE_BUDGET/WARM_TIMEOUT).
         crate::failpoint!("macro_host.mark_dead.after_clear");
+    }
+
+    /// Insert a reply waiter only if the session is still alive, holding `state` -> `pending` in
+    /// the same lock order as `mark_dead` so no waiter can ever be orphaned past sidecar death.
+    fn try_insert_pending(&self, rid: u64, tx: Sender<Value>) -> bool {
+        let s = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.dead {
+            return false;
+        }
+        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(rid, tx);
+        true
     }
 
     fn wait_for_arm_ack(&self, generation: u64, timeout: Duration) -> bool {
@@ -2002,7 +2015,9 @@ impl MacroHost {
             // `Shared::mark_dead`'s two failpoints and the `macro_host_death_race_*` tests, which
             // freeze one side or the other of this exact window.
             crate::failpoint!("macro_host.pending_insert.before");
-            shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(rid, tx);
+            if !shared.try_insert_pending(rid, tx) {
+                return "[sidecar pipe broken]".into();
+            }
             let ok = self.send_fire(s, &json!({
                 "t": "fire", "rid": rid, "id": id, "generation": generation,
                 "ctx": ctx_json(ctx, armed), "options": load_option_values(id),

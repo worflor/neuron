@@ -1471,4 +1471,53 @@ mod tests {
              — the wire lock must keep every set→poll conversation atomic"
         );
     }
+
+    #[test]
+    fn razer_matches_control_enforces_usb_interface_when_both_specified() {
+        let mut def = def_with("razer", 0x0c, 0x01, 91);
+        def.control_interface.interface = Some(3);
+        let pipe_mi = |path: &str| HidDeviceInfo {
+            vid: RAZER_VID,
+            pid: 0,
+            usage_page: 0x0c,
+            usage: 0x01,
+            feature_len: 91,
+            input_len: 0,
+            output_len: 0,
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
+            feature_reports: std::collections::BTreeMap::new(),
+            path: DevicePath::from_str_for_tests(path),
+            product: String::new(),
+        };
+        assert!(def.matches_control(&pipe_mi(r"\\?\hid#vid_1532&pid_0099&mi_03#7&1234")));
+        assert!(!def.matches_control(&pipe_mi(r"\\?\hid#vid_1532&pid_0099&mi_01#7&1234")));
+    }
+
+    #[test]
+    fn razer_exec_retries_timeout_once_then_returns_unreachable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct TimeoutTransport {
+            tx: u8,
+            sets: AtomicUsize,
+        }
+        impl Transport for TimeoutTransport {
+            fn is_synchronous(&self) -> bool { true }
+            fn set_feature(&self, _buf: &[u8]) -> Result<()> {
+                self.sets.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            fn get_feature(&self, buf: &mut [u8]) -> Result<usize> {
+                let mut r = Report::command(self.tx, 0x00, 0x81, 0x02);
+                r.status = 0x04; // Status::Timeout
+                let bytes = r.to_buf();
+                buf[..BUF_LEN].copy_from_slice(&bytes);
+                Ok(BUF_LEN)
+            }
+        }
+        let t = TimeoutTransport { tx: 0x1F, sets: AtomicUsize::new(0) };
+        let err = RazerDialect.exec(&t, 0x1F, 0x00, 0x81, 0x02, &[]).unwrap_err();
+        assert!(err.downcast_ref::<Unreachable>().is_some(), "expected Unreachable, got {err:#}");
+        assert_eq!(t.sets.load(Ordering::Relaxed), 2, "must send initial request + exactly 1 retry on Timeout");
+    }
 }

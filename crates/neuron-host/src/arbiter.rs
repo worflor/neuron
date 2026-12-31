@@ -1447,4 +1447,30 @@ mod model_props {
         a.claim("k", SourceId(3), band::SESSION + 1, Lease::heartbeat(Duration::from_secs(2), t0), Content::Fill(Rgb(7, 8, 9))).unwrap();
         assert_eq!(a.next_expiry(), Some(t0 + Duration::from_secs(2)));
     }
+
+    #[test]
+    fn blend_mode_algebraic_laws_hold_exhaustively() {
+        for u in 0u8..=255 {
+            // Identities & absorbing elements
+            assert_eq!(BlendMode::Add.channel(u, 0), u);
+            assert_eq!(BlendMode::Add.channel(u, 255), 255);
+            assert_eq!(BlendMode::Screen.channel(u, 0), u);
+            assert_eq!(BlendMode::Screen.channel(u, 255), 255);
+            assert_eq!(BlendMode::Multiply.channel(u, 255), u);
+            assert_eq!(BlendMode::Multiply.channel(u, 0), 0);
+            assert_eq!(BlendMode::Over.channel(u, 42), 42);
+            for o in 0u8..=255 {
+                // Commutativity for Add, Screen, Multiply
+                assert_eq!(BlendMode::Add.channel(u, o), BlendMode::Add.channel(o, u));
+                assert_eq!(BlendMode::Screen.channel(u, o), BlendMode::Screen.channel(o, u));
+                assert_eq!(BlendMode::Multiply.channel(u, o), BlendMode::Multiply.channel(o, u));
+                // Monotonicity in `o`
+                if o < 255 {
+                    assert!(BlendMode::Add.channel(u, o) <= BlendMode::Add.channel(u, o + 1));
+                    assert!(BlendMode::Screen.channel(u, o) <= BlendMode::Screen.channel(u, o + 1));
+                    assert!(BlendMode::Multiply.channel(u, o) <= BlendMode::Multiply.channel(u, o + 1));
+                }
+            }
+        }
+    }
 }

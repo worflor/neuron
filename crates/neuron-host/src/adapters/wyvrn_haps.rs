@@ -1558,4 +1558,23 @@ mod tests {
         let rms = stereo_rms(1e30, 1e30);
         assert!(rms.is_finite() && rms > 0.0);
     }
+
+    proptest::proptest! {
+        #[test]
+        fn haps_parse_json_never_panics_and_evaluates_finitely(
+            raw in ".*",
+            t in -5.0f32..10.0f32,
+        ) {
+            if let Ok(haps) = HapsFile::parse_json(&raw) {
+                let dur = haps.duration_secs();
+                proptest::prop_assert!(dur.is_finite() && dur >= 0.0);
+                let sample = haps.evaluate(t);
+                proptest::prop_assert!(sample.amplitude.is_finite() && (0.0..=1.0).contains(&sample.amplitude));
+                proptest::prop_assert!(sample.transient.is_finite() && (0.0..=1.0).contains(&sample.transient));
+                proptest::prop_assert!(sample.stiffness.is_finite() && (0.0..=1.0).contains(&sample.stiffness));
+                proptest::prop_assert!(sample.texture.is_finite() && (0.0..=1.0).contains(&sample.texture));
+                proptest::prop_assert!(sample.frequency_hz.is_finite() && sample.frequency_hz >= 0.0);
+            }
+        }
+    }
 }

@@ -2873,4 +2873,33 @@ mod tests {
         // Read-back brightness: 0x0F/0x84, args=[0x01, 0x00]
         assert_eq!(&sent[1][7..11], &[0x0F, 0x84, 0x01, 0x00]);
     }
+
+    #[test]
+    fn dpi_stages_rejects_empty_and_max_plus_one() {
+        assert!(build_dpi_stages_payload(&[], 0, Store::Volatile).is_err());
+        let six = [DpiStage::symmetric(800); 6];
+        assert!(
+            build_dpi_stages_payload(&six, 0, Store::Volatile).is_err(),
+            "6 stages (max + 1) must be rejected"
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn dpi_stages_payload_round_trips_through_production_decoders(
+            xs in proptest::collection::vec(100u16..=30000u16, 1..=5),
+            active in 0u8..16u8,
+            persist in proptest::bool::ANY,
+        ) {
+            let stages: Vec<DpiStage> = xs.iter().copied().map(DpiStage::symmetric).collect();
+            let store = if persist { Store::Persist } else { Store::Volatile };
+            let payload = build_dpi_stages_payload(&stages, active, store)
+                .expect("1..=5 valid stages must pack");
+            let mut reply = [0u8; 80];
+            reply[..payload.len()].copy_from_slice(&payload);
+            proptest::prop_assert_eq!(decode_dpi_stages(&reply), xs);
+            let expected_active = active.min((stages.len() as u8) - 1);
+            proptest::prop_assert_eq!(decode_dpi_active(&reply), Some(expected_active));
+        }
+    }
 }

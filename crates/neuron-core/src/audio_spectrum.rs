@@ -138,6 +138,8 @@ static TONE_BITS: AtomicU32 = AtomicU32::new(0);
 static ONSET_BITS: AtomicU32 = AtomicU32::new(0);
 /// Is a real PCM stream feeding the analysis? `false` → consumers fall back to the peak meter.
 static LIVE: AtomicBool = AtomicBool::new(false);
+/// Seqlock counter for tear-free multi-field snapshots (odd = publish in progress, even = stable).
+static PUBLISH_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Millis since the process epoch of the last [`signal`] read — drives the idle auto-stop.
 static LAST_ACCESS_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -224,7 +226,22 @@ pub fn signal() -> Option<Signal> {
     if crate::pattern::may_start_provider() {
         LAST_ACCESS_MS.store(now_ms(), Ordering::Relaxed);
     }
-    LIVE.load(Ordering::Acquire).then(|| {
+    // Lock-free seqlock read: retry on concurrent publish so consumers never observe a torn mix
+    // of frame N and frame N+1 across levels/bands/tone/onset.
+    for _ in 0..8 {
+        let s1 = PUBLISH_SEQ.load(Ordering::Acquire);
+        if s1 & 1 != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let live = LIVE.load(Ordering::Relaxed);
+        if !live {
+            std::sync::atomic::fence(Ordering::Acquire);
+            if PUBLISH_SEQ.load(Ordering::Relaxed) == s1 {
+                return None;
+            }
+            continue;
+        }
         let mut levels = [0f32; REGIONS];
         for (l, bits) in levels.iter_mut().zip(LEVEL_BITS.iter()) {
             *l = f32::from_bits(bits.load(Ordering::Relaxed));
@@ -233,16 +250,27 @@ pub fn signal() -> Option<Signal> {
         for (b, bits) in bands.iter_mut().zip(BAND_BITS.iter()) {
             *b = f32::from_bits(bits.load(Ordering::Relaxed));
         }
-        Signal {
+        let sig = Signal {
             levels,
             bands,
             tone: f32::from_bits(TONE_BITS.load(Ordering::Relaxed)),
             onset: f32::from_bits(ONSET_BITS.load(Ordering::Relaxed)),
+        };
+        std::sync::atomic::fence(Ordering::Acquire);
+        if PUBLISH_SEQ.load(Ordering::Relaxed) == s1 {
+            return Some(sig);
         }
-    })
+    }
+    None
 }
 
 fn publish(sig: Signal, live: bool) {
+    // Advance to odd sequence number, emit Release fence so readers see the write window, store
+    // all fields, then publish the next even sequence number with Release ordering.
+    let seq = PUBLISH_SEQ.load(Ordering::Relaxed);
+    let writing = (seq + 1) | 1;
+    PUBLISH_SEQ.store(writing, Ordering::Relaxed);
+    std::sync::atomic::fence(Ordering::Release);
     for (l, bits) in sig.levels.iter().zip(LEVEL_BITS.iter()) {
         bits.store(l.to_bits(), Ordering::Relaxed);
     }
@@ -251,7 +279,8 @@ fn publish(sig: Signal, live: bool) {
     }
     TONE_BITS.store(sig.tone.to_bits(), Ordering::Relaxed);
     ONSET_BITS.store(sig.onset.to_bits(), Ordering::Relaxed);
-    LIVE.store(live, Ordering::Release);
+    LIVE.store(live, Ordering::Relaxed);
+    PUBLISH_SEQ.store(writing.wrapping_add(1), Ordering::Release);
 }
 
 /// The analyser loop — PLATFORM-NEUTRAL. Drain PCM through the [`Sampler`] seam, decimate toward

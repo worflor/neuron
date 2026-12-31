@@ -3386,6 +3386,51 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn write_dpi_rejects_invalid_bounds_and_asymmetric_xy_on_2201() {
+        let mock = MockHidpp::with_replies(vec![]);
+        let features = FeatureTable {
+            entries: vec![FeatureEntry { id: FEATURE_ADJUSTABLE_DPI, index: 3, flags: 0, version: 0 }],
+        };
+        assert!(write_dpi(&mock, DEVICE_INDEX, &features, 0, 0, 800).is_err());
+        assert!(write_dpi(&mock, DEVICE_INDEX, &features, 0, 800, 0).is_err());
+        assert!(write_dpi(&mock, DEVICE_INDEX, &features, 0, u16::MAX, 800).is_err());
+        assert!(write_dpi(&mock, DEVICE_INDEX, &features, 0, 800, u16::MAX).is_err());
+        assert!(
+            write_dpi(&mock, DEVICE_INDEX, &features, 0, 800, 1600).is_err(),
+            "0x2201 AdjustableDPI must reject asymmetric X/Y"
+        );
+    }
+
+    #[test]
+    fn write_report_rate_hz_rejects_mismatched_readback() {
+        let replies = vec![
+            build_long(DEVICE_INDEX, 4, FN_REPORT_RATE_SET, &[1]).to_vec(), // ack 1000Hz (1ms)
+            build_long(DEVICE_INDEX, 4, FN_REPORT_RATE_GET, &[2]).to_vec(), // readback says 500Hz (2ms)!
+        ];
+        let mock = MockHidpp::with_replies(replies);
+        let features = FeatureTable {
+            entries: vec![FeatureEntry { id: FEATURE_REPORT_RATE, index: 4, flags: 0, version: 0 }],
+        };
+        assert!(
+            write_report_rate_hz(&mock, DEVICE_INDEX, &features, 1000).is_err(),
+            "mismatched polling-rate readback must fail verification"
+        );
+    }
+
+    #[test]
+    fn voltage_percent_is_monotone_and_bounded_0_to_100() {
+        for flags in [0x00u8, 0x10u8] {
+            let mut prev = 0u32;
+            for mv in 2500u16..=5000u16 {
+                let pct = voltage_percent(mv, flags);
+                assert!(pct <= 100, "voltage_percent({mv}, {flags:#x}) = {pct} > 100");
+                assert!(pct >= prev, "non-monotone at {mv}mV: {pct} < {prev}");
+                prev = pct;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
