@@ -532,6 +532,28 @@ fn relaunch_elevated(flag: &str) -> bool {
     }
 }
 
+/// Read-only count of currently running `(razer_services, razer_processes)`.
+/// Reuses provenance discovery without modifying services or processes.
+pub fn active_razer_summary() -> (u32, u32) {
+    let procs = snapshot();
+    let running_procs = find_rats(&procs).len() as u32;
+    let running_svcs = unsafe {
+        let scm = OpenSCManagerW(
+            std::ptr::null(),
+            std::ptr::null(),
+            SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE,
+        );
+        if scm.is_null() {
+            0
+        } else {
+            let n = discover_services(scm).iter().filter(|s| s.running).count() as u32;
+            CloseServiceHandle(scm);
+            n
+        }
+    };
+    (running_svcs, running_procs)
+}
+
 /// Button entry point (called from glue on the UI thread). Purges inline if elevated; otherwise fires
 /// a UAC'd elevated instance to do it (Razer services are SYSTEM).
 pub fn request() -> Outcome {

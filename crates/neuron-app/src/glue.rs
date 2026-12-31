@@ -2507,12 +2507,15 @@ pub fn install(app: &AppWindow) -> SharedRt {
                         Outcome::Done { killed, stopped, demoted }
                             if killed == 0 && stopped == 0 && demoted == 0 =>
                         {
+                            crate::host::request_synapse_recheck();
                             "no Synapse left — already clean".to_string()
                         }
                         Outcome::Done { killed, stopped, demoted } => {
+                            crate::host::request_synapse_recheck();
                             format!("purged Synapse — set {demoted} service(s) to manual + stopped {stopped}, killed {killed} process(es)")
                         }
                         Outcome::Elevating => {
+                            crate::host::request_synapse_recheck();
                             "requesting admin to purge SYSTEM services… (approve the UAC prompt)".to_string()
                         }
                         Outcome::Failed(why) => why.to_string(),
@@ -6326,7 +6329,9 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_open_razer_runtime(move || {
             open_external("https://www.razer.com/synapse-4");
             if let Some(app) = w.upgrade() {
-                app.global::<State>().set_status_line("opened Razer's official Chroma/Synapse 4 download page".into());
+                let st = app.global::<State>();
+                st.set_host_wyvrn_runtime_guide_open(true);
+                st.set_status_line("opened Synapse 4 page — follow the inline steps once installed".into());
             }
         });
     });
@@ -13795,15 +13800,44 @@ pub fn refresh_host_status(app: &AppWindow) {
         String::new()
     };
     st.set_host_wyvrn_detail(wyvrn_detail.into());
-    st.set_host_wyvrn_runtime_needs_update(
-        chroma_on
-            && s.active
-            && s.wyvrn_ready
-            && !broker_upgrade
-            && !s.wyvrn.runtime_ok
-            && !s.wyvrn.runtime_label.is_empty(),
-    );
-    let has_cached_catalog = s.wyvrn.catalog_source.contains("cached");
+    let needs_runtime = chroma_on
+        && s.active
+        && s.wyvrn_ready
+        && !broker_upgrade
+        && !s.wyvrn.runtime_ok
+        && !s.wyvrn.runtime_label.is_empty();
+    st.set_host_wyvrn_runtime_needs_update(needs_runtime);
+    if !needs_runtime && st.get_host_wyvrn_runtime_guide_open() {
+        st.set_host_wyvrn_runtime_guide_open(false);
+    }
+    let syn_running = chroma_on
+        && s.active
+        && s.wyvrn_ready
+        && !broker_upgrade
+        && (s.wyvrn.synapse_running_services > 0 || s.wyvrn.synapse_running_procs > 0);
+    st.set_host_wyvrn_synapse_running(syn_running);
+    st.set_host_wyvrn_synapse_label(if syn_running {
+        format!(
+            "Razer software running ({} svc, {} proc) — stop it so it doesn't fight Neuron (keeps RzChromatic64.dll)",
+            s.wyvrn.synapse_running_services, s.wyvrn.synapse_running_procs
+        )
+        .into()
+    } else {
+        "".into()
+    });
+    thread_local! {
+        static SAW_SYNAPSE_RUNNING: Cell<bool> = const { Cell::new(false) };
+    }
+    if syn_running {
+        SAW_SYNAPSE_RUNNING.with(|c| c.set(true));
+    } else if SAW_SYNAPSE_RUNNING.with(|c| c.replace(false))
+        && st.get_purge_status().starts_with("requesting admin")
+    {
+        let done_msg = "Synapse stopped — services set to Manual (RzChromatic64.dll kept)";
+        st.set_purge_status(done_msg.into());
+        st.set_status_line(done_msg.into());
+    }
+    let has_cached_catalog = s.wyvrn.catalog_source.split(" + ").any(|p| p.starts_with("cached "));
     let show_catalog_btn =
         chroma_on && s.active && s.wyvrn_ready && !broker_upgrade && (s.wyvrn.catalog_games == 0 || has_cached_catalog);
     st.set_host_wyvrn_can_fetch_catalog(show_catalog_btn);

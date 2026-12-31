@@ -1243,11 +1243,15 @@ export component SettingsPanel inherits VerticalLayout {
                         font-size: Theme.fs-small;
                         wrap: word-wrap;
                     }
-                    if State.host-wyvrn-runtime-needs-update || State.host-wyvrn-can-fetch-catalog : HorizontalLayout {
+                    if State.host-wyvrn-runtime-needs-update || State.host-wyvrn-can-fetch-catalog || State.host-wyvrn-synapse-running : HorizontalLayout {
                         spacing: 8px;
                         if State.host-wyvrn-runtime-needs-update : Button {
                             text: "get Razer runtime";
                             clicked => { State.open-razer-runtime(); }
+                        }
+                        if State.host-wyvrn-synapse-running : Button {
+                            text: "stop Synapse";
+                            clicked => { State.purge-synapse(); }
                         }
                         if State.host-wyvrn-can-fetch-catalog : Button {
                             text: State.host-wyvrn-fetch-label;
@@ -1255,6 +1259,58 @@ export component SettingsPanel inherits VerticalLayout {
                             clicked => { State.fetch-wyvrn-catalog(); }
                         }
                         Rectangle { horizontal-stretch: 1; }
+                    }
+                    if State.host-wyvrn-synapse-running : HorizontalLayout {
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            Lamp { signal: Signal.provisional; lit: true; }
+                        }
+                        Mono {
+                            horizontal-stretch: 1;
+                            text: State.host-wyvrn-synapse-label;
+                            color: Theme.warn;
+                            font-size: Theme.fs-small;
+                            wrap: word-wrap;
+                        }
+                    }
+                    if State.host-wyvrn-runtime-guide-open && State.host-wyvrn-runtime-needs-update : Rectangle {
+                        background: Theme.well;
+                        border-width: Theme.hair;
+                        border-color: Theme.line;
+                        border-radius: Theme.radius;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 5px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Mono {
+                                    horizontal-stretch: 1;
+                                    text: "why Synapse 4 opened — Razer only ships RzChromatic64.dll >= 2.0.2.0 inside it. Neuron never bundles or runs Synapse.";
+                                    color: Theme.text-mid;
+                                    font-size: Theme.fs-small;
+                                    wrap: word-wrap;
+                                }
+                                MoreLink {
+                                    horizontal-stretch: 0;
+                                    open: false;
+                                    closed-text: "hide";
+                                    clicked => { State.host-wyvrn-runtime-guide-open = false; }
+                                }
+                            }
+                            Mono {
+                                text: "1 · install Synapse 4 in the browser tab — Neuron auto-checks System32\\RzChromatic64.dll every ~3 s";
+                                color: Theme.text-faint;
+                                font-size: Theme.fs-small;
+                                wrap: word-wrap;
+                            }
+                            Mono {
+                                text: "2 · once detected, stop Synapse (sets services to Manual, keeps RzChromatic64.dll) so Neuron owns your devices";
+                                color: Theme.text-faint;
+                                font-size: Theme.fs-small;
+                                wrap: word-wrap;
+                            }
+                        }
                     }
                     if State.host-wyvrn-fetch-status != "" : Mono {
                         text: State.host-wyvrn-fetch-status;

@@ -505,6 +505,8 @@ pub struct WyvrnStatus {
     pub runtime_ok: bool,
     pub runtime_label: String,
     pub runtime_detail: String,
+    pub synapse_running_services: u32,
+    pub synapse_running_procs: u32,
     pub catalog_fetch_busy: bool,
     pub catalog_fetch_status: String,
     pub event_count: u64,
@@ -1175,7 +1177,22 @@ struct ChromaShm {
 static WYVRN_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(windows)]
 static WYVRN_CATALOG_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static SYNAPSE_CHECK_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static SYNAPSE_WATCH_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 static WYVRN_FETCH_CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// Ask the WYVRN pump to re-check running Razer services/processes immediately and keep checking
+/// once per second for 30 s (e.g. right after an elevated `--purge-synapse` UAC launch).
+pub fn request_synapse_recheck() {
+    #[cfg(windows)]
+    {
+        SYNAPSE_CHECK_EPOCH.fetch_add(1, Ordering::AcqRel);
+        *SYNAPSE_WATCH_UNTIL.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(Instant::now() + Duration::from_secs(30));
+    }
+}
 
 #[derive(Default)]
 struct WyvrnFetchState {
@@ -1571,11 +1588,13 @@ impl WyvrnPump {
         let my_epoch = WYVRN_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let join = crate::worker::spawn_named("neuron-wyvrn", move || {
             let mut seen_catalog_epoch = WYVRN_CATALOG_EPOCH.load(Ordering::Acquire);
+            let mut seen_synapse_epoch = SYNAPSE_CHECK_EPOCH.load(Ordering::Acquire);
             let (catalog, mut overlay_present, mut catalog_source) = load_wyvrn_catalog(&stop_flag);
             if stop_flag.load(Ordering::Acquire) {
                 return;
             }
             let (mut runtime_ok, mut runtime_label, mut runtime_detail) = probe_system_rzchromatic();
+            let (mut syn_svcs, mut syn_procs) = crate::purge::active_razer_summary();
 
             let catalog_games = catalog.available_game_count();
             let mut adapter = WyvrnAdapter::with_policy(catalog, policy);
@@ -1600,6 +1619,8 @@ impl WyvrnPump {
                 st.runtime_ok = runtime_ok;
                 st.runtime_label.clone_from(&runtime_label);
                 st.runtime_detail.clone_from(&runtime_detail);
+                st.synapse_running_services = syn_svcs;
+                st.synapse_running_procs = syn_procs;
                 st.wideband_sinks = wb_devs.iter().map(|d| friendly_haptic_label(d, "Wideband haptics")).collect();
                 st.gamepad_sinks = pads.iter().map(|d| friendly_haptic_label(d, "Gamepad")).collect();
                 st.sensa_write_gated = any_sensa_gated(&wb_devs);
@@ -1807,6 +1828,21 @@ impl WyvrnPump {
                     {
                         (runtime_ok, runtime_label, runtime_detail) = probe_system_rzchromatic();
                     }
+                    let syn_epoch_now = SYNAPSE_CHECK_EPOCH.load(Ordering::Acquire);
+                    let watching_synapse = SYNAPSE_WATCH_UNTIL
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_some_and(|until| now < until);
+                    if syn_epoch_now != seen_synapse_epoch
+                        || (watching_synapse && liveness_ticks.is_multiple_of(30))
+                        || liveness_ticks.is_multiple_of(300)
+                    {
+                        seen_synapse_epoch = syn_epoch_now;
+                        (syn_svcs, syn_procs) = crate::purge::active_razer_summary();
+                        if syn_svcs == 0 && syn_procs == 0 && watching_synapse {
+                            *SYNAPSE_WATCH_UNTIL.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                        }
+                    }
                     let mut st = wyvrn_status.lock().unwrap_or_else(PoisonError::into_inner);
                     st.active = is_active;
                     st.active_game = adapter.active_game().unwrap_or_default().to_string();
@@ -1817,6 +1853,8 @@ impl WyvrnPump {
                     st.runtime_ok = runtime_ok;
                     st.runtime_label.clone_from(&runtime_label);
                     st.runtime_detail.clone_from(&runtime_detail);
+                    st.synapse_running_services = syn_svcs;
+                    st.synapse_running_procs = syn_procs;
                     st.event_count = adapter.event_count();
                     st.last_event = adapter.last_event().unwrap_or_default().to_string();
                     st.haptic_active = !active_head_wb.is_empty()

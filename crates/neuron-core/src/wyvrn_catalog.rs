@@ -244,6 +244,18 @@ pub fn verify_and_extract_zip(
     root: &Path,
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
+    verify_and_extract_zip_with_progress(zip_path, expected_sha256, version, root, cancel, &mut |_| {})
+}
+
+/// Same as [`verify_and_extract_zip`], reporting periodic extraction progress via `progress`.
+pub fn verify_and_extract_zip_with_progress(
+    zip_path: &Path,
+    expected_sha256: &str,
+    version: &str,
+    root: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&str),
+) -> Result<PathBuf> {
     if !is_valid_version(version) {
         bail!("invalid catalog version: {version:?}");
     }
@@ -285,10 +297,14 @@ pub fn verify_and_extract_zip(
         if archive.len() > MAX_ARCHIVE_FILES {
             bail!("catalog archive contains {} entries (max {MAX_ARCHIVE_FILES})", archive.len());
         }
+        let total_entries = archive.len();
         let mut total_written = 0u64;
-        for i in 0..archive.len() {
+        for i in 0..total_entries {
             if cancel.load(Ordering::Relaxed) {
                 bail!("catalog fetch cancelled");
+            }
+            if i == 0 || (i + 1).is_multiple_of(500) || i + 1 == total_entries {
+                progress(&format!("extracting {version} ({} / {total_entries} files)…", i + 1));
             }
             let mut entry = archive.by_index(i).context("read catalog ZIP entry")?;
             if entry.is_symlink() || entry.is_dir() {
@@ -507,8 +523,15 @@ pub fn fetch_catalog_into(
         }
     }
 
-    progress(&format!("verifying & extracting {}…", manifest.version));
-    let dir = verify_and_extract_zip(&part, &expected_sha, &manifest.version, root, cancel)?;
+    progress(&format!("verifying {}…", manifest.version));
+    let dir = verify_and_extract_zip_with_progress(
+        &part,
+        &expected_sha,
+        &manifest.version,
+        root,
+        cancel,
+        progress,
+    )?;
     Ok(FetchedCatalog {
         version: manifest.version,
         dir,
@@ -605,7 +628,12 @@ mod tests {
         assert!(active_catalog_dir(&bad_root).is_none());
 
         let good_root = tmp.join("good-cache");
-        let dir = verify_and_extract_zip(&zip_path, &sha, "0.0.1.105", &good_root, &cancel).unwrap();
+        let mut ticks = Vec::new();
+        let dir = verify_and_extract_zip_with_progress(&zip_path, &sha, "0.0.1.105", &good_root, &cancel, &mut |m| {
+            ticks.push(m.to_string());
+        })
+        .unwrap();
+        assert!(ticks.iter().any(|t| t.contains("extracting 0.0.1.105")), "expected extraction progress ticks");
         assert_eq!(active_catalog_dir(&good_root), Some(dir.clone()));
         assert_eq!(active_catalog_version(&good_root).as_deref(), Some("0.0.1.105"));
         assert!(dir.join("Marvel Rivals").join("WYVRN.config").is_file());
