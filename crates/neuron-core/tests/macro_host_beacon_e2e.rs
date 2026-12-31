@@ -215,7 +215,7 @@ fn beacon_protocol_round_trips_without_a_gui() {
     // queue contract above. Use neuron.sleep so cancellation is cooperative and deterministic.
     host.register(
         "e2e_latest",
-        "def macro(ctx):\n    print('latest start %s' % ctx.app)\n    neuron.sleep(400)\n    print('latest done %s' % ctx.app)\n",
+        "def macro(ctx):\n    notify('latest start %s' % ctx.app)\n    neuron.sleep(400)\n    print('latest done %s' % ctx.app)\n",
     )
     .unwrap();
     host.drain_log();
