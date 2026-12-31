@@ -9,6 +9,42 @@
 //! genuinely land, bounce softly, settle flat on headers/ledges, and fade out.
 
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+/// Expected lamp-dot click sequence (`HTTP` -> `SHM` -> `WYVRN`) for the confetti easter egg.
+pub const CONFETTI_EGG_SEQ: &[u8] = &[0, 1, 2];
+
+/// Timeout between consecutive taps before the easter-egg sequence resets.
+pub const CONFETTI_EGG_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// Stateful sequence matcher for hidden celebratory triggers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SequenceEgg {
+    step: usize,
+    last_tap: Option<Instant>,
+}
+
+impl SequenceEgg {
+    /// Record one tap (`0` = HTTP, `1` = SHM, `2` = WYVRN) and return `true` when completed.
+    pub fn tap(&mut self, id: u8, now: Instant) -> bool {
+        if let Some(prev) = self.last_tap {
+            if now.saturating_duration_since(prev) > CONFETTI_EGG_TIMEOUT {
+                self.step = 0;
+            }
+        }
+        self.last_tap = Some(now);
+        if self.step < CONFETTI_EGG_SEQ.len() && id == CONFETTI_EGG_SEQ[self.step] {
+            self.step += 1;
+            if self.step == CONFETTI_EGG_SEQ.len() {
+                self.step = 0;
+                return true;
+            }
+            return false;
+        }
+        self.step = usize::from(id == CONFETTI_EGG_SEQ[0]);
+        false
+    }
+}
 
 /// Maximum concurrent particles so overlays stay lightweight even on rapid triggers.
 pub const MAX_PARTICLES: usize = 96;
@@ -320,5 +356,38 @@ mod tests {
         let y0 = eng.particles()[0].y;
         eng.step(0.03, 900.0, 600.0, &[]);
         assert!(eng.particles()[0].y > y0, "snow should fall downward");
+    }
+
+    #[test]
+    fn sequence_egg_triggers_only_on_ordered_http_shm_wyvrn_taps() {
+        let t0 = Instant::now();
+        let mut egg = SequenceEgg::default();
+        assert!(!egg.tap(1, t0));
+        assert!(!egg.tap(2, t0 + Duration::from_millis(100)));
+        assert!(!egg.tap(0, t0 + Duration::from_millis(200)));
+        assert!(!egg.tap(1, t0 + Duration::from_millis(400)));
+        assert!(egg.tap(2, t0 + Duration::from_millis(700)));
+        // Repeating after completion requires the full sequence again.
+        assert!(!egg.tap(2, t0 + Duration::from_millis(800)));
+    }
+
+    #[test]
+    fn sequence_egg_restarts_on_repeated_start_and_resets_after_timeout() {
+        let t0 = Instant::now();
+        let mut egg = SequenceEgg::default();
+        assert!(!egg.tap(0, t0));
+        assert!(!egg.tap(0, t0 + Duration::from_millis(200)));
+        assert!(!egg.tap(1, t0 + Duration::from_millis(400)));
+        assert!(egg.tap(2, t0 + Duration::from_millis(600)));
+
+        assert!(!egg.tap(0, t0 + Duration::from_secs(1)));
+        assert!(!egg.tap(1, t0 + Duration::from_millis(1200)));
+        // Exceed CONFETTI_EGG_TIMEOUT before the final tap.
+        assert!(!egg.tap(2, t0 + Duration::from_millis(1200) + CONFETTI_EGG_TIMEOUT + Duration::from_millis(1)));
+        // Fresh sequence still succeeds.
+        let t1 = t0 + Duration::from_secs(10);
+        assert!(!egg.tap(0, t1));
+        assert!(!egg.tap(1, t1 + Duration::from_millis(50)));
+        assert!(egg.tap(2, t1 + Duration::from_millis(100)));
     }
 }

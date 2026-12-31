@@ -2500,6 +2500,12 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_purge_synapse(move || {
             if let Some(app) = w.upgrade() {
                 let st = app.global::<State>();
+                if st.get_host_wyvrn_preview_missing() {
+                    let msg = "preview mode — exit preview to stop real Razer software";
+                    st.set_purge_status(msg.into());
+                    st.set_status_line(msg.into());
+                    return;
+                }
                 #[cfg(windows)]
                 {
                     use crate::purge::Outcome;
@@ -6472,9 +6478,39 @@ pub fn install(app: &AppWindow) -> SharedRt {
     });
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
+        app.global::<State>().on_set_host_wyvrn_preview_missing(move |on| {
+            if let Some(app) = w.upgrade() {
+                let st = app.global::<State>();
+                st.set_host_wyvrn_preview_missing(on);
+                refresh_host_status(&app);
+                st.set_status_line(if on {
+                    "previewing missing Razer runtime — real DLL is untouched".into()
+                } else {
+                    "exited preview — showing live WYVRN state".into()
+                });
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
         app.global::<State>().on_celebrate(move || {
             if let Some(app) = w.upgrade() {
                 trigger_confetti(&app);
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_egg_tap(move |id| {
+            thread_local! {
+                static EGG: RefCell<crate::particles::SequenceEgg> = RefCell::new(crate::particles::SequenceEgg::default());
+            }
+            let Ok(id_u8) = u8::try_from(id) else { return };
+            let hit = EGG.with(|e| e.borrow_mut().tap(id_u8, std::time::Instant::now()));
+            if hit {
+                if let Some(app) = w.upgrade() {
+                    trigger_confetti(&app);
+                }
             }
         });
     });
@@ -13642,6 +13678,29 @@ fn trigger_confetti(app: &AppWindow) {
     app.global::<State>().set_particles_active(true);
 }
 
+struct WyvrnDisplay {
+    live: bool,
+    label: String,
+    detail: String,
+    needs_runtime: bool,
+    syn_running: bool,
+    syn_label: String,
+}
+
+fn wyvrn_display_overlay(preview_missing: bool, real: WyvrnDisplay) -> WyvrnDisplay {
+    if !preview_missing {
+        return real;
+    }
+    WyvrnDisplay {
+        live: false,
+        label: "WYVRN (preview)".into(),
+        detail: "[preview] simulated missing RzChromatic64.dll >= 2.0.2.0 — real runtime untouched".into(),
+        needs_runtime: true,
+        syn_running: true,
+        syn_label: "[preview] simulated Razer software running (3 svc, 7 proc) — stop Razer is inert in preview".into(),
+    }
+}
+
 fn refresh_host_paint_devices(app: &AppWindow) {
     let st = app.global::<State>();
     let status = crate::host::status();
@@ -13870,20 +13929,20 @@ pub fn refresh_host_status(app: &AppWindow) {
 
     let wyvrn_ready_end_to_end =
         s.wyvrn_ready && (s.wyvrn.active || (s.wyvrn.runtime_ok && s.wyvrn.catalog_games > 0));
-    st.set_host_wyvrn_live(chroma_on && s.chroma_native_serving && wyvrn_ready_end_to_end);
-    st.set_host_wyvrn_label(if s.wyvrn.active {
-        format!("WYVRN · {}", s.wyvrn.active_game).into()
+    let real_live = chroma_on && s.chroma_native_serving && wyvrn_ready_end_to_end;
+    let real_label = if s.wyvrn.active {
+        format!("WYVRN · {}", s.wyvrn.active_game)
     } else if broker_upgrade {
-        "WYVRN (upgrade broker)".into()
+        "WYVRN (upgrade broker)".to_string()
     } else if s.wyvrn_ready && !s.wyvrn.runtime_ok && !s.wyvrn.runtime_label.is_empty() {
-        format!("WYVRN ({})", s.wyvrn.runtime_label).into()
+        format!("WYVRN ({})", s.wyvrn.runtime_label)
     } else if s.wyvrn.catalog_games > 0 {
-        format!("WYVRN · {} games", s.wyvrn.catalog_games).into()
+        format!("WYVRN · {} games", s.wyvrn.catalog_games)
     } else if s.wyvrn_ready {
-        "WYVRN (no catalog)".into()
+        "WYVRN (no catalog)".to_string()
     } else {
-        "WYVRN".into()
-    });
+        "WYVRN".to_string()
+    };
     let wyvrn_detail = if s.wyvrn.active {
         let mut parts = vec![format!("{} (pid {})", s.wyvrn.active_game, s.wyvrn.pid)];
         if s.wyvrn.event_count > 0 {
@@ -13919,44 +13978,57 @@ pub fn refresh_host_status(app: &AppWindow) {
     } else {
         String::new()
     };
-    st.set_host_wyvrn_detail(wyvrn_detail.into());
     let needs_runtime = chroma_on
         && s.active
         && s.wyvrn_ready
         && !broker_upgrade
         && !s.wyvrn.runtime_ok
         && !s.wyvrn.runtime_label.is_empty();
-    st.set_host_wyvrn_runtime_needs_update(needs_runtime);
-    thread_local! {
-        static PREV_RUNTIME_OK: Cell<Option<bool>> = const { Cell::new(None) };
-    }
-    if chroma_on && s.active && s.wyvrn_ready && !broker_upgrade && !s.wyvrn.runtime_label.is_empty() {
-        let prev = PREV_RUNTIME_OK.with(|c| c.replace(Some(s.wyvrn.runtime_ok)));
-        if prev == Some(false) && s.wyvrn.runtime_ok {
-            trigger_confetti(app);
-        }
-    }
     let syn_running = chroma_on
         && s.active
         && s.wyvrn_ready
         && !broker_upgrade
         && (s.wyvrn.synapse_running_services > 0 || s.wyvrn.synapse_running_procs > 0);
-    st.set_host_wyvrn_synapse_running(syn_running);
-    st.set_host_wyvrn_synapse_label(if syn_running {
+    let real_syn_label = if syn_running {
         format!(
             "Razer software running ({} svc, {} proc) — stop it so it doesn't fight Neuron (keeps RzChromatic64.dll)",
             s.wyvrn.synapse_running_services, s.wyvrn.synapse_running_procs
         )
-        .into()
     } else {
-        "".into()
-    });
+        String::new()
+    };
+    let preview_missing = st.get_host_wyvrn_preview_missing();
+    let disp = wyvrn_display_overlay(
+        preview_missing,
+        WyvrnDisplay {
+            live: real_live,
+            label: real_label,
+            detail: wyvrn_detail,
+            needs_runtime,
+            syn_running,
+            syn_label: real_syn_label,
+        },
+    );
+    st.set_host_wyvrn_live(disp.live);
+    st.set_host_wyvrn_label(disp.label.into());
+    st.set_host_wyvrn_detail(disp.detail.into());
+    st.set_host_wyvrn_runtime_needs_update(disp.needs_runtime);
+    st.set_host_wyvrn_synapse_running(disp.syn_running);
+    st.set_host_wyvrn_synapse_label(disp.syn_label.into());
+    // Edge-triggered milestone confetti always tracks real runtime truth, never preview flips.
     thread_local! {
+        static PREV_RUNTIME_OK: Cell<Option<bool>> = const { Cell::new(None) };
         static SAW_SYNAPSE_RUNNING: Cell<bool> = const { Cell::new(false) };
+    }
+    if chroma_on && s.active && s.wyvrn_ready && !broker_upgrade && !s.wyvrn.runtime_label.is_empty() {
+        let prev = PREV_RUNTIME_OK.with(|c| c.replace(Some(s.wyvrn.runtime_ok)));
+        if !preview_missing && prev == Some(false) && s.wyvrn.runtime_ok {
+            trigger_confetti(app);
+        }
     }
     if syn_running {
         SAW_SYNAPSE_RUNNING.with(|c| c.set(true));
-    } else if SAW_SYNAPSE_RUNNING.with(|c| c.replace(false)) {
+    } else if SAW_SYNAPSE_RUNNING.with(|c| c.replace(false)) && !preview_missing {
         trigger_confetti(app);
         if st.get_purge_status().starts_with("requesting admin") {
             let done_msg = "Razer software stopped — services set to Manual (RzChromatic64.dll kept)";
@@ -15197,5 +15269,37 @@ mod param_visibility_tests {
         assert!(!safety_notice_line().contains("hardware"));
         std::env::set_var(KEY, "1");
         assert!(safety_notice_line().contains("hardware"));
+    }
+
+    #[test]
+    fn wyvrn_preview_overlay_is_honest_and_passes_real_state_when_off() {
+        let real = WyvrnDisplay {
+            live: true,
+            label: "WYVRN · 260 games".into(),
+            detail: "RzChromatic64.dll 2.3.5.0".into(),
+            needs_runtime: false,
+            syn_running: false,
+            syn_label: String::new(),
+        };
+        let passthrough = wyvrn_display_overlay(false, WyvrnDisplay {
+            live: real.live,
+            label: real.label.clone(),
+            detail: real.detail.clone(),
+            needs_runtime: real.needs_runtime,
+            syn_running: real.syn_running,
+            syn_label: real.syn_label.clone(),
+        });
+        assert!(passthrough.live);
+        assert_eq!(passthrough.label, "WYVRN · 260 games");
+        assert!(!passthrough.needs_runtime);
+        assert!(!passthrough.syn_running);
+
+        let preview = wyvrn_display_overlay(true, real);
+        assert!(!preview.live);
+        assert!(preview.label.contains("preview"));
+        assert!(preview.detail.starts_with("[preview]"));
+        assert!(preview.needs_runtime);
+        assert!(preview.syn_running);
+        assert!(preview.syn_label.starts_with("[preview]"));
     }
 }

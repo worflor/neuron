@@ -4356,6 +4356,44 @@ fn settings_connections_3lamps_and_broker_btn_fits_at_min_width() {
 
 #[test]
 #[ignore = "run by gui_tests_in_fresh_processes"]
+fn settings_connections_wyvrn_preview_fits_at_min_width() {
+    let _cwd = crate::testsupport::cwd_guard("apptest_settings_wyvrn_preview_min_width");
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let _shared = glue::install(&app);
+    let st = app.global::<State>();
+    st.set_host_enabled(true);
+    st.set_host_chroma(true);
+    st.set_host_chroma_live(true);
+    st.set_host_chroma_http_live(true);
+    st.set_host_chroma_http_label("HTTP :54235".into());
+    st.set_host_chroma_shm_live(true);
+    st.set_host_chroma_shm_label("SHM 15/15".into());
+    st.set_host_wyvrn_live(false);
+    st.set_host_wyvrn_label("WYVRN (preview)".into());
+    st.set_host_wyvrn_detail("[preview] simulated missing RzChromatic64.dll >= 2.0.2.0 — real runtime untouched".into());
+    st.set_host_wyvrn_runtime_needs_update(true);
+    st.set_host_wyvrn_runtime_guide_open(true);
+    st.set_host_wyvrn_preview_missing(true);
+    st.set_host_wyvrn_synapse_running(true);
+    st.set_host_wyvrn_synapse_label("[preview] simulated Razer software running (3 svc, 7 proc) — stop Razer is inert in preview".into());
+    st.set_host_wyvrn_can_fetch_catalog(true);
+    st.set_host_wyvrn_fetch_label("update catalog".into());
+    st.set_page(3);
+    st.set_window_shown(true);
+    app.window().set_size(slint::LogicalSize::new(900.0, 3200.0));
+    app.show().expect("show the window");
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        slint::platform::update_timers_and_animations();
+    }
+    let f = snap(&app).expect("WYVRN preview missing state + WyvrnFinder fit at 900px width");
+    save_shot_opt("settings-wyvrn-preview", &f);
+}
+
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
 fn bindings_fair_play_and_all_pills_fits_at_min_width() {
     use crate::ui::RuleRow;
     use slint::{ModelRc, VecModel};

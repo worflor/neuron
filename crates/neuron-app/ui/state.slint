@@ -1019,6 +1019,8 @@ export global State {
     in-out property <string> host-wyvrn-detail: "";
     in-out property <bool> host-wyvrn-runtime-needs-update: false;
     in-out property <bool> host-wyvrn-runtime-guide-open: false;
+    in-out property <bool> host-wyvrn-preview-missing: false;
+    callback set-host-wyvrn-preview-missing(bool);
     in-out property <bool> host-wyvrn-synapse-running: false;
     in-out property <string> host-wyvrn-synapse-label: "";
     in-out property <bool> host-wyvrn-can-fetch-catalog: false;
@@ -1041,6 +1043,7 @@ export global State {
     in-out property <bool> particles-active: false;
     callback tick-particles(float, float, float, float);
     callback celebrate();
+    callback egg-tap(int);
     in-out property <[SurfaceOwnerRow]> host-surface-owners;
     in-out property <string> host-openrgb-status: "";
     in-out property <string> host-openrgb-client-status: "";
