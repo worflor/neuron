@@ -21,39 +21,14 @@ use neuron::{
     device::Device,
     lighting::{Effect, Lights, Rgb},
     registry::Registry,
-    runroot::RunDirPin,
     synth,
     transport::{
         self,
         firmware::{Behaviour, Board, Family, FirmwareBackend, Refusal, Role, Scope, Shown, Unit},
     },
 };
-use std::{
-    path::PathBuf,
-    sync::{Arc, PoisonError},
-    time::{SystemTime, UNIX_EPOCH},
-};
-
-struct IsolatedRunRoot {
-    path: PathBuf,
-    _pin: RunDirPin,
-}
-
-impl IsolatedRunRoot {
-    fn new(tag: &str) -> Result<Self> {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let path = std::env::temp_dir().join(format!("neuron_kbd_conf_{}_{tag}_{nonce}", std::process::id()));
-        std::fs::create_dir(&path)?;
-        let pin = RunDirPin::to(&path);
-        Ok(Self { path, _pin: pin })
-    }
-}
-
-impl Drop for IsolatedRunRoot {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+use neuron_testkit::harness::IsolatedRunRoot;
+use std::sync::{Arc, PoisonError};
 
 /// One firmware assumption the sources leave open.
 #[derive(Clone, Copy)]

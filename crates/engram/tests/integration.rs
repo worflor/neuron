@@ -113,7 +113,7 @@ fn encode_decode_roundtrip_all_articles() {
         // (values in [0,1]), this is bounded by ~1/127 per pair. Cascaded
         // prediction residuals can exceed this for high-frequency content.
         assert!(
-            max_err < 1.0,
+            max_err < 0.15,
             "{name}: max roundtrip error = {max_err} (too high)"
         );
     }
@@ -183,9 +183,7 @@ fn brain_absorb_all_articles() {
         absorbed += 1;
     }
 
-    if absorbed == 0 {
-        return;
-    } // files not found
+    assert!(absorbed > 0, "expected article fixtures to load");
 
     assert!(brain.total_absorbed == absorbed);
     assert!(!brain.wells.is_empty(), "should have created wells");
@@ -211,13 +209,15 @@ fn brain_measure_after_absorb() {
         trajs.push((name, traj, t));
     }
 
-    if trajs.is_empty() {
-        return;
-    }
+    assert!(!trajs.is_empty(), "expected article fixtures to load");
 
     // Measure each article — the one absorbed into its own well should be closest
     for (name, traj, t) in &trajs {
         let result = brain.measure(traj, *t);
+        assert_eq!(
+            result.nearest_well, *name,
+            "{name}: article absorbed into its own well should measure closest to itself"
+        );
         assert!(result.capture > 0.0, "{name}: zero capture on measure");
         assert!(result.drift >= 0.0, "{name}: negative drift");
     }
@@ -238,9 +238,7 @@ fn brain_save_load_roundtrip() {
         brain.fast_absorb(&traj, t, Some(name));
     }
 
-    if brain.total_absorbed == 0 {
-        return;
-    }
+    assert!(brain.total_absorbed > 0, "expected article fixtures to load");
 
     let bytes = brain_io::save(&brain);
     let loaded = brain_io::load(&bytes).expect("should load");
@@ -341,43 +339,175 @@ fn compression_ratio_is_meaningful() {
     }
 }
 
-#[test]
-fn seeded_malformed_codec_inputs_are_safe_to_read() {
-    fn next(state: &mut u64) -> usize {
-        *state ^= *state << 13;
-        *state ^= *state >> 7;
-        *state ^= *state << 17;
-        *state as usize
+mod properties {
+    use super::*;
+    use engram::{fit, predict, segment, stability, streaming};
+    use num_complex::Complex64;
+    use proptest::prelude::*;
+
+    fn even_dim() -> impl Strategy<Value = usize> {
+        (1usize..=8).prop_map(|p| p * 2)
     }
 
-    let dim = 4;
-    let length = 24;
-    let signal: Vec<_> = (0..length * dim).map(|i| (i as f32 * 0.17).sin()).collect();
-    let packet = encode(&signal, length, dim, None);
-    let mut brain = Brain::new(dim, 0.005);
-    brain.absorb(&packet, Some("test"));
-    let full = to_wire(&packet);
-    let compact = to_wire_compact(&packet);
-    let saved = brain_io::save(&brain);
-    let mut state = 0xC0DE_E427_1928_A55Eu64;
+    fn trajectory_strategy() -> impl Strategy<Value = (usize, usize, Vec<f32>)> {
+        (even_dim(), 4usize..=48).prop_flat_map(|(dim, t)| {
+            prop::collection::vec(-50.0f32..50.0f32, t * dim).prop_map(move |w| (dim, t, w))
+        })
+    }
 
-    for valid in [&full, &compact, &saved] {
-        for case in 0..1024 {
-            let mut bytes = valid.clone();
-            for _ in 0..(1 + case % 8) {
-                let index = next(&mut state) % bytes.len();
-                bytes[index] ^= (next(&mut state) as u8) | 1;
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Wire + compact wire round-trip preserves dimensions, block modes, contiguous starts,
+        /// and compact encoding never exceeds full wire size.
+        #[test]
+        fn wire_and_compact_roundtrip_preserve_structure((dim, t, w) in trajectory_strategy()) {
+            let packet = encode(&w, t, dim, None);
+            let full = to_wire(&packet);
+            let parsed_full = from_wire(&full).expect("full wire must parse");
+            prop_assert_eq!(parsed_full.dim, dim);
+            prop_assert_eq!(parsed_full.length, t);
+            prop_assert_eq!(parsed_full.blocks.len(), packet.blocks.len());
+            prop_assert_eq!(&parsed_full.pairing, &packet.pairing);
+            for (orig, got) in packet.blocks.iter().zip(parsed_full.blocks.iter()) {
+                prop_assert_eq!(orig.mode, got.mode);
+                prop_assert_eq!(orig.start, got.start);
+                prop_assert_eq!(orig.length, got.length);
             }
-            if case % 4 == 0 {
-                bytes.truncate(next(&mut state) % bytes.len());
+
+            let compact = to_wire_compact(&packet);
+            prop_assert!(compact.len() <= full.len(), "compact ({}) > full ({})", compact.len(), full.len());
+            let parsed_compact = from_wire_compact(&compact).expect("compact wire must parse");
+            prop_assert_eq!(parsed_compact.dim, dim);
+            prop_assert_eq!(parsed_compact.length, t);
+            prop_assert_eq!(&parsed_compact.pairing, &packet.pairing);
+            prop_assert_eq!(decode(&parsed_compact).len(), t * dim);
+        }
+
+        /// Arbitrary or mutated bytes fed to from_wire, from_wire_compact, and brain_io::load
+        /// never panic, and any accepted decode satisfies exact structural invariants.
+        #[test]
+        fn hostile_codec_bytes_never_panic_and_preserve_invariants(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+            for pkt in [from_wire(&bytes), from_wire_compact(&bytes)].into_iter().flatten() {
+                prop_assert_eq!(decode(&pkt).len(), pkt.length * pkt.dim);
             }
-            for raw in [from_wire(&bytes), from_wire_compact(&bytes)].into_iter().flatten() {
-                assert_eq!(decode(&raw).len(), raw.length * raw.dim);
+            if let Some(brain) = brain_io::load(&bytes) {
+                prop_assert_eq!(brain.pairs * 2, brain.dim);
+                prop_assert!(brain.dream.len() <= brain.dream_capacity());
             }
-            if let Some(read) = brain_io::load(&bytes) {
-                assert_eq!(read.pairs * 2, read.dim);
-                assert!(read.dream.len() <= read.dream_capacity());
+        }
+
+        /// Truncating any non-empty prefix of a populated Brain returns None (never half-parses).
+        #[test]
+        fn populated_brain_roundtrip_and_prefix_truncation((dim, t, w) in trajectory_strategy()) {
+            let packet = encode(&w, t, dim, None);
+            let mut brain = Brain::new(dim, 0.005);
+            brain.name = "prop-brain".into();
+            brain.absorb(&packet, Some("well-a"));
+            let saved = brain_io::save(&brain);
+            let loaded = brain_io::load(&saved).expect("populated brain must load");
+            prop_assert_eq!(loaded.name, brain.name);
+            prop_assert_eq!(loaded.dim, brain.dim);
+            prop_assert_eq!(loaded.total_absorbed, brain.total_absorbed);
+            prop_assert_eq!(loaded.wells.len(), brain.wells.len());
+            prop_assert_eq!(loaded.reference_pairing, brain.reference_pairing);
+            // Sample prefix cuts across header, wells, and dream sections.
+            for cut in [0, 1, saved.len() / 4, saved.len() / 2, saved.len().saturating_sub(1)] {
+                prop_assert!(brain_io::load(&saved[..cut]).is_none(), "truncated brain at {cut} must fail");
             }
+        }
+
+        /// StreamEncoder conserves total frame count with contiguous, non-overlapping block starts.
+        #[test]
+        fn streaming_conserves_frames_and_contiguity((dim, t, w) in trajectory_strategy()) {
+            let mut enc = streaming::StreamEncoder::new(dim);
+            let mut blocks = Vec::new();
+            for row in w.chunks_exact(dim) {
+                if let Some(blk) = enc.push(row) {
+                    blocks.push(blk);
+                }
+            }
+            if let Some(blk) = enc.flush() {
+                blocks.push(blk);
+            }
+            prop_assert!(!blocks.is_empty());
+            let mut expected = 2usize; // SEED_COUNT
+            for blk in &blocks {
+                prop_assert!(blk.length > 0);
+                prop_assert_eq!(blk.start, expected);
+                expected += blk.length;
+            }
+            prop_assert_eq!(expected, t);
+        }
+
+        /// Pairing always produces a valid permutation of 0..dim, and apply/undo is bit-exact.
+        #[test]
+        fn pairing_is_valid_permutation_and_exact_inverse((dim, t, w) in trajectory_strategy()) {
+            let pairing = segment::derive_pairing(&w, t, dim);
+            prop_assert_eq!(pairing.len(), dim);
+            let mut sorted = pairing.clone();
+            sorted.sort_unstable();
+            let expected: Vec<i32> = (0..dim as i32).collect();
+            prop_assert_eq!(sorted, expected);
+
+            let paired = segment::apply_pairing(&w, t, dim, &pairing);
+            let undone = segment::undo_pairing(&paired, t, dim, &pairing);
+            for (a, b) in w.iter().zip(undone.iter()) {
+                prop_assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+
+        /// fit_all matches scalar fit_pair, and predict_all matches predict_all_into.
+        #[test]
+        fn fit_and_predict_batch_match_scalar((dim, t, w) in trajectory_strategy()) {
+            let pairs = dim / 2;
+            let z_c: Vec<Complex64> = (0..t * pairs)
+                .map(|i| {
+                    let row = i / pairs;
+                    let p = i % pairs;
+                    Complex64::new(f64::from(w[row * dim + 2 * p]), f64::from(w[row * dim + 2 * p + 1]))
+                })
+                .collect();
+            let all = fit::fit_all(&z_c, t, pairs);
+            prop_assert_eq!(all.k.len(), pairs);
+            let mut rms_sum = 0.0f64;
+            for p in 0..pairs {
+                let z: Vec<Complex64> = (0..t).map(|row| z_c[row * pairs + p]).collect();
+                let single = fit::fit_pair(&z);
+                prop_assert!((all.k[p] - single.k).norm() < 1e-10);
+                prop_assert!((all.g[p] - single.g).norm() < 1e-10);
+                rms_sum += single.rms;
+            }
+            prop_assert!((all.mean_rms - rms_sum / pairs as f64).abs() < 1e-10);
+            let s1 = &z_c[..pairs];
+            let s2 = &z_c[pairs..2 * pairs];
+            let pred = predict::predict_all(s1, s2, &all.k, &all.g, t - 2);
+            let mut into = vec![Complex64::new(0.0, 0.0); (t - 2) * pairs];
+            predict::predict_all_into(s1, s2, &all.k, &all.g, t - 2, &mut into);
+            for (a, b) in pred.iter().zip(into.iter()) {
+                prop_assert!((a - b).norm() < 1e-12 || (a.re.is_nan() && b.re.is_nan()));
+            }
+        }
+
+        /// Schur convex blend of any two strictly stable pole pairs remains strictly stable.
+        #[test]
+        fn schur_blend_preserves_strict_stability(
+            r1_mag in 0.05f64..0.90, r1_ang in -3.14f64..3.14,
+            r2_mag in 0.05f64..0.90, r2_ang in -3.14f64..3.14,
+            r3_mag in 0.05f64..0.90, r3_ang in -3.14f64..3.14,
+            r4_mag in 0.05f64..0.90, r4_ang in -3.14f64..3.14,
+            blend_t in 0.0f64..=1.0,
+        ) {
+            let r1 = Complex64::from_polar(r1_mag, r1_ang);
+            let r2 = Complex64::from_polar(r2_mag, r2_ang);
+            let r3 = Complex64::from_polar(r3_mag, r3_ang);
+            let r4 = Complex64::from_polar(r4_mag, r4_ang);
+            let (k1, g1) = (r1 + r2, r1 * r2);
+            let (k2, g2) = (r3 + r4, r3 * r4);
+            let (kb, gb) = stability::blend_schur(k1, g1, k2, g2, blend_t)
+                .expect("blend of strictly stable poles must succeed");
+            let sr = stability::spectral_radius(kb, gb);
+            prop_assert!(sr < 1.0, "blended spectral radius must stay < 1.0, got {sr}");
         }
     }
 }

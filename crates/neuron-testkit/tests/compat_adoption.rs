@@ -8,50 +8,20 @@ use neuron::{
     capability,
     device::Device,
     registry::Registry,
-    runroot::RunDirPin,
     synth,
     transport::{self, DevicePath, HidDeviceInfo},
 };
 use neuron_testkit::{
     compat::{Channel, Exchange, ProtocolTape, RecordedProtocol, Reply},
     compat_bus::ReplayBackend,
+    harness::IsolatedRunRoot,
 };
-use std::{
-    path::PathBuf,
-    sync::{Arc, PoisonError},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::sync::{Arc, PoisonError};
 
 // Report and feature layouts below are source-derived from Logitech/cpg-docs at
 // f9107a4e3190d798f9be8c5d596f255f5e5741d2 (HID++ 2.0 reports, IRoot, BatteryLevelStatus,
 // AdjustableDPI) and pwr-Solaar/Solaar at e7304c4c451cc9bb4f206a914844525e67856a28
 // (lib/logitech_receiver/base.py request/reply framing). Replies are synthetic, not captures.
-
-struct IsolatedRunRoot {
-    path: PathBuf,
-    _pin: RunDirPin,
-}
-
-impl IsolatedRunRoot {
-    fn new() -> Result<Self> {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "neuron_compat_adoption_{}_{}",
-            std::process::id(),
-            nonce
-        ));
-        std::fs::create_dir(&path)?;
-        let pin = RunDirPin::to(&path);
-        Ok(Self { path, _pin: pin })
-    }
-}
-
-impl Drop for IsolatedRunRoot {
-    fn drop(&mut self) {
-        // RunDirPin remains alive until after the private directory is removed.
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
 
 fn direct_interface() -> HidDeviceInfo {
     HidDeviceInfo {
@@ -90,7 +60,7 @@ fn exchange(request: [u8; 20], replies: Vec<Reply>) -> Exchange {
 fn adoption_and_reloaded_hidpp_getters_use_the_recorded_bus() -> Result<()> {
     let _serial = transport::mock::test_lock().lock().unwrap_or_else(PoisonError::into_inner);
     let _deny = transport::deny_hardware();
-    let _run_root = IsolatedRunRoot::new()?;
+    let _run_root = IsolatedRunRoot::new("compat_adoption")?;
     let pid = 0xF201;
     let auto_file = synth::auto_def_path("hidpp", pid);
 
@@ -238,7 +208,7 @@ fn via_report(data: &[u8]) -> Vec<u8> {
 fn a_via_keyboard_is_adopted_and_its_brightness_read_on_the_recorded_bus() -> Result<()> {
     let _serial = transport::mock::test_lock().lock().unwrap_or_else(PoisonError::into_inner);
     let _deny = transport::deny_hardware();
-    let _run_root = IsolatedRunRoot::new()?;
+    let _run_root = IsolatedRunRoot::new("compat_adoption")?;
     let pid = 0x0281;
     let auto_file = synth::auto_def_path_for("via", 0x3434, pid);
 

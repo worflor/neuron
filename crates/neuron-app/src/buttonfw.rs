@@ -429,4 +429,32 @@ mod tests {
         let _ = set_stance_with_seq(false, None);
         assert!(neuron::writes::writes_paused());
     }
+
+    #[test]
+    fn arm_hold_and_capture_state_round_trip_cleanly() {
+        let prev_hold = arm_hold();
+        set_hold(Some("test hold reason".into()));
+        assert_eq!(arm_hold().as_deref(), Some("test hold reason"));
+
+        set_hold(None);
+        assert!(arm_hold().is_none());
+
+        // Capture started/ended toggles CAPTURING cleanly without panic.
+        capture_started();
+        assert!(CAPTURING.load(Ordering::Acquire));
+        capture_ended();
+        assert!(!CAPTURING.load(Ordering::Acquire));
+
+        set_hold(prev_hold);
+    }
+
+    #[test]
+    fn set_stance_paused_never_arms_input_while_paused() {
+        // Under deny-by-default hardware in tests, pausing writes must succeed or fail closed
+        // without leaving input armed when armed=false.
+        let _ = set_stance(false, true);
+        assert!(!neuron::action::is_input_armed(), "disarmed stance must not arm input");
+        assert!(neuron::writes::writes_paused(), "paused stance must set writes_paused");
+        neuron::writes::set_writes_paused(false);
+    }
 }

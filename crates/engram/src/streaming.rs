@@ -188,9 +188,13 @@ mod tests {
         }
 
         assert!(!blocks.is_empty(), "should emit at least one block");
+        let mut expected_start = SEED_COUNT;
         for blk in &blocks {
-            assert!(blk.length >= MIN_BLOCK || blk.length > 0);
+            assert!(blk.length > 0, "emitted block must be non-empty");
+            assert_eq!(blk.start, expected_start, "blocks must be contiguous with no gaps or overlaps");
+            expected_start += blk.length;
         }
+        assert_eq!(expected_start, 200, "streamed blocks must conserve total frame count");
     }
 
     #[test]
@@ -227,12 +231,6 @@ mod tests {
             blocks.len() >= 2,
             "should detect at least one phase transition"
         );
-    }
-
-    #[test]
-    fn streaming_flush_empty() {
-        let mut enc = StreamEncoder::new(4);
-        assert!(enc.flush().is_none());
     }
 
     #[test]

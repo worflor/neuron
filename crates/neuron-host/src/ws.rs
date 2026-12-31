@@ -893,4 +893,64 @@ mod tests {
         srv.write_all(&[0xC1, 0x02, b'o', b'k']).unwrap();
         assert_eq!(ws.poll(IDLE).unwrap_err().kind(), ErrorKind::InvalidData);
     }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+        use std::net::Shutdown;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            /// Any valid UTF-8 message split into arbitrary RFC 6455 fragments and written
+            /// in arbitrary TCP chunk sizes reassembles into the exact original text.
+            #[test]
+            fn fragmented_and_chopped_text_frames_reassemble_exactly(
+                msg in "[a-zA-Z0-9_{}:, ]{1,256}",
+                frag_count in 1usize..=6,
+                chunk_size in 1usize..=17,
+            ) {
+                let (mut ws, mut srv) = ws_pair();
+                let bytes = msg.as_bytes();
+                let mut wire = Vec::new();
+                let step = (bytes.len() / frag_count).max(1);
+                let mut chunks: Vec<&[u8]> = bytes.chunks(step).collect();
+                if chunks.is_empty() {
+                    chunks.push(&[]);
+                }
+                for (i, part) in chunks.iter().enumerate() {
+                    let fin = i + 1 == chunks.len();
+                    let opcode = if i == 0 { 0x1 } else { 0x0 };
+                    wire.extend_from_slice(&server_frame(fin, opcode, part));
+                }
+                let writer = std::thread::spawn(move || {
+                    for piece in wire.chunks(chunk_size) {
+                        let _ = srv.write_all(piece);
+                    }
+                    let _ = srv.shutdown(Shutdown::Write);
+                });
+                let got = ws.poll(IDLE);
+                let _ = writer.join();
+                match got {
+                    Ok(WsIn::Text(t)) => prop_assert_eq!(t, msg),
+                    other => prop_assert!(false, "expected exact Text, got {other:?}"),
+                }
+            }
+
+            /// Arbitrary hostile bytes followed by EOF never panic WsStream::poll.
+            #[test]
+            fn hostile_ws_bytes_never_panic(raw in prop::collection::vec(any::<u8>(), 0..256)) {
+                let (mut ws, mut srv) = ws_pair();
+                let _ = srv.write_all(&raw);
+                let _ = srv.shutdown(Shutdown::Write);
+                // Drain at most 8 frames/errors to ensure bounded termination without panic.
+                for _ in 0..8 {
+                    match ws.poll(Duration::from_millis(50)) {
+                        Ok(WsIn::Closed | WsIn::Idle) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            }
+        }
+    }
 }

@@ -243,6 +243,18 @@ pub fn region_from_rect(r0: i32, c0: i32, r1: i32, c1: i32, rows: u8, cols: u8) 
 /// `Send` because a built [`Compositor`] may live on whichever thread drives a device (the app's
 /// per-board anim threads today, the protocol host's writer/kernel threads too) — patterns are plain
 /// data plus atomic reads, so this states a fact rather than adding a burden.
+pub(crate) fn safe_time_f32(t: f32) -> f32 {
+    if t.is_finite() { t.clamp(0.0, 1e9) } else { 0.0 }
+}
+
+pub(crate) fn safe_duration_f32(t: f32) -> std::time::Duration {
+    if t.is_finite() {
+        std::time::Duration::from_secs_f32(t.clamp(0.0, 1e9))
+    } else {
+        std::time::Duration::ZERO
+    }
+}
+
 pub trait Pattern: Send {
     #[cfg(test)]
     fn state_witness(&self) -> String { String::new() }
@@ -292,6 +304,7 @@ pub trait Pattern: Send {
 
     /// Emit this tick's field for a `rows`×`cols` matrix at elapsed time `t` (seconds).
     fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
+        let t = safe_time_f32(t);
         let geom = LayerGeometry {
             bounds: Bounds::board(rows, cols),
             region: Vec::new(),
@@ -299,17 +312,18 @@ pub trait Pattern: Send {
         };
         static DUMMY_INPUT: OnceLock<MatrixInputSnapshot> = OnceLock::new();
         let input = DUMMY_INPUT.get_or_init(MatrixInputSnapshot::empty);
+        let safe_elapsed = safe_duration_f32(t);
         let ctx = FrameContext {
             session_epoch: 0,
             tick: 0,
-            elapsed: std::time::Duration::from_secs_f32(t.max(0.0)),
+            elapsed: safe_elapsed,
             dt: LOGICAL_TICK_DT,
             discontinuity: false,
             input,
         };
         self.advance(&ctx, &geom);
         let emit_ctx = EmitContext {
-            elapsed: std::time::Duration::from_secs_f32(t.max(0.0)),
+            elapsed: safe_elapsed,
         };
         self.emit(&emit_ctx, &geom)
     }
@@ -1312,7 +1326,8 @@ impl Pattern for Axis {
     }
 
     fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
-        self.field_at_time(rows, cols, Duration::from_secs_f32(t.max(0.0)))
+        let t = safe_time_f32(t);
+        self.field_at_time(rows, cols, safe_duration_f32(t))
     }
 
     fn field_at_time(&mut self, rows: u8, cols: u8, t: Duration) -> Field {
@@ -1434,7 +1449,8 @@ impl Pattern for Radial {
     }
 
     fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
-        self.field_at_time(rows, cols, Duration::from_secs_f32(t.max(0.0)))
+        let t = safe_time_f32(t);
+        self.field_at_time(rows, cols, safe_duration_f32(t))
     }
 
     fn field_at_time(&mut self, rows: u8, cols: u8, t: Duration) -> Field {
@@ -1651,6 +1667,7 @@ impl Pattern for Heat {
     }
 
     fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
+        let t = safe_time_f32(t);
         let (r, c) = (rows as usize, cols as usize);
         let n = r * c;
         let new_grid = self.dims != (rows, cols);
@@ -1974,6 +1991,7 @@ impl Pattern for Rain {
     }
 
     fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
+        let t = safe_time_f32(t);
         let (r, c) = (rows as usize, cols as usize);
         let n = r * c;
         if self.dims != (rows, cols) {
@@ -2502,6 +2520,7 @@ impl Pattern for Comet {
     }
 
     fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
+        let t = safe_time_f32(t);
         let geom = LayerGeometry {
             bounds: Bounds::board(rows, cols),
             region: Vec::new(),
@@ -2515,7 +2534,7 @@ impl Pattern for Comet {
         let input = if let Some(input) = input::render_input() {
             (*input).clone()
         } else {
-            self.field_input.poll_system_keys(Duration::from_secs_f32(t.max(0.0)));
+            self.field_input.poll_system_keys(safe_duration_f32(t));
             let _ = self.field_input.publish_tick();
             let (input, generation) = self.field_input.snapshot_for_matrix(
                 self.field_input_generation, default_control_to_matrix,
@@ -2534,14 +2553,14 @@ impl Pattern for Comet {
         let ctx = FrameContext {
             session_epoch: 0,
             tick: 0,
-            elapsed: Duration::from_secs_f32(t.max(0.0)),
-            dt: Duration::from_secs_f32(dt),
+            elapsed: safe_duration_f32(t),
+            dt: safe_duration_f32(dt),
             discontinuity: false,
             input: &input,
         };
         self.advance(&ctx, &geom);
         let emit_ctx = EmitContext {
-            elapsed: Duration::from_secs_f32(t.max(0.0)),
+            elapsed: safe_duration_f32(t),
         };
         self.emit(&emit_ctx, &geom)
     }
@@ -2643,6 +2662,7 @@ impl Pattern for Sparkle {
     }
 
     fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
+        let t = safe_time_f32(t);
         let (r, c) = (rows as usize, cols as usize);
         let n = r * c;
         if self.dims != (rows, cols) {
@@ -2764,6 +2784,7 @@ impl Pattern for Ignite {
     }
 
     fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
+        let t = safe_time_f32(t);
         let (r, c) = (rows as usize, cols as usize);
         let n = r * c;
         if self.dims != (rows, cols) {
@@ -2947,6 +2968,7 @@ impl Pattern for Ring {
     }
 
     fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
+        let t = safe_time_f32(t);
         let (r, c) = (rows as usize, cols as usize);
         let n = r * c;
         if self.dims != (rows, cols) {
@@ -3135,7 +3157,8 @@ impl Pattern for Flow {
     }
 
     fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
-        self.field_at_time(rows, cols, Duration::from_secs_f32(t.max(0.0)))
+        let t = safe_time_f32(t);
+        self.field_at_time(rows, cols, safe_duration_f32(t))
     }
 
     fn field_at_time(&mut self, rows: u8, cols: u8, t: Duration) -> Field {
@@ -3257,6 +3280,7 @@ impl Pattern for Thermal {
     }
 
     fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
+        let t = safe_time_f32(t);
         let (r, c) = (rows as usize, cols as usize);
         let n = r * c;
         if self.dims != (rows, cols) {
@@ -3580,6 +3604,7 @@ impl Pattern for Meter {
     }
 
     fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
+        let t = safe_time_f32(t);
         let (r, c) = (rows as usize, cols as usize);
         let n = r * c;
         if n == 0 {
@@ -4066,6 +4091,7 @@ impl Pattern for Screen {
     }
 
     fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
+        let t = safe_time_f32(t);
         let n = rows as usize * cols as usize;
         if self.dims != (rows, cols) {
             self.prev = vec![[0.0; 3]; n];
@@ -4207,6 +4233,7 @@ impl Pattern for Vitals {
     }
 
     fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
+        let t = safe_time_f32(t);
         let n = rows as usize * cols as usize;
         // No published snapshot yet → idle dark: a live readout with no source is honestly BLACK. (Unlike
         // the audio meter, which idles at its spectrum's LOW colour — that's a Scalar field; vitals is a
@@ -5054,7 +5081,7 @@ impl Compositor {
     }
 
     pub fn render(&mut self, rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
-        self.render_at_time(rows, cols, std::time::Duration::from_secs_f32(t.max(0.0)))
+        self.render_at_time(rows, cols, safe_duration_f32(t))
     }
 
     pub fn render_legacy(&mut self, rows: u8, cols: u8, t: f32) -> Vec<Rgb> {
@@ -5070,7 +5097,7 @@ impl Compositor {
             let bbox = Bounds::from_region(&layer.region, rows, cols);
             layer.pattern.set_bounds(bbox);
             layer.pattern.set_visible_region(&layer.region, rows, cols);
-            let time = Duration::from_secs_f32(t.max(0.0));
+            let time = safe_duration_f32(t);
             let field = layer.pattern.field_at_time(rows, cols, time);
             if field.len() != n {
                 continue; // a misbehaving pattern can't corrupt the stack
@@ -5105,7 +5132,7 @@ fn render_palette_addressing(
     render_palette_addressing_time(
         field,
         spectrum,
-        std::time::Duration::from_secs_f32(t.max(0.0)),
+        safe_duration_f32(t),
         addressing,
         bounds,
         cols,
