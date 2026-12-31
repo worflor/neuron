@@ -339,7 +339,11 @@ impl Engine {
 
     /// Add a rule to a named `HyperShift` layer (builder-style). The layer is created on first use.
     pub fn with_layer_rule(mut self, layer: impl Into<String>, rule: Rule) -> Self {
-        self.layers.entry(layer.into()).or_default().push(rule);
+        let layer = layer.into();
+        self.layers.entry(layer.clone()).or_default().push(Rule {
+            layer: Some(layer),
+            ..rule
+        });
         self
     }
 
