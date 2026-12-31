@@ -28,4 +28,5 @@ pub mod census;
 pub mod compat;
 pub mod compat_bus;
 pub mod harness;
+pub mod interleave;
 pub mod tape;
