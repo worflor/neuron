@@ -463,6 +463,8 @@ pub const APP_PREF_KINDS: &[(&str, &str)] = &[
     ("host_openrgb_client_addr", "string"),
     ("haptics_profile", "int"),
     ("haptics_intensity", "float"),
+    ("host_haptic_disabled_devices", "list"),
+    ("host_haptic_device_gains", "table"),
     ("lighting", "table"),
 ];
 
@@ -523,6 +525,9 @@ pub fn parse_pref_value(key: &str, raw: &str) -> Result<toml::Value, String> {
     }
     if PREF_MANAGED_ELSEWHERE.contains(&key) {
         return Err(format!("'{key}' is managed by `neuron light`"));
+    }
+    if key == "host_haptic_device_gains" {
+        return Err(format!("'{key}' is managed in the app (LIGHTING -> VISITORS)"));
     }
     let kind = pref_kind(key)?;
     let raw = raw.trim();
