@@ -381,3 +381,145 @@ proptest! {
         let _ = import_mapping_log(&log_text);
     }
 }
+
+/// Executable Hardware Safety Contracts across public entry points:
+/// 1. Emergency write pause blocks prohibited hardware writes while allowing read-only getters.
+/// 2. Failed custody release on an unknown dialect fails closed and puts zero bytes on the wire.
+/// 3. Hostile external input (Synapse3 zip / mapping log) cannot bypass WorkplacePolicy.
+/// 4. Every accepted synthetic key-down has a safe release path via `drain_transition()`.
+#[test]
+fn executable_safety_contracts_across_public_entry_points() {
+    use neuron::ambient_workplace::{set_session_workplace_policy, VidPolicy, WorkplacePolicy};
+    use neuron::device::Device;
+    use neuron::intercept::{Interceptor, KeyOut, Remap};
+    use neuron::registry::Registry;
+    use neuron::safety::{self, WriteClass};
+    use neuron::transport::Transport;
+
+    struct SilentSyncTransport;
+    impl Transport for SilentSyncTransport {
+        fn set_feature(&self, _buf: &[u8]) -> anyhow::Result<()> { Ok(()) }
+        fn get_feature(&self, _buf: &mut [u8]) -> anyhow::Result<usize> { Ok(0) }
+        fn is_synchronous(&self) -> bool { true }
+    }
+
+    let reg = Registry::load().expect("load registry");
+    let razer_def = reg
+        .find_by_pid(0x1532, 0x0221)
+        .expect("0x0221 razer def")
+        .clone();
+    let dev = Device::with_transport(razer_def.clone(), 0x0221, Box::new(SilentSyncTransport));
+
+    // Contract 1: Emergency pause blocks setters (id < 0x80) and release_custody, allows getters.
+    let prev_paused = safety::writes_paused();
+    safety::set_writes_paused(true);
+    assert!(dev.exec_dynamic(0x00, 0x04, 0x02, &[0x00, 0x00]).is_err());
+    assert!(dev.release_custody().is_err());
+    let getter = dev.exec_dynamic(0x00, 0x81, 0x02, &[]);
+    assert!(
+        getter.is_ok() || !getter.as_ref().unwrap_err().to_string().contains("paused"),
+        "getter must not be rejected by writes_paused: {getter:?}"
+    );
+    safety::set_writes_paused(prev_paused);
+
+    // Contract 2: Unknown dialect fails closed on custody release (zero bytes emitted).
+    let mut bad_def = razer_def;
+    bad_def.dialect = "nonexistent-dialect".into();
+    let bad_dev = Device::with_transport(bad_def, 0x0221, Box::new(SilentSyncTransport));
+    assert!(bad_dev.release_custody().is_err());
+
+    // Contract 3: Workplace policy survives hostile external archive parsing intact.
+    let mut strict = WorkplacePolicy::enterprise_restricted();
+    strict.allow_lighting = false;
+    strict.vid_policy = VidPolicy::AllowList(vec![0x1532]);
+    set_session_workplace_policy(strict);
+    let _ = import_synapse3(b"PK\x03\x04hostile-payload");
+    assert!(safety::gate_write(WriteClass::HardwareConfig, Some(0x1532)).is_err());
+    assert!(safety::gate_write(WriteClass::Lighting, Some(0x1532)).is_err());
+    assert!(safety::gate_write(WriteClass::Lighting, Some(0x046D)).is_err());
+    assert!(safety::gate_write(WriteClass::BlackoutOrRelease, Some(0x1532)).is_ok());
+    set_session_workplace_policy(WorkplacePolicy::default());
+
+    // Contract 4: Every accepted key-down has a deterministic release path on stand-down.
+    let mut ic = Interceptor::new();
+    let naga = CanonicalPid::of(0x00A8);
+    ic.set_remaps([
+        Remap { pid: naga, from: 0x0D, to: KeyOut::Scancode(0x22) },
+        Remap { pid: naga, from: 0x02, to: KeyOut::Swallow },
+    ]);
+    ic.observe(0x02, naga, 1);
+    assert!(ic.on_edge(0x0D, true).is_some());
+    assert!(ic.on_edge(0x02, true).is_some());
+    // Reconfigure while held: both pressed keys must still release cleanly with their press-time decision,
+    // and a second release edge must return None (never double-release).
+    ic.set_remaps(std::iter::empty());
+    assert!(ic.on_edge(0x0D, false).is_some(), "0x0D must release cleanly after remap clear");
+    assert!(ic.on_edge(0x02, false).is_some(), "0x02 must release cleanly after remap clear");
+    assert!(ic.on_edge(0x0D, false).is_none());
+    assert!(ic.on_edge(0x02, false).is_none());
+}
+
+/// Compositional multi-fault + accelerated lifecycle endurance harness (500 cycles):
+/// Repeatedly cycles Engine layers, Interceptor remaps/stand-down, and atomic_write persistence
+/// (including mid-cycle filesystem obstruction recovery), asserting zero leaked `.tmp` files,
+/// zero stuck keys, and intact config recovery.
+#[test]
+fn accelerated_lifecycle_endurance_and_fault_recovery_500_cycles() {
+    use neuron::intercept::{Interceptor, KeyOut, Remap};
+    use neuron::salvage::atomic_write;
+
+    let dir = std::env::temp_dir().join(format!("neuron_endurance_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create endurance dir");
+    let cfg_path = dir.join("state.toml");
+    let blocked_path = dir.join("obstructed.toml");
+    std::fs::create_dir_all(&blocked_path).expect("obstruct target with directory");
+
+    let naga = CanonicalPid::of(0x00A8);
+    let mut ic = Interceptor::new();
+    let mut engine = Engine::from_rules(vec![
+        Rule::new(
+            Trigger::Input { page: 0x09, usage: 1, pid: Some(naga) },
+            Action::Key { key: "a".into() },
+        ),
+        Rule::on_layer(
+            "hypershift",
+            Trigger::Input { page: 0x09, usage: 1, pid: Some(naga) },
+            Action::Key { key: "b".into() },
+        ),
+    ]);
+
+    for cycle in 0u64..500 {
+        // 1. Cycle Engine layer holds + releases
+        engine.hold("hypershift");
+        assert!(engine.resolve_top(&Trigger::Input { page: 0x09, usage: 1, pid: Some(naga) }).is_some());
+        engine.release_all();
+
+        // 2. Cycle Interceptor press + stand-down
+        ic.set_remaps([Remap { pid: naga, from: 0x0D, to: KeyOut::Scancode(0x22) }]);
+        ic.observe(0x0D, naga, cycle + 1);
+        assert!(ic.on_edge(0x0D, true).is_some());
+        assert!(ic.on_edge(0x0D, false).is_some());
+        assert!(ic.on_edge(0x0D, false).is_none());
+
+        // 3. Atomic persistence every 10th cycle + obstructed-path fault every 50th cycle
+        if cycle % 10 == 0 {
+            let payload = format!("cycle = {cycle}\n");
+            atomic_write(&cfg_path, payload.as_bytes()).expect("atomic_write must succeed");
+        }
+        if cycle % 50 == 0 {
+            // Obstructed path must fail cleanly without corrupting cfg_path or leaving temp files.
+            assert!(atomic_write(&blocked_path, b"blocked = true\n").is_err());
+        }
+    }
+
+    // Verify intact final persisted content & zero leaked `.tmp` files across all 500 cycles.
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "cycle = 490\n");
+    let leaked_tmps: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+        .collect();
+    assert!(leaked_tmps.is_empty(), "leaked temp files after 500 cycles: {leaked_tmps:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

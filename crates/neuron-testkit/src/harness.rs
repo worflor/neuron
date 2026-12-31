@@ -157,3 +157,75 @@ mod tests {
         assert!(!root_path.exists(), "isolated run root must be removed on drop");
     }
 }
+
+/// Deterministic fault-injecting [`neuron::transport::Transport`] wrapper for compositional
+/// failure-mode testing (mid-command disconnect, truncated read, corrupt echo, wire counting).
+pub struct FaultyTransport {
+    inner: Box<dyn neuron::transport::Transport>,
+    disconnected: std::sync::atomic::AtomicBool,
+    truncate_reads: std::sync::atomic::AtomicBool,
+    corrupt_echo: std::sync::atomic::AtomicBool,
+    writes_seen: std::sync::atomic::AtomicUsize,
+}
+
+impl FaultyTransport {
+    #[must_use]
+    pub fn wrap(inner: Box<dyn neuron::transport::Transport>) -> Self {
+        Self {
+            inner,
+            disconnected: std::sync::atomic::AtomicBool::new(false),
+            truncate_reads: std::sync::atomic::AtomicBool::new(false),
+            corrupt_echo: std::sync::atomic::AtomicBool::new(false),
+            writes_seen: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    pub fn set_disconnected(&self, v: bool) {
+        self.disconnected.store(v, Ordering::Release);
+    }
+
+    pub fn set_truncate_reads(&self, v: bool) {
+        self.truncate_reads.store(v, Ordering::Release);
+    }
+
+    pub fn set_corrupt_echo(&self, v: bool) {
+        self.corrupt_echo.store(v, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn writes_seen(&self) -> usize {
+        self.writes_seen.load(Ordering::Acquire)
+    }
+}
+
+impl neuron::transport::Transport for FaultyTransport {
+    fn set_feature(&self, buf: &[u8]) -> Result<()> {
+        self.writes_seen.fetch_add(1, Ordering::AcqRel);
+        if self.disconnected.load(Ordering::Acquire) {
+            anyhow::bail!("injected ENODEV: device disconnected mid-command");
+        }
+        self.inner.set_feature(buf)
+    }
+
+    fn get_feature(&self, buf: &mut [u8]) -> Result<usize> {
+        if self.disconnected.load(Ordering::Acquire) {
+            anyhow::bail!("injected ENODEV: device disconnected mid-read");
+        }
+        let n = self.inner.get_feature(buf)?;
+        if self.truncate_reads.load(Ordering::Acquire) {
+            return Ok(n.min(4));
+        }
+        if self.corrupt_echo.load(Ordering::Acquire) && n > 8 {
+            buf[8] ^= 0xFF;
+        }
+        Ok(n)
+    }
+
+    fn is_synchronous(&self) -> bool {
+        self.inner.is_synchronous()
+    }
+
+    fn wire_lock(&self) -> Option<Arc<neuron::transport::WireLock>> {
+        self.inner.wire_lock()
+    }
+}

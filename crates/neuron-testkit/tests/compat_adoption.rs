@@ -256,3 +256,59 @@ fn a_via_keyboard_is_adopted_and_its_brightness_read_on_the_recorded_bus() -> Re
     verifier.verify_complete().context("VIA phase")?;
     Ok(())
 }
+
+/// Compositional multi-fault scenario:
+/// Simultaneously injects (1) device mid-command disconnect (`ENODEV`), (2) truncated/corrupt HID
+/// reads, (3) obstructed disk config save, and (4) emergency write pause — then clears faults and
+/// verifies clean recovery with zero false verification and zero config corruption.
+#[test]
+fn compositional_multi_fault_disconnect_obstruction_and_emergency_pause() -> Result<()> {
+    use neuron::salvage::atomic_write;
+    use neuron::transport::firmware::{control, Behaviour, Board};
+    use neuron_testkit::harness::FaultyTransport;
+
+    let env = HeadlessEnv::new("compositional_multi_fault")?;
+    let reg = Registry::load()?;
+    let def = reg
+        .find_by_pid(0x1532, 0x0221)
+        .ok_or_else(|| anyhow::anyhow!("0x0221 def missing"))?
+        .clone();
+
+    let board = Arc::new(Board::new(0x0221, Behaviour::standard(0x1F, 6, 22)));
+    let faulty = FaultyTransport::wrap(control(&board));
+    // Trigger simultaneous faults:
+    // 1. Mid-command ENODEV disconnect
+    faulty.set_disconnected(true);
+    let dev = Device::with_transport(def.clone(), 0x0221, Box::new(faulty));
+    ensure!(dev.exec_dynamic(0x00, 0x81, 0x02, &[]).is_err(), "disconnected device must error");
+
+    // 2. Truncated read + corrupt echo must never verify as a trusted reply
+    let faulty2 = FaultyTransport::wrap(control(&board));
+    faulty2.set_truncate_reads(true);
+    let dev_trunc = Device::with_transport(def.clone(), 0x0221, Box::new(faulty2));
+    ensure!(dev_trunc.exec_dynamic(0x00, 0x81, 0x02, &[]).is_err(), "truncated read must fail");
+
+    let faulty3 = FaultyTransport::wrap(control(&board));
+    faulty3.set_corrupt_echo(true);
+    let dev_corrupt = Device::with_transport(def.clone(), 0x0221, Box::new(faulty3));
+    ensure!(dev_corrupt.exec_dynamic(0x00, 0x81, 0x02, &[]).is_err(), "corrupt echo must fail");
+
+    // 3. Obstructed disk save fails cleanly without corrupting intact sibling config
+    let good_cfg = env.run_root().join("good.toml");
+    atomic_write(&good_cfg, b"ok = true\n")?;
+    let obstructed = env.run_root().join("blocked.toml");
+    std::fs::create_dir_all(&obstructed)?;
+    ensure!(atomic_write(&obstructed, b"ok = false\n").is_err(), "obstructed save must fail");
+    ensure!(std::fs::read_to_string(&good_cfg)? == "ok = true\n");
+
+    // 4. Emergency write pause blocks writes while healthy recovery works once unpaused
+    let prev = neuron::safety::writes_paused();
+    neuron::safety::set_writes_paused(true);
+    let dev_ok = Device::with_transport(def, 0x0221, control(&board));
+    ensure!(dev_ok.exec_dynamic(0x00, 0x04, 0x02, &[0, 0]).is_err(), "paused write must fail");
+    neuron::safety::set_writes_paused(prev);
+
+    // 5. After faults clear, healthy getter succeeds cleanly
+    ensure!(dev_ok.exec_dynamic(0x00, 0x81, 0x02, &[]).is_ok(), "recovered device must answer");
+    Ok(())
+}

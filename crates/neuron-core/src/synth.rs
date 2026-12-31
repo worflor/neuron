@@ -1279,6 +1279,9 @@ pub fn hand_edited(text: &str) -> Option<bool> {
 /// Write `text` to `file` through a temporary sibling, so a crash never leaves a half file that
 /// the registry skips and adoption refuses to replace.
 fn write_atomic(file: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     crate::salvage::atomic_write(file, text.as_bytes())
 }
 
