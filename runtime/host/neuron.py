@@ -67,6 +67,14 @@ def _gated():
     """Should an effectful helper SUPPRESS its action right now? True when input is disarmed (SAFE
     mode) OR this fire is a MOCK fire (a GUI 'test' run — see _set_mock). ask()/notify() never consult
     this: a mock fire raises the macro's REAL beacon, it just performs none of its real-world actions."""
+    cancel_event = getattr(_tls, "cancel_event", None)
+    if cancel_event is not None and cancel_event.is_set():
+        raise _MacroCancelled()
+    return _authority_gated()
+
+
+def _authority_gated():
+    """The process/fire authority gate, independent of replacement cancellation."""
     return (
         (not _armed)
         or getattr(_tls, "mock", False)
@@ -82,6 +90,25 @@ class _Undone(str):
 
     def __bool__(self):
         return False
+
+
+class _MacroCancelled(BaseException):
+    """Internal signal: a newer press replaced this macro fire."""
+
+
+def _key_hold_track(name, down):
+    held = getattr(_tls, "held_keys", None)
+    if held is None:
+        held = []
+        _tls.held_keys = held
+    name = str(name)
+    if down:
+        held.append(name)
+    else:
+        for i in range(len(held) - 1, -1, -1):
+            if held[i] == name:
+                del held[i]
+                break
 
 
 def _undone(reason):
@@ -473,9 +500,9 @@ def _act(verb, arg=None, timeout=5.0, gated=True):
     return "ok" if ok else "[failed]"
 
 
-def _effect(verb, arg=None, timeout=5.0, gated=True, done=None):
+def _effect(verb, arg=None, timeout=5.0, gated=True, done=None, cancelable=True):
     """Run an effect verb: `done` (or the host's confirmation) on success, else a falsy `_Undone`."""
-    ok, msg = _act_outcome(verb, arg, timeout, gated)
+    ok, msg = _act_outcome(verb, arg, timeout, gated, cancelable)
     if not ok:
         return _undone(msg)
     if done is not None:
@@ -483,12 +510,12 @@ def _effect(verb, arg=None, timeout=5.0, gated=True, done=None):
     return msg or "ok"
 
 
-def _act_outcome(verb, arg=None, timeout=5.0, gated=True):
+def _act_outcome(verb, arg=None, timeout=5.0, gated=True, cancelable=True):
     """Send a device verb to the host and block (briefly) for `(ok, message)`. Effectful verbs are
     arm-gated (gated=True); read-back verbs pass gated=False — reading state has no side effect."""
     if _host_send is None:
         return False, "[no host]"
-    if gated and _gated():
+    if gated and (_gated() if cancelable else _authority_gated()):
         return False, "[disarmed]"
     ev = threading.Event()
     with _act_lock:
@@ -844,7 +871,10 @@ def key(name):
 
 def key_down(name):
     if _BOUND:
-        return _effect("key_down", str(name), done=True)
+        result = _effect("key_down", str(name), done=True)
+        if result is True:
+            _key_hold_track(name, True)
+        return result
     if not _IS_WIN:
         return _undone("[unsupported]")
     vk = _vk(name)
@@ -853,20 +883,30 @@ def key_down(name):
     if _gated():
         return _undone("[disarmed]")
     _send_keys([_mk_key(vk, False)])
+    _key_hold_track(name, True)
     return True
 
 
 def key_up(name):
     if _BOUND:
-        return _effect("key_up", str(name), done=True)
+        result = _effect("key_up", str(name), done=True, cancelable=False)
+        if result is True:
+            _key_hold_track(name, False)
+        return result
     if not _IS_WIN:
         return _undone("[unsupported]")
     vk = _vk(name)
     if vk is None:
         return _undone("[unknown key %r]" % name)
-    if _gated():
+    if (
+        (not _armed)
+        or getattr(_tls, "mock", False)
+        or not getattr(_tls, "authorized", False)
+        or getattr(_tls, "arm_generation", -1) != _arm_generation
+    ):
         return _undone("[disarmed]")
     _send_keys([_mk_key(vk, True)])
+    _key_hold_track(name, False)
     return True
 
 
@@ -1135,5 +1175,8 @@ def focus(title):
 
 
 def sleep(ms):
-    """Sleep for `ms` milliseconds."""
-    time.sleep(ms / 1000.0)
+    """Sleep for `ms` milliseconds. A newer fire interrupts this Neuron sleep."""
+    cancel_event = getattr(_tls, "cancel_event", None)
+    if cancel_event is not None and cancel_event.wait(max(0.0, float(ms)) / 1000.0):
+        raise _MacroCancelled()
+    time.sleep(max(0.0, float(ms)) / 1000.0)
