@@ -919,7 +919,7 @@ mod tests {
                 let chunks: Vec<&[u8]> = bytes.chunks(step).collect();
                 for (i, part) in chunks.iter().enumerate() {
                     let fin = i + 1 == chunks.len();
-                    let opcode = if i == 0 { 0x1 } else { 0x0 };
+                    let opcode = u8::from(i == 0);
                     wire.extend_from_slice(&server_frame(fin, opcode, part));
                     if interleave_ping && !fin {
                         wire.extend_from_slice(&server_frame(true, 0x9, b"hb"));

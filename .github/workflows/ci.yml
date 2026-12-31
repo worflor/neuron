@@ -169,7 +169,7 @@ jobs:
       - name: Linux GUI build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libfontconfig1-dev libasound2-dev libudev-dev xvfb
+          sudo apt-get install -y libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libfontconfig1-dev libasound2-dev libudev-dev libxkbcommon-x11-0 xvfb
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3, pinned to the same commit as release.yml
         with:
           cache-on-failure: true

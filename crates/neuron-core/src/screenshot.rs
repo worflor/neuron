@@ -67,7 +67,7 @@ fn capture_resolved(target: CaptureTarget, window_rect: Option<Rect>, path: Opti
     if !crate::action::input_armed() { return "screenshot [disarmed]".into(); }
     if !clipboard && path.is_none() { return "screenshot: choose the clipboard or a PNG path".into(); }
     #[cfg(not(windows))]
-    { let _ = (target, window_rect, path, clipboard); return "screenshot: capture is unsupported on this platform".into(); }
+    { let _ = (target, window_rect, path, clipboard); "screenshot: capture is unsupported on this platform".into() }
     #[cfg(windows)]
     {
         let rect = match target {

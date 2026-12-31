@@ -536,10 +536,10 @@ mod properties {
         /// Schur convex blend of any two strictly stable pole pairs remains strictly stable.
         #[test]
         fn schur_blend_preserves_strict_stability(
-            r1_mag in 0.05f64..0.90, r1_ang in -3.14f64..3.14,
-            r2_mag in 0.05f64..0.90, r2_ang in -3.14f64..3.14,
-            r3_mag in 0.05f64..0.90, r3_ang in -3.14f64..3.14,
-            r4_mag in 0.05f64..0.90, r4_ang in -3.14f64..3.14,
+            r1_mag in 0.05f64..0.90, r1_ang in -std::f64::consts::PI..std::f64::consts::PI,
+            r2_mag in 0.05f64..0.90, r2_ang in -std::f64::consts::PI..std::f64::consts::PI,
+            r3_mag in 0.05f64..0.90, r3_ang in -std::f64::consts::PI..std::f64::consts::PI,
+            r4_mag in 0.05f64..0.90, r4_ang in -std::f64::consts::PI..std::f64::consts::PI,
             blend_t in 0.0f64..=1.0,
         ) {
             let r1 = Complex64::from_polar(r1_mag, r1_ang);

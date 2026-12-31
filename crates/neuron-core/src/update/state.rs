@@ -242,6 +242,7 @@ pub(super) fn try_lock_file(path: &Path) -> io::Result<std::fs::File> {
         use std::os::windows::fs::OpenOptionsExt;
         options.share_mode(0);
     }
+    #[allow(clippy::map_identity)]
     let file = options.open(path).map_err(|e| {
         #[cfg(windows)]
         if e.raw_os_error() == Some(32) {

@@ -141,23 +141,6 @@ pub fn hid_device_info(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn headless_env_isolates_run_root_and_cleans_up_on_drop() {
-        let root_path = {
-            let env = HeadlessEnv::new("harness_check").expect("HeadlessEnv::new");
-            let p = env.run_root().to_path_buf();
-            assert!(p.is_dir(), "isolated run root must exist while env is live");
-            assert_eq!(neuron::runroot::run_root(), p);
-            p
-        };
-        assert!(!root_path.exists(), "isolated run root must be removed on drop");
-    }
-}
-
 /// Deterministic fault-injecting [`neuron::transport::Transport`] wrapper for compositional
 /// failure-mode testing (mid-command disconnect, truncated read, corrupt echo, wire counting).
 pub struct FaultyTransport {
@@ -227,5 +210,22 @@ impl neuron::transport::Transport for FaultyTransport {
 
     fn wire_lock(&self) -> Option<Arc<neuron::transport::WireLock>> {
         self.inner.wire_lock()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headless_env_isolates_run_root_and_cleans_up_on_drop() {
+        let root_path = {
+            let env = HeadlessEnv::new("harness_check").expect("HeadlessEnv::new");
+            let p = env.run_root().to_path_buf();
+            assert!(p.is_dir(), "isolated run root must exist while env is live");
+            assert_eq!(neuron::runroot::run_root(), p);
+            p
+        };
+        assert!(!root_path.exists(), "isolated run root must be removed on drop");
     }
 }

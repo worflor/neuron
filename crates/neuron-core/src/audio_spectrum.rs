@@ -1450,4 +1450,30 @@ mod tests {
         assert!(s2.tone.is_finite());
     }
 
+
+    #[test]
+    fn decimate_into_is_chunk_boundary_invariant() {
+        let pcm: Vec<f32> = (0..1200).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let mut whole_carry = Vec::new();
+        let mut whole_out = Vec::new();
+        decimate_into(&mut whole_carry, &pcm, 3, &mut whole_out);
+
+        // Split the exact same PCM stream at irregular prime chunk boundaries.
+        let mut split_carry = Vec::new();
+        let mut split_out = Vec::new();
+        let mut pos = 0;
+        let sizes = [1usize, 2, 5, 7, 13, 29, 64, 101];
+        let mut k = 0;
+        while pos < pcm.len() {
+            let step = sizes[k % sizes.len()].min(pcm.len() - pos);
+            decimate_into(&mut split_carry, &pcm[pos..pos + step], 3, &mut split_out);
+            pos += step;
+            k += 1;
+        }
+        assert_eq!(whole_out.len(), split_out.len());
+        for (a, b) in whole_out.iter().zip(split_out.iter()) {
+            assert!((a - b).abs() < 1e-6, "chunk-split decimation mismatch: {a} vs {b}");
+        }
+        assert_eq!(whole_carry, split_carry);
+    }
 }

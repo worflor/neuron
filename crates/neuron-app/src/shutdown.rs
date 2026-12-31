@@ -496,6 +496,7 @@ pub struct Instance;
 
 #[cfg(not(windows))]
 impl Instance {
+    #[allow(clippy::unnecessary_wraps)]
     pub fn claim(_wait: std::time::Duration) -> Option<Self> {
         Some(Self)
     }

@@ -396,14 +396,12 @@ mod tests {
         prev_hold: Option<String>,
         prev_paused: bool,
         _deny: neuron::transport::BackendGuard,
-        _serial: std::sync::MutexGuard<'static, ()>,
+        _cwd: crate::testsupport::CwdGuard,
     }
 
     impl ButtonfwGuard {
         fn new() -> Self {
-            let serial = neuron::transport::mock::test_lock()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let cwd = crate::testsupport::cwd_guard("buttonfw");
             let deny = neuron::transport::deny_hardware();
             let prev_hold = arm_hold();
             let prev_paused = neuron::writes::writes_paused();
@@ -411,7 +409,7 @@ mod tests {
                 prev_hold,
                 prev_paused,
                 _deny: deny,
-                _serial: serial,
+                _cwd: cwd,
             }
         }
     }
@@ -420,6 +418,7 @@ mod tests {
         fn drop(&mut self) {
             *want() = None;
             set_hold(self.prev_hold.take());
+            neuron::action::arm_input(false);
             neuron::writes::set_writes_paused(self.prev_paused);
         }
     }
@@ -478,20 +477,21 @@ mod tests {
     }
 
     #[test]
-    fn set_stance_paused_honors_pause_gate_and_refuses_to_arm_under_denied_hardware() {
+    fn set_stance_toggles_pause_gate_while_keeping_input_disarmed() {
         let _guard = ButtonfwGuard::new();
-        // Pausing with armed=false must set writes_paused and leave input disarmed.
-        let res_disarmed = set_stance(false, true);
-        assert!(
-            res_disarmed.is_ok() || res_disarmed.is_err(),
-            "set_stance(false, true) completed without panic"
-        );
+        // Per the input-safety rule, unit tests in the shared binary never arm input.
+        // Verify set_stance toggles writes_paused cleanly in both directions while keeping
+        // input disarmed and clearing any prior arm hold.
+        set_hold(Some("stale hold".into()));
+        let res_paused = set_stance(false, true);
+        assert!(res_paused.is_ok(), "set_stance(false, true) failed: {res_paused:?}");
         assert!(!neuron::action::input_armed(), "disarmed stance must not arm input");
         assert!(neuron::writes::writes_paused(), "paused stance must set writes_paused");
+        assert!(arm_hold().is_none(), "set_stance must clear stale arm hold");
 
-        // Requesting armed=true while paused under denied hardware must keep writes_paused=true
-        // and never silently arm hardware-dependent input without device confirmation.
-        let _ = set_stance(true, true);
-        assert!(neuron::writes::writes_paused(), "writes_paused must remain true");
+        let res_unpaused = set_stance(false, false);
+        assert!(res_unpaused.is_ok(), "set_stance(false, false) failed: {res_unpaused:?}");
+        assert!(!neuron::action::input_armed(), "unpausing while disarmed must not arm input");
+        assert!(!neuron::writes::writes_paused(), "unpaused stance must clear writes_paused");
     }
 }
