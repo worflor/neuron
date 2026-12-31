@@ -283,6 +283,7 @@ pub enum DpiFlashOutcome {
 /// Overlay a temporary DPI flash cue onto local streams (or paint a one-shot flash + restore on
 /// lit devices holding a restorable managed static scene). Returns `true` when at least one local
 /// lit surface was targeted or queued.
+#[cfg(test)]
 pub fn flash_dpi_cue_local(
     pid: u16,
     unit: &str,
@@ -466,11 +467,11 @@ fn flash_static_targets(
 ) {
     let mut painted = Vec::new();
     {
-        let _io_lock = static_flash_io_lock()
+        let io_lock = static_flash_io_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(_mut_guard) = crate::hidwatch::begin_device_mutation() else {
-            drop(_io_lock);
+            drop(io_lock);
             if let Some(cb) = on_done {
                 cb(false);
             }
@@ -678,6 +679,7 @@ impl DeviceIo {
         Self(Mutex::new(DeviceIoState { closed: false, worker: None }))
     }
 
+    #[cfg(test)]
     fn enqueue(&self, job: DeviceJob) -> Result<(), String> {
         self.enqueue_keyed(None, job)
     }

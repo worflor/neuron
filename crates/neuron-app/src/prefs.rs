@@ -932,6 +932,7 @@ impl Prefs {
     /// Synchronously persist `self` to `app.toml` and publish it into the authoritative in-memory
     /// store. Interactive UI toggles should use the `set_*` helpers instead (which update in-memory
     /// state immediately and flush on `neuron-prefs-io`).
+    #[cfg(test)]
     pub fn save(&self) -> Result<(), String> {
         let gen = PREFS_GEN.load(Ordering::Acquire);
         let path = resolved_prefs_path();
@@ -1629,19 +1630,18 @@ pub fn host_haptic_device_enabled(id: &str) -> bool {
 
 /// Persist whether a haptic device participates in visitor vibration.
 pub fn set_host_haptic_device(id: &str, enabled: bool) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    if enabled {
-        p.host_haptic_disabled_devices.retain(|x| !x.eq_ignore_ascii_case(id));
-    } else if !p.host_haptic_disabled_devices.iter().any(|x| x.eq_ignore_ascii_case(id)) {
-        p.host_haptic_disabled_devices.push(id.to_string());
-    }
-    p.host_haptic_disabled_devices.sort();
-    p.host_haptic_disabled_devices.dedup();
-    match p.save() {
-        Ok(()) => "haptics permissions saved".into(),
-        Err(e) => format!("save failed: {e}"),
-    }
+    let id = id.to_string();
+    mutate_async(|p| {
+        let before = p.host_haptic_disabled_devices.clone();
+        if enabled {
+            p.host_haptic_disabled_devices.retain(|x| !x.eq_ignore_ascii_case(&id));
+        } else if !p.host_haptic_disabled_devices.iter().any(|x| x.eq_ignore_ascii_case(&id)) {
+            p.host_haptic_disabled_devices.push(id);
+        }
+        p.host_haptic_disabled_devices.sort();
+        p.host_haptic_disabled_devices.dedup();
+        (p.host_haptic_disabled_devices != before, "haptics permissions saved".into())
+    })
 }
 
 /// Snapshot of per-device haptic gains (`0.0..=1.0`, omitted = `1.0`).
@@ -1663,16 +1663,18 @@ pub fn host_haptic_device_gain(id: &str) -> f32 {
 /// Persist one device's haptic gain multiplier (`0.0..=1.0`).
 pub fn set_host_haptic_device_gain(id: &str, gain: f32) -> String {
     let clamped = if gain.is_finite() { gain.clamp(0.0, 1.0) } else { 1.0 };
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.host_haptic_device_gains.retain(|k, _| !k.eq_ignore_ascii_case(id));
-    if (clamped - 1.0).abs() > 0.001 {
-        p.host_haptic_device_gains.insert(id.to_string(), clamped);
-    }
-    match p.save() {
-        Ok(()) => format!("device haptics → {:.0}%", clamped * 100.0),
-        Err(e) => format!("save failed: {e}"),
-    }
+    let id = id.to_string();
+    mutate_async(|p| {
+        let before = p.host_haptic_device_gains.clone();
+        p.host_haptic_device_gains.retain(|k, _| !k.eq_ignore_ascii_case(&id));
+        if (clamped - 1.0).abs() > 0.001 {
+            p.host_haptic_device_gains.insert(id, clamped);
+        }
+        (
+            p.host_haptic_device_gains != before,
+            format!("device haptics → {:.0}%", clamped * 100.0),
+        )
+    })
 }
 
 // ── CHROMA (games) paint lane ──────────────────────────────────────────────

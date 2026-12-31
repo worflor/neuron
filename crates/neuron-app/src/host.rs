@@ -3261,12 +3261,8 @@ pub fn fetch_wyvrn_catalog() {
 }
 
 /// Fire a short, safe tactile test pulse across connected haptic sinks (respecting `writes_paused`
-/// and `NEURON_SENSA_WRITE` for Kraken V4 Pro only; Switch Pro HD Rumble runs directly).
-pub fn test_haptics_pulse() -> String {
-    test_haptics_pulse_for(None)
-}
-
-/// Like [`test_haptics_pulse`], optionally scoped to one device path.
+/// and `NEURON_SENSA_WRITE` for Kraken V4 Pro only; Switch Pro HD Rumble runs directly),
+/// optionally scoped to one device path.
 pub fn test_haptics_pulse_for(target: Option<&str>) -> String {
     if neuron::writes::writes_paused() {
         return "device writes are paused".into();

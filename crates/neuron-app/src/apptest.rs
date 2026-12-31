@@ -181,14 +181,21 @@ fn nav_pages_switch() {
 #[ignore = "run by gui_tests_in_fresh_processes"]
 fn safety_gate_toggles() {
     let _cwd = crate::testsupport::cwd_guard("apptest_safety_gate");
+    ensure_sta();
     let Some(app) = try_window() else { return };
     let _shared = glue::install(&app);
     let st = app.global::<State>();
     let before = st.get_writes_paused();
     st.invoke_toggle_writes_paused();
-    assert_ne!(st.get_writes_paused(), before, "gate must flip");
+    assert!(
+        pump_until(2000, || st.get_writes_paused() != before),
+        "gate must flip"
+    );
     st.invoke_toggle_writes_paused();
-    assert_eq!(st.get_writes_paused(), before, "gate must flip back");
+    assert!(
+        pump_until(2000, || st.get_writes_paused() == before),
+        "gate must flip back"
+    );
 }
 
 /// SAFE-MODE is the default: a freshly-installed GUI reports input DISARMED, mirroring neuron-core's
@@ -664,6 +671,7 @@ fn input_arm_single_callback_defaults_safe() {
 #[ignore = "run by gui_tests_in_fresh_processes"]
 fn perf_controls_honor_paused_gate() {
     let _cwd = crate::testsupport::cwd_guard("apptest_perf_paused");
+    ensure_sta();
     let Some(app) = try_window() else { return };
     let _shared = glue::install(&app);
     let st = app.global::<State>();
@@ -671,7 +679,7 @@ fn perf_controls_honor_paused_gate() {
     if !st.get_writes_paused() {
         st.invoke_toggle_writes_paused();
     }
-    assert!(st.get_writes_paused());
+    assert!(pump_until(2000, || st.get_writes_paused()));
     // every surfaced perf write should now refuse without touching a device.
     st.invoke_apply_dpi_stages("800/1600".into(), 0);
     assert!(st.get_perf_status().to_string().contains("paused"));
@@ -681,6 +689,7 @@ fn perf_controls_honor_paused_gate() {
     assert!(st.get_perf_status().to_string().contains("paused"));
     // un-pause to leave clean state.
     st.invoke_toggle_writes_paused();
+    let _ = pump_until(2000, || !st.get_writes_paused());
 }
 
 /// The Action palette carries the OUTPUT audio entries (out-gain / out-mute) so a binding / radial /
@@ -747,13 +756,14 @@ fn beacon_state_is_inert_and_defer_pref_persists() {
 #[ignore = "run by gui_tests_in_fresh_processes"]
 fn all_perf_controls_have_callbacks() {
     let _cwd = crate::testsupport::cwd_guard("apptest_perf_callbacks");
+    ensure_sta();
     let Some(app) = try_window() else { return };
     let _shared = glue::install(&app);
     let st = app.global::<State>();
     if !st.get_writes_paused() {
         st.invoke_toggle_writes_paused();
     }
-    assert!(st.get_writes_paused());
+    assert!(pump_until(2000, || st.get_writes_paused()));
     // every surfaced perf write refuses (paused) without a device.
     st.invoke_apply_dpi_stages("400/800/1600".into(), 1);
     assert!(st.get_perf_status().to_string().contains("paused"));
@@ -770,6 +780,7 @@ fn all_perf_controls_have_callbacks() {
     st.set_disable_alt_tab(false);
     st.invoke_apply_gaming_mode();
     st.invoke_toggle_writes_paused(); // un-pause
+    let _ = pump_until(2000, || !st.get_writes_paused());
 }
 
 /// Adding then removing an app-rule round-trips through the runtime + repopulates the model — and
@@ -1543,6 +1554,7 @@ fn a_received_share_opens_in_the_catalog() {
 #[ignore = "run by gui_tests_in_fresh_processes"]
 fn the_palette_shelf_and_tile_rename_draw() {
     let _cwd = crate::testsupport::cwd_guard("palette_shelf");
+    ensure_sta();
     std::env::set_var("SLINT_BACKEND", "winit-software");
     std::env::set_var("SLINT_SCALE_FACTOR", "1");
     let Some(app) = try_window() else { return };
@@ -1604,8 +1616,34 @@ fn the_palette_shelf_and_tile_rename_draw() {
     st.set_palette_noting(-1);
     // a palette action through the same callback the menu uses: move the imported one to the front
     st.invoke_palette_action(builtins as i32 + 1, "first".into());
-    pump(150);
-    assert_eq!(neuron::palettes::list()[0].name, "kept");
+    assert!(
+        pump_until(1500, || neuron::palettes::list().first().is_some_and(|p| p.name == "kept")),
+        "palette reorder must land"
+    );
+}
+
+/// Set up the STA apartment before any audio probe initializes MTA on this thread.
+fn ensure_sta() {
+    #[cfg(windows)]
+    // SAFETY: OleInitialize takes a null reserved pointer; on a thread already in an apartment it
+    // returns an error code and changes nothing.
+    unsafe {
+        windows_sys::Win32::System::Ole::OleInitialize(std::ptr::null_mut());
+    }
+}
+
+/// Run the event loop in short slices until `pred` holds or `timeout_ms` elapses.
+fn pump_until(timeout_ms: u64, pred: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        if pred() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        pump(15);
+    }
 }
 
 /// Run the event loop for `ms`, so work handed to a worker reports back and animations play.

@@ -1731,7 +1731,7 @@ mod tests {
 
     #[test]
     fn clear_ask_records_pending_clear_and_post_ask_resets_it() {
-        let pid = 0xDEAD_BEEF_42u64;
+        let pid = 0x00DE_ADBE_EF42_u64;
         clear_ask(pid);
         assert!(
             pending_clear_asks()
