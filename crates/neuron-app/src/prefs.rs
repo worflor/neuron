@@ -13,7 +13,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// The persisted lighting state for ONE device — the applied effect/layer stack plus the chosen stream
 /// fps. Saved per-device (keyed by pid) so a board resumes its own effect after a relaunch instead of
@@ -296,6 +297,13 @@ pub struct Prefs {
     /// Sensa wideband tactile intensity scale, `0.0..=1.0` (default `1.0`).
     #[serde(default = "default_haptics_intensity")]
     pub haptics_intensity: f32,
+    /// Haptic device paths disabled from visitor/game vibration (empty = all participate).
+    #[serde(default)]
+    pub host_haptic_disabled_devices: Vec<String>,
+    /// Per-device haptic gain multipliers (`0.0..=1.0`), keyed by device path.
+    /// Declared near `lighting` because TOML tables must follow flat scalars.
+    #[serde(default)]
+    pub host_haptic_device_gains: BTreeMap<String, f32>,
     /// LIGHTING — the persisted applied effect/layer stack + chosen fps, keyed by device pid (4-digit
     /// hex). Lets each lit board resume its effect across a relaunch. Empty by default; ONLY the
     /// lighting page writes it. Declared LAST: it serialises as `[lighting.<pid>]` sub-tables, and TOML
@@ -516,18 +524,275 @@ impl Default for Prefs {
             host_openrgb_client_addr: default_host_openrgb_client_addr(),
             haptics_profile: 0,
             haptics_intensity: default_haptics_intensity(),
+            host_haptic_disabled_devices: Vec::new(),
+            host_haptic_device_gains: BTreeMap::new(),
             lighting: BTreeMap::new(),
         }
     }
 }
 
-// Cached prefs for the hot read path (the notif engine reads these every animation tick). Invalidated
-// by `save()`; see `Prefs::load_cached`.
+// Serializes on-disk `app.toml` writes (both async background flushes and explicit `Prefs::save`).
 static PREFS_TRANSACTION: Mutex<()> = Mutex::new(());
 static LIGHTING_SNAPSHOT: OnceLock<Mutex<std::collections::BTreeMap<String, DeviceLight>>> = OnceLock::new();
-
-static PREFS_CACHE: OnceLock<Mutex<(PathBuf, u64, Arc<Prefs>)>> = OnceLock::new();
 static PREFS_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+static TEST_PERSIST_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TEST_PERSIST_WRITES: AtomicU64 = AtomicU64::new(0);
+
+struct PendingPersist {
+    path: PathBuf,
+    gen: u64,
+    rev: u64,
+    snapshot: Arc<Prefs>,
+}
+
+struct PrefsStore {
+    path: PathBuf,
+    gen: u64,
+    loaded: bool,
+    on_disk: bool,
+    current: Arc<Prefs>,
+    desired_rev: u64,
+    persisted_rev: u64,
+    pending: Option<PendingPersist>,
+    last_error: Option<String>,
+    worker_started: bool,
+}
+
+impl PrefsStore {
+    fn empty() -> Self {
+        Self {
+            path: PathBuf::new(),
+            gen: u64::MAX,
+            loaded: false,
+            on_disk: false,
+            current: Arc::new(Prefs::default()),
+            desired_rev: 0,
+            persisted_rev: 0,
+            pending: None,
+            last_error: None,
+            worker_started: false,
+        }
+    }
+}
+
+static PREFS_STORE: OnceLock<Mutex<PrefsStore>> = OnceLock::new();
+static PREFS_PERSIST_CV: OnceLock<Condvar> = OnceLock::new();
+
+fn prefs_store() -> &'static Mutex<PrefsStore> {
+    PREFS_STORE.get_or_init(|| Mutex::new(PrefsStore::empty()))
+}
+
+fn prefs_cv() -> &'static Condvar {
+    PREFS_PERSIST_CV.get_or_init(Condvar::new)
+}
+
+fn update_lighting_snapshot(lighting: &BTreeMap<String, DeviceLight>) {
+    *LIGHTING_SNAPSHOT
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = lighting.clone();
+}
+
+fn resolved_prefs_path() -> PathBuf {
+    let p = Prefs::path();
+    if p.is_absolute() {
+        p
+    } else {
+        std::env::current_dir().map_or_else(|_| p.clone(), |cwd| cwd.join(&p))
+    }
+}
+
+fn ensure_store_loaded() -> Arc<Prefs> {
+    let path = resolved_prefs_path();
+    let gen = PREFS_GEN.load(Ordering::Acquire);
+    {
+        let store = prefs_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if store.loaded && store.path == path && store.gen == gen {
+            return Arc::clone(&store.current);
+        }
+    }
+    // Load from disk completely outside `PREFS_STORE` so concurrent cached readers never stall.
+    let loaded = Arc::new(Prefs::load());
+    let mut store = prefs_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if PREFS_GEN.load(Ordering::Acquire) == gen && resolved_prefs_path() == path {
+        if !store.loaded || store.path != path || store.gen != gen {
+            store.path = path;
+            store.gen = gen;
+            store.loaded = true;
+            store.on_disk = store.path.exists();
+            store.current = Arc::clone(&loaded);
+            store.desired_rev = 0;
+            store.persisted_rev = 0;
+            store.pending = None;
+            store.last_error = None;
+            update_lighting_snapshot(&loaded.lighting);
+        }
+        return Arc::clone(&store.current);
+    }
+    loaded
+}
+
+fn persist_snapshot_to_disk(path: &std::path::Path, gen: u64, snapshot: &Prefs) -> Result<bool, String> {
+    #[cfg(test)]
+    {
+        let delay = TEST_PERSIST_DELAY_MS.load(Ordering::Acquire);
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        TEST_PERSIST_WRITES.fetch_add(1, Ordering::AcqRel);
+    }
+    let _tx = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if PREFS_GEN.load(Ordering::Acquire) != gen {
+        return Ok(false);
+    }
+    let body = toml::to_string_pretty(snapshot).map_err(|e| e.to_string())?;
+    neuron::salvage::atomic_write(path, body.as_bytes())
+        .map(|()| true)
+        .map_err(|e| e.to_string())
+}
+
+fn prefs_persist_worker_loop() {
+    let store_lock = prefs_store();
+    let cv = prefs_cv();
+    loop {
+        let job = {
+            let mut store = store_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            while store.pending.is_none() {
+                store = cv.wait(store).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            store.pending.take()
+        };
+        let Some(job) = job else { continue };
+        let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            persist_snapshot_to_disk(&job.path, job.gen, &job.snapshot)
+        })) {
+            Ok(inner) => inner,
+            Err(_) => Err("background preferences writer panicked".into()),
+        };
+        let mut store = store_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if store.path == job.path
+            && store.gen == job.gen
+            && PREFS_GEN.load(Ordering::Acquire) == job.gen
+        {
+            match res {
+                Ok(true) => {
+                    if job.rev > store.persisted_rev {
+                        store.persisted_rev = job.rev;
+                    }
+                    store.on_disk = true;
+                    store.last_error = None;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    if job.rev > store.persisted_rev {
+                        store.persisted_rev = job.rev;
+                    }
+                    eprintln!("neuron: app.toml background save failed: {e}");
+                    store.last_error = Some(e);
+                }
+            }
+        }
+        cv.notify_all();
+    }
+}
+
+/// Authoritative in-memory mutation + coalesced background persistence.
+///
+/// Updates the live in-memory `Prefs` snapshot immediately under a brief non-I/O lock, bumps the
+/// monotonic desired revision, and wakes the `neuron-prefs-io` background worker to durably write
+/// the latest snapshot via `atomic_write` (`sync_all`). Never blocks the caller on disk I/O.
+fn mutate_async<R>(mutator: impl FnOnce(&mut Prefs) -> (bool, R)) -> R {
+    let _ = ensure_store_loaded();
+    let mut should_spawn = false;
+    let out = {
+        let mut store = prefs_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            let path = resolved_prefs_path();
+            let gen = PREFS_GEN.load(Ordering::Acquire);
+            if store.loaded && store.path == path && store.gen == gen {
+                break;
+            }
+            drop(store);
+            let _ = ensure_store_loaded();
+            store = prefs_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        let mut next = Prefs::clone(&store.current);
+        let (changed, result) = mutator(&mut next);
+        if changed || !store.on_disk {
+            let snap = Arc::new(next);
+            store.current = Arc::clone(&snap);
+            update_lighting_snapshot(&snap.lighting);
+            store.desired_rev = store.desired_rev.saturating_add(1);
+            store.pending = Some(PendingPersist {
+                path: store.path.clone(),
+                gen: store.gen,
+                rev: store.desired_rev,
+                snapshot: snap,
+            });
+            if !store.worker_started {
+                store.worker_started = true;
+                should_spawn = true;
+            }
+            prefs_cv().notify_all();
+        }
+        result
+    };
+    if should_spawn && !crate::worker::spawn_detached("neuron-prefs-io", prefs_persist_worker_loop) {
+        let mut store = prefs_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        store.worker_started = false;
+        store.last_error = Some("failed to spawn background preferences writer".into());
+        prefs_cv().notify_all();
+    }
+    out
+}
+
+/// Wait until all queued background preference mutations for the current run root have been
+/// flushed to disk (or `timeout` expires). Called on clean shutdown so no in-memory preference
+/// edit is stranded.
+pub fn flush_blocking(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let store_lock = prefs_store();
+    let cv = prefs_cv();
+    let mut store = store_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let target_path = store.path.clone();
+    let target_gen = store.gen;
+    let target_rev = store.desired_rev;
+    while store.path == target_path
+        && store.gen == target_gen
+        && PREFS_GEN.load(Ordering::Acquire) == target_gen
+        && store.persisted_rev < target_rev
+    {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        let (next_store, wait_res) = cv
+            .wait_timeout(store, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        store = next_store;
+        if wait_res.timed_out()
+            && store.path == target_path
+            && store.gen == target_gen
+            && PREFS_GEN.load(Ordering::Acquire) == target_gen
+            && store.persisted_rev < target_rev
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Latest background persistence error, if any (cleared on the next successful flush).
+#[allow(dead_code)]
+pub fn last_persist_error() -> Option<String> {
+    prefs_store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .last_error
+        .clone()
+}
 
 impl Prefs {
     /// The prefs file path (in the run root, like the rest of the config).
@@ -544,7 +809,26 @@ impl Prefs {
     /// also copies the original to `app.toml.bad` BEFORE returning, so a later `save` (which would
     /// persist the salvaged-with-parts-reset struct) can never destroy the user's original bytes.
     pub fn load() -> Self {
-        <Self as neuron::salvage::SalvageLoad>::load()
+        let path = resolved_prefs_path();
+        let gen = PREFS_GEN.load(Ordering::Acquire);
+        let loaded = <Self as neuron::salvage::SalvageLoad>::load();
+        if let Some(lock) = PREFS_STORE.get() {
+            let mut store = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if store.pending.is_none()
+                && store.desired_rev == store.persisted_rev
+                && PREFS_GEN.load(Ordering::Acquire) == gen
+                && resolved_prefs_path() == path
+            {
+                let snap = Arc::new(loaded.clone());
+                store.path = path;
+                store.gen = gen;
+                store.loaded = true;
+                store.on_disk = store.path.exists();
+                store.current = snap;
+                update_lighting_snapshot(&loaded.lighting);
+            }
+        }
+        loaded
     }
 
     /// Rebuild [`Prefs`] from a parsed TOML table, salvaging field by field: each pref that fails to
@@ -627,6 +911,16 @@ impl Prefs {
         salvage!("host_openrgb_client_addr", host_openrgb_client_addr);
         salvage!("haptics_profile", haptics_profile);
         salvage!("haptics_intensity", haptics_intensity);
+        salvage!("host_haptic_disabled_devices", host_haptic_disabled_devices);
+        if let Some(v) = table.get("host_haptic_device_gains").and_then(toml::Value::as_table) {
+            p.host_haptic_device_gains = v
+                .iter()
+                .filter_map(|(k, val)| {
+                    let f = val.as_float().or_else(|| val.as_integer().map(|i| i as f64))? as f32;
+                    f.is_finite().then(|| (k.clone(), f.clamp(0.0, 1.0)))
+                })
+                .collect();
+        }
         // `lighting` is a per-device map — salvage it board-by-board so one corrupt record drops only
         // itself, not every other saved stack.
         if let Some(v) = table.get("lighting") {
@@ -635,57 +929,51 @@ impl Prefs {
         p
     }
 
-    /// Persist the prefs back to `app.toml`. Mutating callers must hold `PREFS_TRANSACTION` so
-    /// concurrent saves cannot overwrite each other or leave `PREFS_CACHE` stale.
+    /// Synchronously persist `self` to `app.toml` and publish it into the authoritative in-memory
+    /// store. Interactive UI toggles should use the `set_*` helpers instead (which update in-memory
+    /// state immediately and flush on `neuron-prefs-io`).
+    #[cfg(test)]
     pub fn save(&self) -> Result<(), String> {
         let gen = PREFS_GEN.load(Ordering::Acquire);
-        let path = Self::path();
-        let body = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        neuron::salvage::atomic_write(&path, body.as_bytes()).map_err(|e| e.to_string())?;
-        *LIGHTING_SNAPSHOT.get_or_init(|| Mutex::new(BTreeMap::new()))
-            .lock().unwrap_or_else(std::sync::PoisonError::into_inner) = self.lighting.clone();
-        if PREFS_GEN.load(Ordering::Acquire) == gen {
+        let path = resolved_prefs_path();
+        let entry_rev = {
+            let store = prefs_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (store.path == path && store.gen == gen).then_some(store.desired_rev)
+        };
+        {
+            let _tx = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let body = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
+            neuron::salvage::atomic_write(&path, body.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        if PREFS_GEN.load(Ordering::Acquire) == gen && resolved_prefs_path() == path {
             let snap = Arc::new(self.clone());
-            let cell = PREFS_CACHE.get_or_init(|| Mutex::new((path.clone(), gen, Arc::clone(&snap))));
-            let mut guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if PREFS_GEN.load(Ordering::Acquire) == gen {
-                *guard = (path, gen, snap);
+            let mut store = prefs_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let uncontended = match entry_rev {
+                Some(rev) => store.desired_rev == rev && store.pending.is_none(),
+                None => store.pending.is_none() && store.desired_rev == store.persisted_rev,
+            };
+            if PREFS_GEN.load(Ordering::Acquire) == gen && uncontended {
+                store.path = path;
+                store.gen = gen;
+                store.loaded = true;
+                store.on_disk = true;
+                store.current = Arc::clone(&snap);
+                store.desired_rev = store.desired_rev.saturating_add(1);
+                store.persisted_rev = store.desired_rev;
+                store.pending = None;
+                store.last_error = None;
+                update_lighting_snapshot(&snap.lighting);
+                prefs_cv().notify_all();
             }
         }
         Ok(())
     }
 
-    /// Like [`load`](Self::load), but CACHED — reloads from disk only after `invalidate_cache()`
-    /// bumps `PREFS_GEN` or the run-dir path changes. The `Arc<Prefs>` snapshot is cloned out
-    /// before releasing the mutex so `f` runs lock-free (no re-entrancy deadlock or stall).
+    /// Read from the authoritative in-memory `Prefs` snapshot (zero disk I/O after first load;
+    /// reloads only if `invalidate_cache()` bumps `PREFS_GEN` or the run-dir path changes). The
+    /// `Arc<Prefs>` is cloned out before releasing the lock so `f` runs completely lock-free.
     pub fn with_cached<R>(f: impl FnOnce(&Prefs) -> R) -> R {
-        let snap = {
-            let cell = PREFS_CACHE.get_or_init(|| {
-                let gen = PREFS_GEN.load(Ordering::Acquire);
-                let path = Self::path();
-                Mutex::new((path, gen, Arc::new(Prefs::load())))
-            });
-            let (path, gen) = {
-                let path = Self::path();
-                let gen = PREFS_GEN.load(Ordering::Acquire);
-                let guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if guard.0 == path && guard.1 == gen {
-                    let cached = Arc::clone(&guard.2);
-                    drop(guard);
-                    return f(&cached);
-                }
-                (path, gen)
-            };
-            // Release PREFS_CACHE while reading from disk so concurrent cached readers never stall.
-            let loaded = Arc::new(Prefs::load());
-            if PREFS_GEN.load(Ordering::Acquire) == gen && Self::path() == path {
-                let mut guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if PREFS_GEN.load(Ordering::Acquire) == gen && (guard.0 != path || guard.1 != gen) {
-                    *guard = (path, gen, Arc::clone(&loaded));
-                }
-            }
-            loaded
-        };
+        let snap = ensure_store_loaded();
         f(&snap)
     }
 
@@ -786,17 +1074,17 @@ fn salvage_lighting(v: &toml::Value) -> BTreeMap<String, DeviceLight> {
 
 /// Convenience: read just the start-minimized flag (the one `main` consults at launch).
 pub fn start_minimized() -> bool {
-    Prefs::load().start_minimized
+    Prefs::with_cached(|p| p.start_minimized)
 }
 
 /// Which colour picker the spectrum editor shows.
 pub fn picker_v2() -> bool {
-    Prefs::load().picker_v2
+    Prefs::with_cached(|p| p.picker_v2)
 }
 
 /// Whether colour picks are recorded to the run root for training a colour model.
 pub fn picker_journal() -> bool {
-    Prefs::load().picker_journal
+    Prefs::with_cached(|p| p.picker_journal)
 }
 
 fn default_roll_mode() -> String {
@@ -809,42 +1097,43 @@ fn default_roll_wild() -> String {
 
 /// The roll button's mode and wildness, by name.
 pub fn roll_choice() -> (String, String) {
-    let p = Prefs::load();
-    (p.roll_mode, p.roll_wild)
+    Prefs::with_cached(|p| (p.roll_mode.clone(), p.roll_wild.clone()))
 }
 
-/// Persist the roll button's mode and wildness. A failed save keeps them for this session only.
+/// Persist the roll button's mode and wildness (immediate in-memory + coalesced background flush).
 pub fn set_roll_choice(mode: &str, wild: &str) {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    (p.roll_mode, p.roll_wild) = (mode.to_string(), wild.to_string());
-    if let Err(e) = p.save() {
-        eprintln!("neuron: roll choice not saved: {e}");
-    }
+    mutate_async(|p| {
+        let changed = p.roll_mode != mode || p.roll_wild != wild;
+        if changed {
+            p.roll_mode = mode.to_string();
+            p.roll_wild = wild.to_string();
+        }
+        (changed, ())
+    });
 }
 
-/// Persist the colour picker choice. A failed save keeps the choice for this session only.
+/// Persist the colour picker choice (immediate in-memory + coalesced background flush).
 pub fn set_picker_v2(v: bool) {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.picker_v2 = v;
-    if let Err(e) = p.save() {
-        eprintln!("neuron: colour picker choice not saved: {e}");
-    }
+    mutate_async(|p| {
+        let changed = p.picker_v2 != v;
+        p.picker_v2 = v;
+        (changed, ())
+    });
 }
 
 /// Convenience: persist the start-minimized flag, returning a user-facing status line.
 pub fn set_start_minimized(v: bool) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.start_minimized = v;
-    match p.save() {
-        Ok(()) => format!(
-            "start-minimized {} (saved to app.toml)",
-            if v { "enabled" } else { "disabled" }
-        ),
-        Err(e) => format!("start-minimized setting not saved: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.start_minimized != v;
+        p.start_minimized = v;
+        (
+            changed,
+            format!(
+                "start-minimized {} (saved to app.toml)",
+                if v { "enabled" } else { "disabled" }
+            ),
+        )
+    })
 }
 
 /// Normalize a hex colour string to a bare 6-digit RRGGBB (drops a leading '#', upper/lowercases as
@@ -861,52 +1150,48 @@ pub fn normalize_hex(s: &str) -> String {
 
 /// Read the saved interface accent (bare RRGGBB).
 pub fn ui_accent() -> String {
-    normalize_hex(&Prefs::load().ui_accent)
+    Prefs::with_cached(|p| normalize_hex(&p.ui_accent))
 }
 
 /// Persist the interface accent (bare RRGGBB), returning a user-facing status line.
 pub fn set_ui_accent(hex: &str) -> String {
     let v = normalize_hex(hex);
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.ui_accent.clone_from(&v);
-    match p.save() {
-        Ok(()) => format!("interface accent → #{v} (saved to app.toml)"),
-        Err(e) => format!("interface accent not saved: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.ui_accent != v;
+        p.ui_accent.clone_from(&v);
+        (changed, format!("interface accent → #{v} (saved to app.toml)"))
+    })
 }
 
 /// Read the saved weave (spellweaving cast) accent (bare RRGGBB).
 pub fn weave_accent() -> String {
-    normalize_hex(&Prefs::load().weave_accent)
+    Prefs::with_cached(|p| normalize_hex(&p.weave_accent))
 }
 
 /// Persist the weave accent (bare RRGGBB), returning a user-facing status line.
 pub fn set_weave_accent(hex: &str) -> String {
     let v = normalize_hex(hex);
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.weave_accent.clone_from(&v);
-    match p.save() {
-        Ok(()) => format!("weave accent → #{v} (saved to app.toml)"),
-        Err(e) => format!("weave accent not saved: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.weave_accent != v;
+        p.weave_accent.clone_from(&v);
+        (changed, format!("weave accent → #{v} (saved to app.toml)"))
+    })
 }
 
 /// Read the saved spellweaving material slug (e.g. "fluid-thought").
 pub fn weave_material() -> String {
-    Prefs::load().weave_material
+    Prefs::with_cached(|p| p.weave_material.clone())
 }
 
 /// Persist the spellweaving material slug, returning a user-facing status line.
 pub fn set_weave_material(slug: &str) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.weave_material = slug.to_string();
-    match p.save() {
-        Ok(()) => format!("spellweaving material → {slug} (saved to app.toml)"),
-        Err(e) => format!("weave material not saved: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.weave_material != slug;
+        if changed {
+            p.weave_material = slug.to_string();
+        }
+        (changed, format!("spellweaving material → {slug} (saved to app.toml)"))
+    })
 }
 
 /// The saved interface typeface; an unknown name reads as the default.
@@ -925,13 +1210,16 @@ pub fn set_typeface(slug: &str) -> String {
     if !TYPEFACES.contains(&slug) {
         return format!("no typeface called {slug}");
     }
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.typeface = slug.to_string();
-    match p.save() {
-        Ok(()) => format!("typeface → {}", if slug == "classic" { "Consolas" } else { "Common Sans" }),
-        Err(e) => format!("typeface not saved: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.typeface != slug;
+        if changed {
+            p.typeface = slug.to_string();
+        }
+        (
+            changed,
+            format!("typeface → {}", if slug == "classic" { "Consolas" } else { "Common Sans" }),
+        )
+    })
 }
 
 /// Read the automatic update-check preference (default ON).
@@ -941,58 +1229,56 @@ pub fn update_auto() -> bool {
 
 /// Persist the automatic update-check preference, returning a user-facing status line.
 pub fn set_update_auto(v: bool) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.update_auto = v;
-    match p.save() {
-        Ok(()) => format!("automatic update checks {}", if v { "on" } else { "off" }),
-        Err(e) => format!("update setting not saved: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.update_auto != v;
+        p.update_auto = v;
+        (changed, format!("automatic update checks {}", if v { "on" } else { "off" }))
+    })
 }
 
 /// Read the PHOENIX auto-restart preference (default ON).
 pub fn phoenix() -> bool {
-    Prefs::load().phoenix
+    Prefs::with_cached(|p| p.phoenix)
 }
 
 /// Persist the PHOENIX preference, returning a user-facing status line.
 pub fn set_phoenix(v: bool) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.phoenix = v;
-    match p.save() {
-        Ok(()) => format!(
-            "crash auto-restart {} (applies next launch)",
-            if v { "armed" } else { "disarmed" }
-        ),
-        Err(e) => format!("crash-restart setting not saved: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.phoenix != v;
+        p.phoenix = v;
+        (
+            changed,
+            format!(
+                "crash auto-restart {} (applies next launch)",
+                if v { "armed" } else { "disarmed" }
+            ),
+        )
+    })
 }
 
 /// Read the notifications master switch (default ON).
 pub fn notif_enabled() -> bool {
-    Prefs::load().notif_enabled
+    Prefs::with_cached(|p| p.notif_enabled)
 }
 
 /// Persist the notifications master switch, returning a user-facing status line.
 pub fn set_notif_enabled(v: bool) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.notif_enabled = v;
-    match p.save() {
-        Ok(()) => format!("notifications {}", if v { "on" } else { "off" }),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.notif_enabled != v;
+        p.notif_enabled = v;
+        (changed, format!("notifications {}", if v { "on" } else { "off" }))
+    })
 }
 
 /// Read the notification placement slug (validated; falls back to the default for junk).
 pub fn notif_placement() -> String {
-    let p = Prefs::load().notif_placement;
-    if NOTIF_PLACEMENTS.contains(&p.as_str()) {
-        p
-    } else {
-        default_notif_placement()
-    }
+    Prefs::with_cached(|p| {
+        if NOTIF_PLACEMENTS.contains(&p.notif_placement.as_str()) {
+            p.notif_placement.clone()
+        } else {
+            default_notif_placement()
+        }
+    })
 }
 
 /// Persist the notification placement slug, returning a user-facing status line.
@@ -1000,19 +1286,19 @@ pub fn set_notif_placement(slug: &str) -> String {
     if !NOTIF_PLACEMENTS.contains(&slug) {
         return format!("invalid placement '{slug}'");
     }
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.notif_placement = slug.to_string();
-    // a named preset also pins the free anchor to its canonical spot, so "off" remembers a real
-    // place and the UI puck can never disagree with the slug.
-    if let Some((x, y)) = notif_canonical(slug) {
-        p.notif_x = x;
-        p.notif_y = y;
-    }
-    match p.save() {
-        Ok(()) => format!("notification placement → {slug}"),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let canonical = notif_canonical(slug);
+        let changed = p.notif_placement != slug
+            || canonical.is_some_and(|(x, y)| (p.notif_x - x).abs() > f32::EPSILON || (p.notif_y - y).abs() > f32::EPSILON);
+        p.notif_placement = slug.to_string();
+        // a named preset also pins the free anchor to its canonical spot, so "off" remembers a real
+        // place and the UI puck can never disagree with the slug.
+        if let Some((x, y)) = canonical {
+            p.notif_x = x;
+            p.notif_y = y;
+        }
+        (changed, format!("notification placement → {slug}"))
+    })
 }
 
 /// Persist a HAND-PLACED card anchor (0..1, fractions of the work-area). An exact preset spot keeps
@@ -1021,71 +1307,71 @@ pub fn set_notif_placement(slug: &str) -> String {
 pub fn set_notif_pos(x: f32, y: f32) -> String {
     let x = x.clamp(0.0, 1.0);
     let y = y.clamp(0.0, 1.0);
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.notif_placement = notif_preset_slug(x, y).unwrap_or("custom").to_string();
-    p.notif_x = x;
-    p.notif_y = y;
-    let slug = p.notif_placement.clone();
-    match p.save() {
-        Ok(()) => format!(
-            "notification placement → {slug} ({:.0}%, {:.0}%)",
-            x * 100.0,
-            y * 100.0
-        ),
-        Err(e) => format!("save failed: {e}"),
-    }
+    let slug = notif_preset_slug(x, y).unwrap_or("custom");
+    mutate_async(|p| {
+        let changed = p.notif_placement != slug
+            || (p.notif_x - x).abs() > f32::EPSILON
+            || (p.notif_y - y).abs() > f32::EPSILON;
+        p.notif_placement = slug.to_string();
+        p.notif_x = x;
+        p.notif_y = y;
+        (
+            changed,
+            format!(
+                "notification placement → {slug} ({:.0}%, {:.0}%)",
+                x * 100.0,
+                y * 100.0
+            ),
+        )
+    })
 }
 
 /// The resolved card anchor (0..1) for the UI puck.
 pub fn notif_pos() -> (f32, f32) {
-    Prefs::load().notif_xy()
+    Prefs::with_cached(Prefs::notif_xy)
 }
 
 /// Read the notification audio-cue flag (default ON).
 pub fn notif_audio() -> bool {
-    Prefs::load().notif_audio
+    Prefs::with_cached(|p| p.notif_audio)
 }
 
 /// Persist the notification audio-cue flag, returning a user-facing status line.
 pub fn set_notif_audio(v: bool) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.notif_audio = v;
-    match p.save() {
-        Ok(()) => format!("notification audio {}", if v { "on" } else { "off" }),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.notif_audio != v;
+        p.notif_audio = v;
+        (changed, format!("notification audio {}", if v { "on" } else { "off" }))
+    })
 }
 
 /// Persist one per-event gate by slug, returning a user-facing status line.
 pub fn set_notif_event(slug: &str, v: bool) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    match slug {
-        "dpi" => p.notif_dpi = v,
-        "sniper" => p.notif_sniper = v,
-        "scroll" => p.notif_scroll = v,
-        "polling" => p.notif_polling = v,
-        "brightness" => p.notif_brightness = v,
-        "profile" => p.notif_profile = v,
-        "layer" => p.notif_layer = v,
-        "macro" => p.notif_macro = v,
-        "battery" => p.notif_battery = v,
-        "side_plate" => p.notif_side_plate = v,
-        "game" => p.notif_game = v,
-        "update" => p.notif_update = v,
-        _ => return format!("unknown notify event '{slug}'"),
-    }
-    match p.save() {
-        Ok(()) => format!("notify {slug} {}", if v { "on" } else { "off" }),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let slot = match slug {
+            "dpi" => &mut p.notif_dpi,
+            "sniper" => &mut p.notif_sniper,
+            "scroll" => &mut p.notif_scroll,
+            "polling" => &mut p.notif_polling,
+            "brightness" => &mut p.notif_brightness,
+            "profile" => &mut p.notif_profile,
+            "layer" => &mut p.notif_layer,
+            "macro" => &mut p.notif_macro,
+            "battery" => &mut p.notif_battery,
+            "side_plate" => &mut p.notif_side_plate,
+            "game" => &mut p.notif_game,
+            "update" => &mut p.notif_update,
+            _ => return (false, format!("unknown notify event '{slug}'")),
+        };
+        let changed = *slot != v;
+        *slot = v;
+        (changed, format!("notify {slug} {}", if v { "on" } else { "off" }))
+    })
 }
 
 /// Read the WHEN-SEVERAL-LAND presentation mode ("stack" | "latest" | "digest").
 pub fn notif_stack() -> String {
-    Prefs::load().notif_stack
+    Prefs::with_cached(|p| p.notif_stack.clone())
 }
 
 /// Persist the WHEN-SEVERAL-LAND presentation mode, returning a user-facing status line.
@@ -1093,40 +1379,39 @@ pub fn set_notif_stack(mode: &str) -> String {
     if !matches!(mode, "stack" | "latest" | "digest") {
         return format!("unknown stack mode '{mode}'");
     }
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.notif_stack = mode.to_string();
-    match p.save() {
-        Ok(()) => format!("when several land: {mode}"),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.notif_stack != mode;
+        if changed {
+            p.notif_stack = mode.to_string();
+        }
+        (changed, format!("when several land: {mode}"))
+    })
 }
 
 /// Read the audio-cue volume (0..1, default 0.7).
 pub fn notif_volume() -> f32 {
-    Prefs::load().notif_volume.clamp(0.0, 1.0)
+    Prefs::with_cached(|p| p.notif_volume.clamp(0.0, 1.0))
 }
 
 /// Persist the audio-cue volume, returning a user-facing status line.
 pub fn set_notif_volume(v: f32) -> String {
     let v = v.clamp(0.0, 1.0);
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.notif_volume = v;
-    match p.save() {
-        Ok(()) => format!("notification volume → {}%", (v * 100.0).round() as i32),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = (p.notif_volume - v).abs() > f32::EPSILON;
+        p.notif_volume = v;
+        (changed, format!("notification volume → {}%", (v * 100.0).round() as i32))
+    })
 }
 
 /// Read the audio voice slug (validated against the palette; junk falls back to the default).
 pub fn notif_sound() -> String {
-    let s = Prefs::load().notif_sound;
-    if NOTIF_VOICES.contains(&s.as_str()) {
-        s
-    } else {
-        default_notif_sound()
-    }
+    Prefs::with_cached(|p| {
+        if NOTIF_VOICES.contains(&p.notif_sound.as_str()) {
+            p.notif_sound.clone()
+        } else {
+            default_notif_sound()
+        }
+    })
 }
 
 /// Persist the audio voice slug, returning a user-facing status line.
@@ -1134,29 +1419,27 @@ pub fn set_notif_sound(slug: &str) -> String {
     if !NOTIF_VOICES.contains(&slug) {
         return format!("unknown voice '{slug}'");
     }
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.notif_sound = slug.to_string();
-    match p.save() {
-        Ok(()) => format!("notification voice → {slug}"),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.notif_sound != slug;
+        if changed {
+            p.notif_sound = slug.to_string();
+        }
+        (changed, format!("notification voice → {slug}"))
+    })
 }
 
 /// Read the card-background flag (default ON).
 pub fn notif_panel() -> bool {
-    Prefs::load().notif_panel
+    Prefs::with_cached(|p| p.notif_panel)
 }
 
 /// Persist the card-background flag, returning a user-facing status line.
 pub fn set_notif_panel(v: bool) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.notif_panel = v;
-    match p.save() {
-        Ok(()) => format!("notification background {}", if v { "on" } else { "off" }),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.notif_panel != v;
+        p.notif_panel = v;
+        (changed, format!("notification background {}", if v { "on" } else { "off" }))
+    })
 }
 
 /// Read the CONNECTIONS master switch (default OFF — a conscious opt-in).
@@ -1166,13 +1449,11 @@ pub fn host_enabled() -> bool {
 
 /// Persist the CONNECTIONS master switch, returning a user-facing status line.
 pub fn set_host_enabled(v: bool) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.host_enabled = v;
-    match p.save() {
-        Ok(()) => format!("connections {}", if v { "open" } else { "closed" }),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.host_enabled != v;
+        p.host_enabled = v;
+        (changed, format!("connections {}", if v { "open" } else { "closed" }))
+    })
 }
 
 /// Read the Chroma (games) protocol gate (default ON; meaningful only while connections are open).
@@ -1182,13 +1463,11 @@ pub fn host_chroma() -> bool {
 
 /// Persist the Chroma protocol gate, returning a user-facing status line.
 pub fn set_host_chroma(v: bool) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.host_chroma = v;
-    match p.save() {
-        Ok(()) => format!("chroma (games) {}", if v { "on" } else { "off" }),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.host_chroma != v;
+        p.host_chroma = v;
+        (changed, format!("chroma (games) {}", if v { "on" } else { "off" }))
+    })
 }
 
 /// Read the `OpenRGB` (tools) protocol gate (default ON; meaningful only while connections are open).
@@ -1198,13 +1477,11 @@ pub fn host_openrgb() -> bool {
 
 /// Persist the `OpenRGB` protocol gate, returning a user-facing status line.
 pub fn set_host_openrgb(v: bool) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.host_openrgb = v;
-    match p.save() {
-        Ok(()) => format!("openrgb (tools) {}", if v { "on" } else { "off" }),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.host_openrgb != v;
+        p.host_openrgb = v;
+        (changed, format!("openrgb (tools) {}", if v { "on" } else { "off" }))
+    })
 }
 
 /// Read the `OpenRGB` client connect gate (default OFF; meaningful while connections are open).
@@ -1214,13 +1491,11 @@ pub fn host_openrgb_client() -> bool {
 
 /// Persist the `OpenRGB` client connect gate, returning a user-facing status line.
 pub fn set_host_openrgb_client(v: bool) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.host_openrgb_client = v;
-    match p.save() {
-        Ok(()) => format!("openrgb client {}", if v { "on" } else { "off" }),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.host_openrgb_client != v;
+        p.host_openrgb_client = v;
+        (changed, format!("openrgb client {}", if v { "on" } else { "off" }))
+    })
 }
 
 /// Read the external `OpenRGB` server socket address (defaults to `127.0.0.1:6742`).
@@ -1240,13 +1515,11 @@ pub fn set_host_openrgb_client_addr(v: &str) -> String {
     } else {
         v.trim().to_string()
     };
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.host_openrgb_client_addr.clone_from(&addr);
-    match p.save() {
-        Ok(()) => format!("openrgb client address → {addr}"),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.host_openrgb_client_addr != addr;
+        p.host_openrgb_client_addr.clone_from(&addr);
+        (changed, format!("openrgb client address → {addr}"))
+    })
 }
 
 /// Read the persisted Sensa wideband tactile profile index (`0..=2`).
@@ -1257,13 +1530,11 @@ pub fn haptics_profile() -> u8 {
 /// Persist the Sensa wideband tactile profile index (`0..=2`).
 pub fn set_haptics_profile(idx: u8) -> String {
     let clamped = idx.min(2);
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.haptics_profile = clamped;
-    match p.save() {
-        Ok(()) => format!("haptics profile → {clamped}"),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.haptics_profile != clamped;
+        p.haptics_profile = clamped;
+        (changed, format!("haptics profile → {clamped}"))
+    })
 }
 
 /// Read the persisted Sensa wideband tactile intensity scale (`0.0..=1.0`).
@@ -1275,13 +1546,11 @@ pub fn haptics_intensity() -> f32 {
 /// Persist the Sensa wideband tactile intensity scale (`0.0..=1.0`).
 pub fn set_haptics_intensity(scale: f32) -> String {
     let clamped = if scale.is_finite() { scale.clamp(0.0, 1.0) } else { default_haptics_intensity() };
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.haptics_intensity = clamped;
-    match p.save() {
-        Ok(()) => format!("haptics intensity → {:.0}%", clamped * 100.0),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = (p.haptics_intensity - clamped).abs() > f32::EPSILON;
+        p.haptics_intensity = clamped;
+        (changed, format!("haptics intensity → {:.0}%", clamped * 100.0))
+    })
 }
 
 /// Read the OBS connect gate (default OFF; meaningful only while connections are open).
@@ -1291,13 +1560,11 @@ pub fn host_obs() -> bool {
 
 /// Persist the OBS connect gate, returning a user-facing status line.
 pub fn set_host_obs(v: bool) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.host_obs = v;
-    match p.save() {
-        Ok(()) => format!("obs {}", if v { "connecting" } else { "disconnected" }),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.host_obs != v;
+        p.host_obs = v;
+        (changed, format!("obs {}", if v { "connecting" } else { "disconnected" }))
+    })
 }
 
 /// Read the OBS server password FOR RUNTIME AUTH — env `NEURON_OBS_PASSWORD` overrides the saved
@@ -1316,19 +1583,18 @@ pub fn host_obs_password_saved() -> String {
 
 /// Persist the OBS server password, returning a user-facing status line (never echoes the secret).
 pub fn set_host_obs_password(v: &str) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.host_obs_password = v.to_string();
-    match p.save() {
-        Ok(()) => {
-            if v.is_empty() {
-                "obs password cleared (assuming auth is off)".into()
-            } else {
-                "obs password saved".into()
-            }
+    mutate_async(|p| {
+        let changed = p.host_obs_password != v;
+        if changed {
+            p.host_obs_password = v.to_string();
         }
-        Err(e) => format!("save failed: {e}"),
-    }
+        let msg = if v.is_empty() {
+            "obs password cleared (assuming auth is off)".into()
+        } else {
+            "obs password saved".into()
+        };
+        (changed, msg)
+    })
 }
 
 /// Normalize an external-paint blend mode string to a known value (unknown → "merge").
@@ -1351,6 +1617,66 @@ fn paint_mode_index(mode: &str) -> i32 {
     }
 }
 
+/// Read the list of haptic device paths excluded from visitor vibration.
+pub fn host_haptic_disabled_devices() -> Vec<String> {
+    Prefs::with_cached(|p| p.host_haptic_disabled_devices.clone())
+}
+
+/// Whether a haptic device participates in visitor vibration (default `true`).
+#[cfg(test)]
+pub fn host_haptic_device_enabled(id: &str) -> bool {
+    Prefs::with_cached(|p| !p.host_haptic_disabled_devices.iter().any(|x| x.eq_ignore_ascii_case(id)))
+}
+
+/// Persist whether a haptic device participates in visitor vibration.
+pub fn set_host_haptic_device(id: &str, enabled: bool) -> String {
+    let id = id.to_string();
+    mutate_async(|p| {
+        let before = p.host_haptic_disabled_devices.clone();
+        if enabled {
+            p.host_haptic_disabled_devices.retain(|x| !x.eq_ignore_ascii_case(&id));
+        } else if !p.host_haptic_disabled_devices.iter().any(|x| x.eq_ignore_ascii_case(&id)) {
+            p.host_haptic_disabled_devices.push(id);
+        }
+        p.host_haptic_disabled_devices.sort();
+        p.host_haptic_disabled_devices.dedup();
+        (p.host_haptic_disabled_devices != before, "haptics permissions saved".into())
+    })
+}
+
+/// Snapshot of per-device haptic gains (`0.0..=1.0`, omitted = `1.0`).
+pub fn host_haptic_device_gains() -> BTreeMap<String, f32> {
+    Prefs::with_cached(|p| p.host_haptic_device_gains.clone())
+}
+
+/// Read one device's persisted haptic gain multiplier (`0.0..=1.0`, default `1.0`).
+#[cfg(test)]
+pub fn host_haptic_device_gain(id: &str) -> f32 {
+    Prefs::with_cached(|p| {
+        p.host_haptic_device_gains
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(id))
+            .map_or(1.0, |(_, v)| if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 })
+    })
+}
+
+/// Persist one device's haptic gain multiplier (`0.0..=1.0`).
+pub fn set_host_haptic_device_gain(id: &str, gain: f32) -> String {
+    let clamped = if gain.is_finite() { gain.clamp(0.0, 1.0) } else { 1.0 };
+    let id = id.to_string();
+    mutate_async(|p| {
+        let before = p.host_haptic_device_gains.clone();
+        p.host_haptic_device_gains.retain(|k, _| !k.eq_ignore_ascii_case(&id));
+        if (clamped - 1.0).abs() > 0.001 {
+            p.host_haptic_device_gains.insert(id, clamped);
+        }
+        (
+            p.host_haptic_device_gains != before,
+            format!("device haptics → {:.0}%", clamped * 100.0),
+        )
+    })
+}
+
 // ── CHROMA (games) paint lane ──────────────────────────────────────────────
 pub fn host_chroma_paint_mode() -> String {
     Prefs::with_cached(|p| normalize_paint_mode(&p.host_chroma_paint_mode).to_string())
@@ -1361,14 +1687,14 @@ pub fn host_chroma_paint_mode_index() -> i32 {
 }
 
 pub fn set_host_chroma_paint_mode(v: &str) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
     let mode = normalize_paint_mode(v);
-    p.host_chroma_paint_mode = mode.to_string();
-    match p.save() {
-        Ok(()) => format!("chroma games blend: {mode}"),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.host_chroma_paint_mode != mode;
+        if changed {
+            p.host_chroma_paint_mode = mode.to_string();
+        }
+        (changed, format!("chroma games blend: {mode}"))
+    })
 }
 
 pub fn host_chroma_paint_strength() -> u8 {
@@ -1376,17 +1702,12 @@ pub fn host_chroma_paint_strength() -> u8 {
 }
 
 pub fn set_host_chroma_paint_strength(v: u8) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
     let clamped = v.clamp(0, 100);
-    if p.host_chroma_paint_strength == clamped {
-        return format!("chroma games strength: {clamped}%");
-    }
-    p.host_chroma_paint_strength = clamped;
-    match p.save() {
-        Ok(()) => format!("chroma games strength: {}%", p.host_chroma_paint_strength),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.host_chroma_paint_strength != clamped;
+        p.host_chroma_paint_strength = clamped;
+        (changed, format!("chroma games strength: {clamped}%"))
+    })
 }
 
 pub fn host_chroma_paint_fade_ms() -> u32 {
@@ -1394,17 +1715,12 @@ pub fn host_chroma_paint_fade_ms() -> u32 {
 }
 
 pub fn set_host_chroma_paint_fade_ms(v: u32) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
     let clamped = v.clamp(0, 2500);
-    if p.host_chroma_paint_fade_ms == clamped {
-        return format!("chroma games fade: {clamped} ms");
-    }
-    p.host_chroma_paint_fade_ms = clamped;
-    match p.save() {
-        Ok(()) => format!("chroma games fade: {} ms", p.host_chroma_paint_fade_ms),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.host_chroma_paint_fade_ms != clamped;
+        p.host_chroma_paint_fade_ms = clamped;
+        (changed, format!("chroma games fade: {clamped} ms"))
+    })
 }
 
 /// The Chroma lane's lens as `(hue degrees, saturation %, brightness %)`, clamped.
@@ -1419,24 +1735,21 @@ pub fn host_chroma_lens() -> (i16, u8, u8) {
 }
 
 pub fn set_host_chroma_lens(hue: i16, saturation: u8, brightness: u8) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
     let h = hue.clamp(-180, 180);
     let s = saturation.min(200);
     let b = brightness.min(200);
-    if p.host_chroma_lens_hue == h && p.host_chroma_lens_saturation == s && p.host_chroma_lens_brightness == b {
-        return format!("chroma games lens: hue {h:+}°, saturation {s}%, brightness {b}%");
-    }
-    p.host_chroma_lens_hue = h;
-    p.host_chroma_lens_saturation = s;
-    p.host_chroma_lens_brightness = b;
-    match p.save() {
-        Ok(()) => format!(
-            "chroma games lens: hue {:+}°, saturation {}%, brightness {}%",
-            p.host_chroma_lens_hue, p.host_chroma_lens_saturation, p.host_chroma_lens_brightness
-        ),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.host_chroma_lens_hue != h
+            || p.host_chroma_lens_saturation != s
+            || p.host_chroma_lens_brightness != b;
+        p.host_chroma_lens_hue = h;
+        p.host_chroma_lens_saturation = s;
+        p.host_chroma_lens_brightness = b;
+        (
+            changed,
+            format!("chroma games lens: hue {h:+}°, saturation {s}%, brightness {b}%"),
+        )
+    })
 }
 
 // ── OPENRGB (tools) paint lane ─────────────────────────────────────────────
@@ -1449,14 +1762,14 @@ pub fn host_openrgb_paint_mode_index() -> i32 {
 }
 
 pub fn set_host_openrgb_paint_mode(v: &str) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
     let mode = normalize_paint_mode(v);
-    p.host_openrgb_paint_mode = mode.to_string();
-    match p.save() {
-        Ok(()) => format!("openrgb tools blend: {mode}"),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.host_openrgb_paint_mode != mode;
+        if changed {
+            p.host_openrgb_paint_mode = mode.to_string();
+        }
+        (changed, format!("openrgb tools blend: {mode}"))
+    })
 }
 
 pub fn host_openrgb_paint_strength() -> u8 {
@@ -1464,17 +1777,12 @@ pub fn host_openrgb_paint_strength() -> u8 {
 }
 
 pub fn set_host_openrgb_paint_strength(v: u8) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
     let clamped = v.clamp(0, 100);
-    if p.host_openrgb_paint_strength == clamped {
-        return format!("openrgb tools strength: {clamped}%");
-    }
-    p.host_openrgb_paint_strength = clamped;
-    match p.save() {
-        Ok(()) => format!("openrgb tools strength: {}%", p.host_openrgb_paint_strength),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.host_openrgb_paint_strength != clamped;
+        p.host_openrgb_paint_strength = clamped;
+        (changed, format!("openrgb tools strength: {clamped}%"))
+    })
 }
 
 pub fn host_openrgb_paint_fade_ms() -> u32 {
@@ -1482,17 +1790,12 @@ pub fn host_openrgb_paint_fade_ms() -> u32 {
 }
 
 pub fn set_host_openrgb_paint_fade_ms(v: u32) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
     let clamped = v.clamp(0, 2500);
-    if p.host_openrgb_paint_fade_ms == clamped {
-        return format!("openrgb tools fade: {clamped} ms");
-    }
-    p.host_openrgb_paint_fade_ms = clamped;
-    match p.save() {
-        Ok(()) => format!("openrgb tools fade: {} ms", p.host_openrgb_paint_fade_ms),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.host_openrgb_paint_fade_ms != clamped;
+        p.host_openrgb_paint_fade_ms = clamped;
+        (changed, format!("openrgb tools fade: {clamped} ms"))
+    })
 }
 
 // ── UNIVERSAL hands-off device list (Chroma AND OpenRGB) ────────────────────
@@ -1505,19 +1808,18 @@ pub fn host_paint_device_enabled(id: &str) -> bool {
 }
 
 pub fn set_host_paint_device(id: &str, enabled: bool) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    if enabled {
-        p.host_paint_disabled_devices.retain(|x| x != id);
-    } else if !p.host_paint_disabled_devices.iter().any(|x| x == id) {
-        p.host_paint_disabled_devices.push(id.to_string());
-    }
-    p.host_paint_disabled_devices.sort();
-    p.host_paint_disabled_devices.dedup();
-    match p.save() {
-        Ok(()) => "hands-off devices saved".into(),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let before = p.host_paint_disabled_devices.clone();
+        if enabled {
+            p.host_paint_disabled_devices.retain(|x| x != id);
+        } else if !p.host_paint_disabled_devices.iter().any(|x| x == id) {
+            p.host_paint_disabled_devices.push(id.to_string());
+        }
+        p.host_paint_disabled_devices.sort();
+        p.host_paint_disabled_devices.dedup();
+        let changed = p.host_paint_disabled_devices != before;
+        (changed, "hands-off devices saved".into())
+    })
 }
 
 // ── my-lighting-always-wins base priority ──────────────────────────────────
@@ -1526,17 +1828,16 @@ pub fn host_base_always_wins() -> bool {
 }
 
 pub fn set_host_base_always_wins(v: bool) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.host_base_always_wins = v;
-    match p.save() {
-        Ok(()) => if v {
+    mutate_async(|p| {
+        let changed = p.host_base_always_wins != v;
+        p.host_base_always_wins = v;
+        let msg = if v {
             "your lighting always wins — visitors paint underneath".into()
         } else {
             "visitors can paint over your lighting".into()
-        },
-        Err(e) => format!("save failed: {e}"),
-    }
+        };
+        (changed, msg)
+    })
 }
 
 // ── DPI flash colour cue ──────────────────────────────────────────────────
@@ -1561,13 +1862,11 @@ pub fn dpi_flash_enabled() -> bool {
 }
 
 pub fn set_dpi_flash_enabled(v: bool) -> String {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.dpi_flash_enabled = v;
-    match p.save() {
-        Ok(()) => format!("DPI flash {}", if v { "on" } else { "off" }),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.dpi_flash_enabled != v;
+        p.dpi_flash_enabled = v;
+        (changed, format!("DPI flash {}", if v { "on" } else { "off" }))
+    })
 }
 
 pub fn dpi_flash_mode() -> String {
@@ -1576,13 +1875,13 @@ pub fn dpi_flash_mode() -> String {
 
 pub fn set_dpi_flash_mode(v: &str) -> String {
     let mode = normalize_dpi_flash_mode(v);
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.dpi_flash_mode = mode.to_string();
-    match p.save() {
-        Ok(()) => format!("DPI flash colour: {mode}"),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.dpi_flash_mode != mode;
+        if changed {
+            p.dpi_flash_mode = mode.to_string();
+        }
+        (changed, format!("DPI flash colour: {mode}"))
+    })
 }
 
 pub fn dpi_flash_color() -> String {
@@ -1595,13 +1894,11 @@ pub fn set_dpi_flash_color(hex: &str) -> String {
         return "DPI flash colour must be 6 hex digits (e.g. 4af2b0)".to_string();
     }
     let clean = trimmed.to_ascii_lowercase();
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.dpi_flash_color.clone_from(&clean);
-    match p.save() {
-        Ok(()) => format!("DPI flash colour → #{clean}"),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.dpi_flash_color != clean;
+        p.dpi_flash_color.clone_from(&clean);
+        (changed, format!("DPI flash colour → #{clean}"))
+    })
 }
 
 pub fn dpi_flash_ms() -> u32 {
@@ -1610,13 +1907,11 @@ pub fn dpi_flash_ms() -> u32 {
 
 pub fn set_dpi_flash_ms(ms: u32) -> String {
     let clamped = ms.clamp(100, 3000);
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.dpi_flash_ms = clamped;
-    match p.save() {
-        Ok(()) => format!("DPI flash duration: {clamped} ms"),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.dpi_flash_ms != clamped;
+        p.dpi_flash_ms = clamped;
+        (changed, format!("DPI flash duration: {clamped} ms"))
+    })
 }
 
 pub fn dpi_flash_scope() -> String {
@@ -1625,16 +1920,19 @@ pub fn dpi_flash_scope() -> String {
 
 pub fn set_dpi_flash_scope(v: &str) -> String {
     let scope = normalize_dpi_flash_scope(v);
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.dpi_flash_scope = scope.to_string();
-    match p.save() {
-        Ok(()) => format!(
-            "DPI flash scope: {}",
-            if scope == "all" { "all lit devices" } else { "changed mouse" }
-        ),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.dpi_flash_scope != scope;
+        if changed {
+            p.dpi_flash_scope = scope.to_string();
+        }
+        (
+            changed,
+            format!(
+                "DPI flash scope: {}",
+                if scope == "all" { "all lit devices" } else { "changed mouse" }
+            ),
+        )
+    })
 }
 
 pub fn dpi_flash_brightness() -> u8 {
@@ -1643,13 +1941,11 @@ pub fn dpi_flash_brightness() -> u8 {
 
 pub fn set_dpi_flash_brightness(pct: u8) -> String {
     let clamped = pct.clamp(10, 100);
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.dpi_flash_brightness = clamped;
-    match p.save() {
-        Ok(()) => format!("DPI flash brightness: {clamped}%"),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.dpi_flash_brightness != clamped;
+        p.dpi_flash_brightness = clamped;
+        (changed, format!("DPI flash brightness: {clamped}%"))
+    })
 }
 
 pub fn dpi_flash_saturation() -> u8 {
@@ -1658,13 +1954,11 @@ pub fn dpi_flash_saturation() -> u8 {
 
 pub fn set_dpi_flash_saturation(pct: u8) -> String {
     let clamped = pct.clamp(0, 100);
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.dpi_flash_saturation = clamped;
-    match p.save() {
-        Ok(()) => format!("DPI flash saturation: {clamped}%"),
-        Err(e) => format!("save failed: {e}"),
-    }
+    mutate_async(|p| {
+        let changed = p.dpi_flash_saturation != clamped;
+        p.dpi_flash_saturation = clamped;
+        (changed, format!("DPI flash saturation: {clamped}%"))
+    })
 }
 
 /// Apply saturation (`0..=100`, desaturating toward the HSV value channel `max(r,g,b)`) and
@@ -1755,12 +2049,15 @@ pub fn remote_light_snapshot() -> Option<DeviceLight> {
         .cloned()
 }
 
-/// Persist the remote-only lighting state under `[lighting.remote]`.
+/// Persist the remote-only lighting state under `[lighting.remote]` (immediate in-memory +
+/// coalesced background flush).
 pub fn set_remote_light(state: DeviceLight) -> Result<(), String> {
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.lighting.insert(REMOTE_LIGHT_KEY.to_string(), state);
-    p.save()
+    mutate_async(|p| {
+        let key = REMOTE_LIGHT_KEY.to_string();
+        let changed = p.lighting.get(&key) != Some(&state);
+        p.lighting.insert(key, state);
+        (changed, Ok(()))
+    })
 }
 
 /// Read the saved lighting state for a device pid, or `None` if nothing's persisted for it.
@@ -1782,16 +2079,23 @@ pub fn device_light_snapshot(pid: u16) -> Option<DeviceLight> {
 pub fn refresh_lighting_snapshot() {
     let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let gen = PREFS_GEN.load(Ordering::Acquire);
-    let path = Prefs::path();
-    let fresh = Prefs::load();
-    *LIGHTING_SNAPSHOT.get_or_init(|| Mutex::new(BTreeMap::new()))
-        .lock().unwrap_or_else(std::sync::PoisonError::into_inner) = fresh.lighting.clone();
+    let path = resolved_prefs_path();
+    let fresh = <Prefs as neuron::salvage::SalvageLoad>::load();
     if PREFS_GEN.load(Ordering::Acquire) == gen {
         let snap = Arc::new(fresh);
-        let cell = PREFS_CACHE.get_or_init(|| Mutex::new((path.clone(), gen, Arc::clone(&snap))));
-        let mut guard = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if PREFS_GEN.load(Ordering::Acquire) == gen {
-            *guard = (path, gen, snap);
+        let mut store = prefs_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let clean = store.path != path
+            || (store.pending.is_none() && store.desired_rev == store.persisted_rev);
+        if PREFS_GEN.load(Ordering::Acquire) == gen && clean {
+            update_lighting_snapshot(&snap.lighting);
+            store.path = path;
+            store.gen = gen;
+            store.loaded = true;
+            store.on_disk = store.path.exists();
+            store.current = snap;
+            store.desired_rev = 0;
+            store.persisted_rev = 0;
+            store.pending = None;
         }
     }
 }
@@ -1799,19 +2103,21 @@ pub fn refresh_lighting_snapshot() {
 /// Mark the in-memory prefs cache stale so the next cached read reloads `app.toml` from disk.
 pub fn invalidate_cache() {
     PREFS_GEN.fetch_add(1, Ordering::AcqRel);
+    prefs_cv().notify_all();
 }
 
 /// Persist a device's lighting state (upsert by pid), preserving every sibling pref. Pid `0` is a
-/// no-op (nothing selected). Cheap by design — call it on user lighting changes, NEVER per animation
-/// frame.
+/// no-op (nothing selected). Updates authoritative memory immediately and flushes asynchronously.
 pub fn set_device_light(pid: u16, state: DeviceLight) -> Result<(), String> {
     if pid == 0 {
         return Ok(());
     }
-    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut p = Prefs::load();
-    p.lighting.insert(light_key(pid), state);
-    p.save()
+    mutate_async(|p| {
+        let key = light_key(pid);
+        let changed = p.lighting.get(&key) != Some(&state);
+        p.lighting.insert(key, state);
+        (changed, Ok(()))
+    })
 }
 
 #[cfg(test)]
@@ -1841,6 +2147,7 @@ mod tests {
                 for value in [false, true, false] { let _ = set_host_base_always_wins(value); }
             });
         });
+        assert!(flush_blocking(Duration::from_secs(2)), "async prefs flush timed out");
         let saved = Prefs::load();
         assert_eq!(saved.lighting[&light_key(0x0226)].fps, 30);
         assert!(!saved.host_base_always_wins);
@@ -1940,6 +2247,23 @@ mod tests {
         assert!(!host_base_always_wins());
     }
 
+    #[test]
+    fn host_haptic_permissions_and_gains_round_trip() {
+        let _g = cwd_guard();
+        assert!(host_haptic_device_enabled("pad-1"));
+        assert!((host_haptic_device_gain("pad-1") - 1.0).abs() < 1e-5);
+        set_host_haptic_device("pad-1", false);
+        set_host_haptic_device("PAD-1", false);
+        assert!(!host_haptic_device_enabled("pad-1"));
+        assert_eq!(host_haptic_disabled_devices().len(), 1);
+        set_host_haptic_device("pad-1", true);
+        assert!(host_haptic_device_enabled("pad-1"));
+        set_host_haptic_device_gain("pad-1", 0.4);
+        assert!((host_haptic_device_gain("PAD-1") - 0.4).abs() < 1e-5);
+        set_host_haptic_device_gain("pad-1", 1.0);
+        assert!(host_haptic_device_gains().is_empty());
+    }
+
     /// Lighting state persists per-device and reloads losslessly (fps + a multi-layer stack).
     #[test]
     fn explicit_empty_scene_is_distinct_from_old_empty_and_fps_only_records() {
@@ -1988,6 +2312,7 @@ mod tests {
             ],
         };
         set_device_light(pid, state).expect("save lighting");
+        assert!(flush_blocking(Duration::from_secs(2)));
         let back = device_light(pid).expect("lighting reloads");
         assert_eq!(back.fps, 12);
         assert!(back.legacy_data.is_none());
@@ -2049,6 +2374,7 @@ mod tests {
             ],
         };
         set_device_light(pid, state.clone()).expect("save multi-layer stack");
+        assert!(flush_blocking(Duration::from_secs(2)));
         let back = device_light(pid).expect("reload");
         assert_eq!(back.layers.len(), 2, "BOTH stacked layers must survive");
         assert_eq!(
@@ -2127,6 +2453,8 @@ mod tests {
             host_openrgb_client_addr: "192.168.1.50:6742".into(),
             haptics_profile: 2,
             haptics_intensity: 0.45,
+            host_haptic_disabled_devices: vec!["pad-a".into()],
+            host_haptic_device_gains: BTreeMap::from([("pad-b".into(), 0.35)]),
             lighting: d.lighting.clone(),
         };
         let body = toml::to_string_pretty(&want).unwrap();
@@ -2176,6 +2504,7 @@ mod tests {
         assert_eq!(migrated.layers[0].pattern, "vitals");
         // and a re-save drops the old field for good (legacy_data is skip_serializing).
         set_device_light(pid, migrated).expect("save migrated");
+        assert!(flush_blocking(Duration::from_secs(2)));
         assert!(
             !std::fs::read_to_string(Prefs::path()).unwrap().contains("data ="),
             "the legacy `data` key must not be re-serialized"
@@ -2231,6 +2560,7 @@ mod tests {
             },
         )
         .unwrap();
+        assert!(flush_blocking(Duration::from_secs(2)));
         let p = Prefs::load();
         assert!(!p.start_minimized, "sibling pref survives the lighting write");
         assert_eq!(p.ui_accent, "ff8800");
@@ -2444,4 +2774,149 @@ mod tests {
         assert_eq!(got.fps, 24);
         assert!(got.scene_set);
     }
+
+    /// Neuron on Caffeine responsiveness invariant: even when storage is deliberately stalled
+    /// (simulated 300ms flush delay per write), rapid preference toggles/accents/sliders must
+    /// return in well under 16ms (targeting <1ms), reflect immediately in getters, coalesce into
+    /// a tiny number of physical disk writes, and land the exact final revision on `flush_blocking`.
+    #[test]
+    fn slow_storage_never_blocks_pref_mutations_and_coalesces_writes() {
+        struct DelayReset;
+        impl Drop for DelayReset {
+            fn drop(&mut self) {
+                TEST_PERSIST_DELAY_MS.store(0, Ordering::Release);
+            }
+        }
+        let _g = cwd_guard();
+        // Warm initial load before injecting write delay.
+        let _ = ui_accent();
+        let _reset = DelayReset;
+        TEST_PERSIST_WRITES.store(0, Ordering::Release);
+        TEST_PERSIST_DELAY_MS.store(300, Ordering::Release);
+
+        let mut max_us: u128 = 0;
+        let burst_start = Instant::now();
+        for i in 0..40u32 {
+            let t0 = Instant::now();
+            let hex = format!("{:06x}", 0x10_0000 + i * 0x01_0101);
+            let _ = set_ui_accent(&hex);
+            let _ = set_phoenix(i % 2 == 0);
+            let _ = set_notif_volume((i as f32) / 40.0);
+            let _ = set_host_chroma_paint_strength((i % 100) as u8);
+            assert_eq!(ui_accent(), hex, "authoritative in-memory getter must update immediately");
+            assert_eq!(phoenix(), i % 2 == 0);
+            let elapsed_us = t0.elapsed().as_micros();
+            if elapsed_us > max_us {
+                max_us = elapsed_us;
+            }
+        }
+        let total_burst_ms = burst_start.elapsed().as_millis();
+        // 160 mutations while storage takes 300ms/write: total burst must finish well below ONE
+        // slow disk flush (< 100ms, vs 48,000ms if synchronous!).
+        assert!(
+            total_burst_ms < 150,
+            "160 pref mutations took {total_burst_ms}ms (max single iter {max_us}us) — UI thread blocked on storage!"
+        );
+
+        // Flush and verify exact final revision landed on disk with coalesced write count.
+        assert!(flush_blocking(Duration::from_secs(5)), "flush_blocking timed out");
+        let physical_writes = TEST_PERSIST_WRITES.load(Ordering::Acquire);
+        assert!(
+            (1..=4).contains(&physical_writes),
+            "expected coalesced disk writes (1..=4) for 160 rapid mutations, got {physical_writes}"
+        );
+        let on_disk = Prefs::load();
+        assert_eq!(on_disk.ui_accent, format!("{:06x}", 0x10_0000 + 39 * 0x01_0101));
+        assert!(!on_disk.phoenix);
+        assert_eq!(on_disk.host_chroma_paint_strength, 39);
+    }
+
+    #[derive(Clone, Debug)]
+    enum PrefsPropOp {
+        SetAccent(u32),
+        SetPhoenix(bool),
+        SetChromaStrength(u8),
+        SaveSnapshot(u8),
+        InvalidateCache,
+        StallMs(u64),
+        FlushMs(u64),
+    }
+
+    fn prefs_op_strategy() -> proptest::strategy::BoxedStrategy<PrefsPropOp> {
+        use proptest::prelude::*;
+        prop_oneof![
+            5 => (0u32..0xFF_FFFF).prop_map(PrefsPropOp::SetAccent),
+            4 => any::<bool>().prop_map(PrefsPropOp::SetPhoenix),
+            4 => (0u8..=100).prop_map(PrefsPropOp::SetChromaStrength),
+            2 => (0u8..=100).prop_map(PrefsPropOp::SaveSnapshot),
+            1 => Just(PrefsPropOp::InvalidateCache),
+            2 => prop_oneof![Just(0u64), Just(2u64), Just(5u64), Just(10u64)].prop_map(PrefsPropOp::StallMs),
+            2 => prop_oneof![Just(1u64), Just(30u64)].prop_map(PrefsPropOp::FlushMs),
+        ]
+        .boxed()
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(20))]
+        #[test]
+        fn prefs_async_persistence_proptest(
+            ops in proptest::collection::vec(prefs_op_strategy(), 1..30)
+        ) {
+            struct ResetTestPersist;
+            impl Drop for ResetTestPersist {
+                fn drop(&mut self) {
+                    TEST_PERSIST_DELAY_MS.store(0, Ordering::Release);
+                    let _ = flush_blocking(Duration::from_secs(2));
+                }
+            }
+            let _cwd = crate::testsupport::cwd_guard("prefs_async_persistence_proptest");
+            let _reset = ResetTestPersist;
+            TEST_PERSIST_DELAY_MS.store(0, Ordering::Release);
+            TEST_PERSIST_WRITES.store(0, Ordering::Release);
+
+            for op in ops {
+                match op {
+                    PrefsPropOp::SetAccent(rgb) => {
+                        let hex = format!("{rgb:06x}");
+                        set_ui_accent(&hex);
+                        // Authoritative in-memory read must reflect mutation immediately, zero disk wait.
+                        proptest::prop_assert_eq!(ui_accent(), hex);
+                    }
+                    PrefsPropOp::SetPhoenix(v) => {
+                        set_phoenix(v);
+                        proptest::prop_assert_eq!(phoenix(), v);
+                    }
+                    PrefsPropOp::SetChromaStrength(v) => {
+                        set_host_chroma_paint_strength(v);
+                        proptest::prop_assert_eq!(host_chroma_paint_strength(), v);
+                    }
+                    PrefsPropOp::SaveSnapshot(v) => {
+                        let mut snap = Prefs::load_cached();
+                        snap.host_chroma_paint_strength = v;
+                        let _ = snap.save();
+                    }
+                    PrefsPropOp::InvalidateCache => {
+                        invalidate_cache();
+                    }
+                    PrefsPropOp::StallMs(ms) => {
+                        TEST_PERSIST_DELAY_MS.store(ms, Ordering::Release);
+                    }
+                    PrefsPropOp::FlushMs(ms) => {
+                        let _ = flush_blocking(Duration::from_millis(ms));
+                    }
+                }
+            }
+
+            // Clear artificial stall and verify clean quiescence + on-disk agreement with cache.
+            TEST_PERSIST_DELAY_MS.store(0, Ordering::Release);
+            proptest::prop_assert!(flush_blocking(Duration::from_secs(2)), "flush_blocking timed out");
+            proptest::prop_assert!(last_persist_error().is_none(), "unexpected persist error");
+            let cached = Prefs::load_cached();
+            let on_disk = Prefs::load();
+            proptest::prop_assert_eq!(on_disk.ui_accent, cached.ui_accent);
+            proptest::prop_assert_eq!(on_disk.phoenix, cached.phoenix);
+            proptest::prop_assert_eq!(on_disk.host_chroma_paint_strength, cached.host_chroma_paint_strength);
+        }
+    }
+
 }

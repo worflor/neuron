@@ -96,13 +96,21 @@ fn end_capture_without_window() {
 pub fn cancel() {
     CAPTURE_ACTIVE.store(false, Ordering::Relaxed);
     CANCEL_HOVERED.store(false, Ordering::Relaxed);
+    RECORDING.store(0, Ordering::Relaxed);
     neuron::intercept::set_paused(false);
     crate::buttonfw::capture_ended();
-    // Drop pending control handler so any already-posted worker completion cannot bind after cancel.
+    // Bump generation and drop ALL pending handlers (ctl, chord, seq) so an already-posted
+    // `invoke_from_event_loop` completion from a cancelled worker can never fire on the UI thread.
+    GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
+    CHORD_HANDLER.with(|h| *h.borrow_mut() = None);
     CTL_HANDLER.with(|h| *h.borrow_mut() = None);
+    SEQ_HANDLER.with(|h| *h.borrow_mut() = None);
     CAP_WINDOW.with(|c| {
         if let Some(app) = c.borrow().as_ref().and_then(slint::Weak::upgrade) {
-            app.global::<State>().set_capture_allows_left_click(false);
+            let st = app.global::<State>();
+            st.set_capture_active(false);
+            st.set_capture_prompt("".into());
+            st.set_capture_allows_left_click(false);
         }
     });
     CANCEL.with(|c| {
@@ -923,5 +931,17 @@ mod tests {
         cancel();
         finish_ctl(gen, Some((0x09, 1, None)));
         assert!(!called.load(Ordering::SeqCst), "cancelled session must reject late finish_ctl");
+    }
+
+    #[test]
+    fn cancel_bumps_generation_and_clears_chord_and_seq_handlers() {
+        let before = GENERATION.with(std::cell::Cell::get);
+        CHORD_HANDLER.with(|h| *h.borrow_mut() = Some(Box::new(|_, _, _, _| {})));
+        SEQ_HANDLER.with(|h| *h.borrow_mut() = Some(Box::new(|_, _| {})));
+        cancel();
+        let after = GENERATION.with(std::cell::Cell::get);
+        assert_ne!(before, after, "cancel() must bump GENERATION to invalidate in-flight completions");
+        assert!(CHORD_HANDLER.with(|h| h.borrow().is_none()), "cancel() must drop CHORD_HANDLER");
+        assert!(SEQ_HANDLER.with(|h| h.borrow().is_none()), "cancel() must drop SEQ_HANDLER");
     }
 }

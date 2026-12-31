@@ -2245,8 +2245,17 @@ impl SwitchHapticsRegistry {
     }
 
     fn sink_for(&self, device: &str) -> Option<Arc<SwitchHdRumbleSink>> {
-        let paths = Self::connected_paths();
         let norm = device.to_ascii_lowercase();
+        {
+            let guard = self
+                .sinks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.get(&norm).cloned() {
+                return Some(existing);
+            }
+        }
+        let paths = Self::connected_paths();
         let mut guard = self
             .sinks
             .lock()
@@ -2261,6 +2270,15 @@ impl SwitchHapticsRegistry {
         let sink = Arc::new(SwitchHdRumbleSink::for_device_path(key, path));
         guard.insert(norm, Arc::clone(&sink));
         Some(sink)
+    }
+
+    fn evict(&self, device: &str) {
+        let norm = device.to_ascii_lowercase();
+        let mut guard = self
+            .sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&norm);
     }
 }
 
@@ -2371,8 +2389,17 @@ impl WiimoteHapticsRegistry {
     }
 
     fn sink_for(&self, device: &str) -> Option<Arc<WiimoteHapticsSink>> {
-        let paths = Self::connected_paths();
         let norm = device.to_ascii_lowercase();
+        {
+            let guard = self
+                .sinks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.get(&norm).cloned() {
+                return Some(existing);
+            }
+        }
+        let paths = Self::connected_paths();
         let mut guard = self
             .sinks
             .lock()
@@ -2388,6 +2415,15 @@ impl WiimoteHapticsRegistry {
         guard.insert(norm, Arc::clone(&sink));
         Some(sink)
     }
+
+    fn evict(&self, device: &str) {
+        let norm = device.to_ascii_lowercase();
+        let mut guard = self
+            .sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&norm);
+    }
 }
 
 impl crate::haptics::Sink for WiimoteHapticsRegistry {
@@ -2401,7 +2437,11 @@ impl crate::haptics::Sink for WiimoteHapticsRegistry {
         let Some(sink) = self.sink_for(device) else {
             return false;
         };
-        sink.set(device, rumble)
+        let ok = sink.set(device, rumble);
+        if !ok {
+            self.evict(device);
+        }
+        ok
     }
 }
 
@@ -2418,7 +2458,11 @@ impl crate::haptics::WidebandSink for SharedSwitchHaptics {
         let Some(sink) = self.0.sink_for(device) else {
             return false;
         };
-        sink.set_wideband(device, sample)
+        let ok = sink.set_wideband(device, sample);
+        if !ok {
+            self.0.evict(device);
+        }
+        ok
     }
 
     fn wideband_devices(&self) -> Vec<String> {
@@ -2440,7 +2484,11 @@ impl crate::haptics::Sink for SharedSwitchHaptics {
         let Some(sink) = self.0.sink_for(device) else {
             return false;
         };
-        sink.set(device, rumble)
+        let ok = sink.set(device, rumble);
+        if !ok {
+            self.0.evict(device);
+        }
+        ok
     }
 }
 
@@ -2460,12 +2508,54 @@ pub fn register_switch_haptics() {
 static RECONCILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static RECONCILE_PENDING: AtomicBool = AtomicBool::new(false);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WiiUProSessionOutcome {
+    Streaming,
+    NeedsRetry,
+    OtherExtension,
+}
+
+/// Probe a `057E:0330` endpoint, activate the Wii U Pro layout only on `0x04A400FA` match,
+/// set Player 1 LED solid (`0x11`) so the flashing indicator stops, and verify continuous `0x34`
+/// reporting (`0x12`) with one bounded retry.
+fn configure_wiiu_pro_session(w: &WiimoteBackend, key: &str) -> WiiUProSessionOutcome {
+    match w.probe_extension(true) {
+        Ok(WiimoteExtension::WiiUProController) => {
+            crate::layout::activate(key);
+            // Stop the default 4-LED reconnect blink once the controller is claimed.
+            let _ = w.set_player_leds(0x01);
+            let mut buf = [0u8; 32];
+            for attempt in 0..2 {
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                if w.set_data_reporting_mode(true, WIIMOTE_IN_CORE_EXT19).is_ok() {
+                    for _ in 0..4 {
+                        if w.transport
+                            .read_input(&mut buf, 60)
+                            .is_ok_and(|n| n >= 14 && buf[0] == WIIMOTE_IN_CORE_EXT19)
+                        {
+                            return WiiUProSessionOutcome::Streaming;
+                        }
+                    }
+                }
+            }
+            WiiUProSessionOutcome::NeedsRetry
+        }
+        Ok(_) => {
+            crate::layout::deactivate(key);
+            WiiUProSessionOutcome::OtherExtension
+        }
+        Err(_) => WiiUProSessionOutcome::NeedsRetry,
+    }
+}
+
 /// Reconcile connected Nintendo controllers (serialized across startup and hotplug arrivals):
 /// - Switch-family controllers: wake a silent USB unit automatically (under `safety::gate_write`),
 ///   then load read-only SPI stick/IMU calibration into [`crate::layout`].
 /// - Shared-PID `057E:0330` units: verify `0x04A400FA` before activating the Wii U Pro `0x34`
-///   layout (leaving Wii Remote Plus `0x30`/`0x31` reports untouched) and re-enable `0x34`
-///   continuous reporting if a Wii U Pro woke in core mode.
+///   layout (leaving Wii Remote Plus `0x30`/`0x31` reports untouched), set Player 1 LED solid
+///   (`0x11`), and verify continuous `0x34` reporting (`0x12`) with a bounded settle retry.
 pub fn reconcile_connected_controllers() {
     let Ok(_guard) = RECONCILE_LOCK.lock() else {
         return;
@@ -2525,15 +2615,13 @@ pub fn reconcile_connected_controllers() {
                 continue;
             }
             let w = WiimoteBackend::new(tx, NintendoModel::WiimoteTr);
-            match w.probe_extension(true) {
-                Ok(WiimoteExtension::WiiUProController) => {
-                    crate::layout::activate(&key);
-                    if !streaming_ext19 {
-                        let _ = w.set_data_reporting_mode(true, WIIMOTE_IN_CORE_EXT19);
-                    }
+            if configure_wiiu_pro_session(&w, &key) == WiiUProSessionOutcome::NeedsRetry {
+                // Bluetooth HID pipes can take an extra beat after GIDC_ARRIVAL.
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                if let Ok(retry_tx) = crate::transport::open_path(&d.path) {
+                    let retry_w = WiimoteBackend::new(retry_tx.into(), NintendoModel::WiimoteTr);
+                    let _ = configure_wiiu_pro_session(&retry_w, &key);
                 }
-                Ok(_) => crate::layout::deactivate(&key),
-                Err(_) => {}
             }
         }
     }
@@ -3081,6 +3169,72 @@ mod tests {
             NintendoModel::WiimoteTr,
         );
         assert_eq!(w.probe_extension(false).unwrap(), WiimoteExtension::WiiUProController);
+    }
+
+    #[test]
+    fn configure_wiiu_pro_session_lights_led1_and_retries_continuous_ext19() {
+        use std::sync::Mutex;
+        struct SessionMock {
+            writes: Mutex<Vec<Vec<u8>>>,
+            replies: Mutex<Vec<Vec<u8>>>,
+            mode_attempts: Mutex<u32>,
+        }
+        impl Transport for SessionMock {
+            fn set_feature(&self, _buf: &[u8]) -> Result<()> { Ok(()) }
+            fn get_feature(&self, _buf: &mut [u8]) -> Result<usize> { Ok(0) }
+            fn write_output(&self, buf: &[u8]) -> Result<()> {
+                self.writes.lock().unwrap().push(buf.to_vec());
+                if buf.len() >= 7 && buf[0] == WIIMOTE_OUT_READ_MEM {
+                    let mut rep = vec![0u8; 22];
+                    rep[0] = WIIMOTE_IN_READ_DATA;
+                    rep[3] = 5 << 4;
+                    rep[4] = buf[3];
+                    rep[5] = buf[4];
+                    rep[6..12].copy_from_slice(&[0x00, 0x00, 0xA4, 0x20, 0x01, 0x20]);
+                    self.replies.lock().unwrap().push(rep);
+                } else if buf.len() >= 3 && buf[0] == WIIMOTE_OUT_DATA_MODE {
+                    let mut a = self.mode_attempts.lock().unwrap();
+                    *a += 1;
+                    // Drop the first 0x34 reply to prove retry verifies actual streaming.
+                    if *a >= 2 {
+                        let mut rep = vec![0u8; 22];
+                        rep[0] = WIIMOTE_IN_CORE_EXT19;
+                        self.replies.lock().unwrap().push(rep);
+                    }
+                }
+                Ok(())
+            }
+            fn read_input(&self, buf: &mut [u8], _timeout_ms: u32) -> Result<usize> {
+                let mut q = self.replies.lock().unwrap();
+                if !q.is_empty() {
+                    let r = q.remove(0);
+                    let n = r.len().min(buf.len());
+                    buf[..n].copy_from_slice(&r[..n]);
+                    return Ok(n);
+                }
+                bail!("no reply")
+            }
+        }
+        let key = "mock:wiiu-session-led1-retry";
+        crate::layout::deactivate(key);
+        let tx = Arc::new(SessionMock {
+            writes: Mutex::new(Vec::new()),
+            replies: Mutex::new(Vec::new()),
+            mode_attempts: Mutex::new(0),
+        });
+        let w = WiimoteBackend::new(tx.clone(), NintendoModel::WiimoteTr);
+        assert_eq!(configure_wiiu_pro_session(&w, key), WiiUProSessionOutcome::Streaming);
+        assert!(crate::layout::is_active(key));
+        let writes = tx.writes.lock().unwrap();
+        assert!(writes.iter().any(|p| p.as_slice() == [WIIMOTE_OUT_LEDS, 0x10]));
+        assert_eq!(
+            writes
+                .iter()
+                .filter(|p| p.as_slice() == [WIIMOTE_OUT_DATA_MODE, 0x04, WIIMOTE_IN_CORE_EXT19])
+                .count(),
+            2
+        );
+        crate::layout::deactivate(key);
     }
 
     #[test]

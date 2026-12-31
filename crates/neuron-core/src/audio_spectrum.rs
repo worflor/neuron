@@ -540,13 +540,21 @@ impl Chan {
     /// instantaneous peaks, answer the normalized 0..=1 level. `inst_energy == 0` (gated silence)
     /// drains the integrator smoothly to dark.
     fn step(&mut self, inst_energy: f32, dt: f32) -> f32 {
+        let inst_energy = if inst_energy.is_finite() && inst_energy > 0.0 {
+            inst_energy
+        } else {
+            0.0
+        };
+        if !self.energy.is_finite() {
+            self.energy = 0.0;
+        }
         let k = 1.0 - (-dt / INTEG_TAU_S).exp();
         self.energy += (inst_energy - self.energy) * k;
         let ceil = self.agc.step(
             if inst_energy > 0.0 { 10.0 * inst_energy.log10() } else { f32::MIN },
             dt,
         );
-        if self.energy < 1e-11 {
+        if !self.energy.is_finite() || self.energy < 1e-11 {
             // Flush-to-zero floor: without resetting the FIELD (not just the returned
             // level), a silence tail keeps multiplying `energy` toward 0 forever, spending
             // many ticks with it parked in f32's SUBNORMAL range (below ~1.18e-38) even
@@ -626,7 +634,13 @@ fn analyze(ring: &[f32], rate: u32, dt: f32, st: &mut Loudness) -> Signal {
         // and positive dB spectral flux (beat/onset).
         let mut weighted = 0.0f32;
         for (i, &d) in dbs.iter().enumerate() {
+            if !d.is_finite() {
+                continue;
+            }
             let e = 10f32.powf(d / 10.0);
+            if !e.is_finite() {
+                continue;
+            }
             inst_band_e[i] = e;
             weighted += e * i as f32 / (BANDS - 1) as f32;
             for (r, &(lo, hi)) in REGION_BANDS.iter().enumerate() {
@@ -642,9 +656,15 @@ fn analyze(ring: &[f32], rate: u32, dt: f32, st: &mut Loudness) -> Signal {
             }
         }
         let centroid = weighted / region_energy[0].max(1e-12); // region 0 = the full mix
-        let stretched = ((centroid - TONE_LO) / (TONE_HI - TONE_LO)).clamp(0.0, 1.0);
-        let kt = 1.0 - (-dt / TONE_TAU_S).exp();
-        st.tone += (stretched - st.tone) * kt;
+        if centroid.is_finite() {
+            let stretched = ((centroid - TONE_LO) / (TONE_HI - TONE_LO)).clamp(0.0, 1.0);
+            if !st.tone.is_finite() {
+                st.tone = stretched;
+            } else {
+                let kt = 1.0 - (-dt / TONE_TAU_S).exp();
+                st.tone += (stretched - st.tone) * kt;
+            }
+        }
     } else {
         st.prev_band_db.fill(GATE_DB);
     }
@@ -1369,4 +1389,36 @@ mod tests {
         assert!(hi_top > 0.5, "6 kHz sine should light high bands: {hi_top}");
         assert!(hi_low < 0.05, "6 kHz sine should not leak into low bands: {hi_low}");
     }
+
+    #[test]
+    fn nan_samples_never_poison_chan_or_tone() {
+        let rate = 48_000u32;
+        let mut st = Loudness::new();
+        let mut dirty = vec![0.0f32; FFT_N];
+        for (i, sample) in dirty.iter_mut().enumerate() {
+            *sample = if i % 37 == 0 {
+                f32::NAN
+            } else {
+                0.35 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / rate as f32).sin()
+            };
+        }
+        let s1 = analyze(&dirty, rate, 0.016, &mut st);
+        assert!(s1.levels.iter().all(|v| v.is_finite()));
+        assert!(s1.bands.iter().all(|v| v.is_finite()));
+        assert!(s1.tone.is_finite() && s1.onset.is_finite());
+        assert!(st.tone.is_finite());
+        assert!(st.chans.iter().all(|c| c.energy.is_finite()));
+
+        // Follow with a clean sine wave and verify the analyzer recovers normally.
+        let clean: Vec<f32> = (0..FFT_N)
+            .map(|i| 0.4 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / rate as f32).sin())
+            .collect();
+        let mut s2 = Signal::default();
+        for _ in 0..10 {
+            s2 = analyze(&clean, rate, 0.016, &mut st);
+        }
+        assert!(s2.levels[0].is_finite() && s2.levels[0] > 0.1, "expected clean recovery: {}", s2.levels[0]);
+        assert!(s2.tone.is_finite());
+    }
+
 }

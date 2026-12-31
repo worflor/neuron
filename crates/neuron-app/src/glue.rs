@@ -22,8 +22,8 @@ use crate::migrate;
 use crate::runtime::{self, AppRuntime};
 use crate::ui::{
     AppRuleRow, AppWindow, BadgeView, BeaconMacro, ChromaDeviceRow, ChromaStreamRow, SurfaceOwnerRow, CheckCell, CheckLine, ClipboardOperationRow, ClipboardVariable, DeviceRow, DiagRow, EffectParam,
-    EffectRow, EffectTileMeta, GlyphChip, ImportLine, KnobRow, LightingLayerChoice, LightingPresetChoice, MacroBlock, MacroCard, MaterialCard, OrganRow,
-    PingKind, PocketCard, ProfileRow, RadialSector, RhythmBindRow, RuleRow, SpectrumFrame, GradientPreset, PairChip,
+    EffectRow, EffectTileMeta, GlyphChip, HapticDeviceRow, ImportLine, KnobRow, LightingLayerChoice, LightingPresetChoice, MacroBlock, MacroCard, MaterialCard, OrganRow,
+    ParticleItem, PingKind, PocketCard, ProfileRow, RadialSector, RhythmBindRow, RuleRow, SpectrumFrame, GradientPreset, PairChip,
     SpectrumStop, LightingStackRow,
     DeviceActions, State, Theme,
 };
@@ -963,7 +963,7 @@ fn ping_slot(k: neuron::confirm::Kind) -> (u8, u8) {
 /// domain row. Rows update IN PLACE once a model exists (hover survives a toggle); a model is only
 /// rebuilt when its kind count changes (a new build with a new kind).
 fn refresh_ping_kinds(app: &AppWindow) {
-    let prefs = crate::prefs::Prefs::load();
+    let prefs = crate::prefs::Prefs::load_cached();
     let mut kinds = neuron::confirm::Kind::ALL;
     kinds.sort_by_key(|k| ping_slot(*k));
     let mut domains: [Vec<PingKind>; 3] = Default::default();
@@ -2203,17 +2203,64 @@ pub fn install(app: &AppWindow) -> SharedRt {
     });
     // audio endpoint volume/mute for the SELECTED mic/output — acts on that endpoint by id, not the
     // system default (so picking "Razer Seiren" and dragging only moves the Seiren).
+    enum AudioCtlCmd {
+        SetVolume { gen: u64, id: String, vol: f32 },
+        ToggleMute { id: String, is_mic_kind: bool, back: slint::Weak<AppWindow> },
+    }
+    static AUDIO_CTL_SVC: crate::worker::Service<AudioCtlCmd> = crate::worker::Service::new();
+    static AUDIO_VOL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn audio_ctl_tx() -> Option<std::sync::mpsc::Sender<AudioCtlCmd>> {
+        crate::worker::service_sender(&AUDIO_CTL_SVC, "neuron-audio-ctl", |rx| {
+            crate::worker::drain(rx, "neuron-audio-ctl", |cmd| match cmd {
+                AudioCtlCmd::SetVolume { gen, id, vol } => {
+                    if AUDIO_VOL_GEN.load(std::sync::atomic::Ordering::Acquire) != gen {
+                        return;
+                    }
+                    if let Some(ctl) = neuron::audio::VolumeCtl::open(&id) {
+                        ctl.set_volume(vol);
+                    }
+                }
+                AudioCtlCmd::ToggleMute { id, is_mic_kind, back } => {
+                    let Some(ctl) = neuron::audio::VolumeCtl::open(&id) else { return };
+                    let is_default_mic = is_mic_kind
+                        && neuron::audio::resolve_capture(None).is_some_and(|e| e.id == id);
+                    let muted = ctl.toggle_mute();
+                    if is_default_mic {
+                        neuron::mic_state::note_self_mute_write();
+                        publish_mic_state(muted);
+                    }
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = back.upgrade() {
+                            let st = app.global::<State>();
+                            if selected_audio_id(&st).as_deref() == Some(id.as_str()) {
+                                st.set_device_muted(muted);
+                                patch_selected_audio_detail(&st);
+                            }
+                            st.set_status_line(
+                                if muted { "endpoint muted" } else { "endpoint unmuted" }.into(),
+                            );
+                        }
+                    });
+                }
+            });
+        })
+    }
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
         app.global::<State>().on_set_device_volume(move |v| {
             if let Some(app) = w.upgrade() {
                 let st = app.global::<State>();
                 if let Some(id) = selected_audio_id(&st) {
-                    if let Some(ctl) = neuron::audio::VolumeCtl::open(&id) {
-                        ctl.set_volume((v / 100.0).clamp(0.0, 1.0));
-                        st.set_device_volume(v);
-                        patch_selected_audio_detail(&st);
-                    }
+                    st.set_device_volume(v);
+                    patch_selected_audio_detail(&st);
+                    let gen = AUDIO_VOL_GEN
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                        .wrapping_add(1);
+                    if let Some(tx) = audio_ctl_tx() { let _ = tx.send(AudioCtlCmd::SetVolume {
+                        gen,
+                        id,
+                        vol: (v / 100.0).clamp(0.0, 1.0),
+                    }); }
                 }
             }
         });
@@ -2224,32 +2271,13 @@ pub fn install(app: &AppWindow) -> SharedRt {
             if let Some(app) = w.upgrade() {
                 let st = app.global::<State>();
                 if let Some(id) = selected_audio_id(&st) {
-                    if let Some(ctl) = neuron::audio::VolumeCtl::open(&id) {
-                        // Is this the DEFAULT capture endpoint — the one the mic-tap detector samples
-                        // and the pill represents? A toggle on a non-default mic row or an OUTPUT
-                        // endpoint touches neither.
-                        let is_default_mic = st.get_selected_device_kind() == "mic"
-                            && neuron::audio::resolve_capture(None).is_some_and(|e| e.id == id);
-                        let muted = ctl.toggle_mute(); // a toggle always changes state
-                        if is_default_mic {
-                            // Open the self-write window (a toggle IS a real transition) so the
-                            // detector doesn't fire MicTap for our own write; the ~1s window opens
-                            // well inside the ~400ms cache lag, so no race. Then push the pill so the
-                            // UI reflects it instantly rather than waiting for the poll.
-                            neuron::mic_state::note_self_mute_write();
-                            publish_mic_state(muted);
-                        }
-                        st.set_device_muted(muted);
-                        patch_selected_audio_detail(&st);
-                        st.set_status_line(
-                            if muted {
-                                "endpoint muted".to_string()
-                            } else {
-                                "endpoint unmuted".to_string()
-                            }
-                            .into(),
-                        );
-                    }
+                    let is_mic_kind = st.get_selected_device_kind() == "mic";
+                    st.set_status_line("toggling mute…".into());
+                    if let Some(tx) = audio_ctl_tx() { let _ = tx.send(AudioCtlCmd::ToggleMute {
+                        id,
+                        is_mic_kind,
+                        back: app.as_weak(),
+                    }); }
                 }
             }
         });
@@ -2296,6 +2324,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
             submit_status_io(
                 &w,
                 &sh,
+                Some(runtime::OpKind::Dpi),
                 move |t| runtime::apply_dpi_target(&t, v as u16),
                 |_app, _sh, _target, msg| msg,
             );
@@ -2310,6 +2339,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
             submit_status_io(
                 &w,
                 &sh,
+                Some(runtime::OpKind::Polling),
                 move |t| runtime::apply_polling_target(&t, v as u32),
                 move |app, sh, target, (msg, actual)| {
                     let st = app.global::<State>();
@@ -2330,6 +2360,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
             submit_status_io(
                 &w,
                 &sh,
+                Some(runtime::OpKind::Brightness),
                 move |t| runtime::apply_brightness_target(&t, v as u8),
                 |_app, _sh, _target, msg| msg,
             );
@@ -2395,8 +2426,10 @@ pub fn install(app: &AppWindow) -> SharedRt {
             let applied = target.clone();
             let profile_name = sh.borrow().rt.active_profile.clone();
             let profile_stages = req.dpi_stages.clone();
+            let key = target.io_key(runtime::OpKind::ApplyFeel);
             let w2 = w.clone();
-            if let Err(e) = runtime::submit_device_io(
+            if let Err(e) = runtime::submit_device_io_keyed(
+                Some(key),
                 move || {
                     let mut res = runtime::apply_feel_target(&target, req);
                     let mut profile_saved = false;
@@ -2525,6 +2558,12 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_purge_synapse(move || {
             if let Some(app) = w.upgrade() {
                 let st = app.global::<State>();
+                if st.get_host_wyvrn_preview_missing() {
+                    let msg = "preview mode — exit preview to stop real Razer software";
+                    st.set_purge_status(msg.into());
+                    st.set_status_line(msg.into());
+                    return;
+                }
                 #[cfg(windows)]
                 {
                     use crate::purge::Outcome;
@@ -2532,12 +2571,15 @@ pub fn install(app: &AppWindow) -> SharedRt {
                         Outcome::Done { killed, stopped, demoted }
                             if killed == 0 && stopped == 0 && demoted == 0 =>
                         {
+                            crate::host::request_synapse_recheck();
                             "no Synapse left — already clean".to_string()
                         }
                         Outcome::Done { killed, stopped, demoted } => {
+                            crate::host::request_synapse_recheck();
                             format!("purged Synapse — set {demoted} service(s) to manual + stopped {stopped}, killed {killed} process(es)")
                         }
                         Outcome::Elevating => {
+                            crate::host::request_synapse_recheck();
                             "requesting admin to purge SYSTEM services… (approve the UAC prompt)".to_string()
                         }
                         Outcome::Failed(why) => why.to_string(),
@@ -2586,6 +2628,165 @@ pub fn install(app: &AppWindow) -> SharedRt {
         });
     });
     bind(app, &shared, |app, sh| {
+        type EffectGenKey = (u16, String, String);
+
+        struct PendingEffectWait {
+            target: runtime::DeviceTarget,
+            name: String,
+            col: neuron::lighting::Rgb,
+            idx: i32,
+            tokens: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+            deadline: std::time::Instant,
+            w: slint::Weak<AppWindow>,
+            gen: u64,
+        }
+
+        struct EffectWaitState {
+            pending: std::collections::HashMap<EffectGenKey, PendingEffectWait>,
+            started: bool,
+        }
+
+        static EFFECT_GENS: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<EffectGenKey, u64>>,
+        > = std::sync::OnceLock::new();
+        static EFFECT_WAITER: std::sync::OnceLock<(
+            std::sync::Mutex<EffectWaitState>,
+            std::sync::Condvar,
+        )> = std::sync::OnceLock::new();
+
+        fn is_latest_effect(k: &EffectGenKey, g: u64) -> bool {
+            EFFECT_GENS.get().is_some_and(|m| {
+                m.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(k)
+                    .copied()
+                    == Some(g)
+            })
+        }
+
+        fn submit_effect_now(
+            target: runtime::DeviceTarget,
+            name: String,
+            col: neuron::lighting::Rgb,
+            idx: i32,
+            w_done: slint::Weak<AppWindow>,
+            gen_key: EffectGenKey,
+            gen: u64,
+        ) -> Result<(), String> {
+            let applied = target.clone();
+            let io_key = target.io_key(runtime::OpKind::ApplyEffect);
+            runtime::submit_device_io_keyed(
+                Some(io_key),
+                move || runtime::apply_effect_target(&target, &name, col),
+                move |result| {
+                    if !is_latest_effect(&gen_key, gen) {
+                        return;
+                    }
+                    if let Some(app) = w_done.upgrade() {
+                        let st = app.global::<State>();
+                        let (msg, ok) = result.unwrap_or_else(|e| (e.into(), false));
+                        // the accent marks what the device is ACTUALLY running — only on success.
+                        if ok
+                            && UI_SHARED.with(|s| {
+                                s.borrow()
+                                    .as_ref()
+                                    .is_some_and(|sh| applied.is_selected_in(&sh.borrow().rt))
+                            })
+                        {
+                            st.set_applied_effect(idx);
+                        }
+                        st.set_status_line(msg.into());
+                    }
+                },
+            )
+        }
+
+        // Single persistent coalescing waiter thread for slow-path lighting handoffs: rapid effect
+        // clicks overwrite the board's pending entry in place so live thread count is bounded to 1.
+        fn effect_wait_loop() {
+            let Some((lock, cv)) = EFFECT_WAITER.get() else { return };
+            loop {
+                let mut ready: Vec<(EffectGenKey, PendingEffectWait)> = Vec::new();
+                let mut timed_out: Vec<(EffectGenKey, PendingEffectWait)> = Vec::new();
+                let has_remaining = {
+                    let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    while st.pending.is_empty() {
+                        st = cv.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    let now = std::time::Instant::now();
+                    let keys: Vec<EffectGenKey> = st.pending.keys().cloned().collect();
+                    for k in keys {
+                        let state = st.pending.get(&k).map(|p| {
+                            let done = p
+                                .tokens
+                                .iter()
+                                .all(|d| d.load(std::sync::atomic::Ordering::Acquire));
+                            (done, now >= p.deadline)
+                        });
+                        match state {
+                            Some((true, _)) => {
+                                if let Some(p) = st.pending.remove(&k) {
+                                    ready.push((k, p));
+                                }
+                            }
+                            Some((false, true)) => {
+                                if let Some(p) = st.pending.remove(&k) {
+                                    timed_out.push((k, p));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    !st.pending.is_empty()
+                };
+
+                for (k, p) in ready {
+                    if !is_latest_effect(&k, p.gen) {
+                        continue;
+                    }
+                    if let Err(e) = submit_effect_now(
+                        p.target,
+                        p.name,
+                        p.col,
+                        p.idx,
+                        p.w.clone(),
+                        k.clone(),
+                        p.gen,
+                    ) {
+                        if is_latest_effect(&k, p.gen) {
+                            let w_err = p.w;
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(app) = w_err.upgrade() {
+                                    app.global::<State>().set_status_line(e.into());
+                                }
+                            });
+                        }
+                    }
+                }
+
+                for (k, p) in timed_out {
+                    if is_latest_effect(&k, p.gen) {
+                        let w_err = p.w;
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(app) = w_err.upgrade() {
+                                app.global::<State>().set_status_line(
+                                    "timed out waiting for previous lighting animation to stop"
+                                        .into(),
+                                );
+                            }
+                        });
+                    }
+                }
+
+                if has_remaining {
+                    let st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !st.pending.is_empty() {
+                        let _ = cv.wait_timeout(st, std::time::Duration::from_millis(5));
+                    }
+                }
+            }
+        }
+
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_apply_effect(move |idx| {
@@ -2609,56 +2810,89 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 .ok()
                 .and_then(|i| st.get_effects().row_data(i))
                 .map(|e| e.name.to_string());
-            let (target, name) = {
+            let (target, name, tokens) = {
                 let mut s = sh.borrow_mut();
                 s.rt.persist = persist;
                 let name = model_name
                     .or_else(|| s.rt.effects().get(idx as usize).map(|e| e.0.clone()));
-                (s.rt.target(), name)
+                let target = s.rt.target();
+                let tokens = if name.is_some() {
+                    s.rt.stop_animation(target.pid, &target.unit);
+                    s.rt.lighting_stop_tokens_for(&target.unit)
+                } else {
+                    Vec::new()
+                };
+                (target, name, tokens)
             };
             let Some(name) = name else {
                 st.set_status_line("no effect".into());
                 return;
             };
-            let applied = target.clone();
-            let selected = target.clone();
-            let (release, stopped) = std::sync::mpsc::channel::<Vec<_>>();
-            let w2 = w.clone();
-            match runtime::submit_device_io(
-                move || {
-                    let Ok(tokens) = stopped.recv() else {
-                        return ("effect canceled before lighting stopped".into(), false);
-                    };
-                    if let Err(e) = runtime::await_lighting_stop(&tokens) {
-                        return (e, false);
-                    }
-                    runtime::apply_effect_target(&target, &name, col)
-                },
-                move |result| {
-                    if let Some(app) = w2.upgrade() {
-                        let st = app.global::<State>();
-                        let (msg, ok) = result.unwrap_or_else(|e| (e.into(), false));
-                        // the accent marks what the device is ACTUALLY running — only on success.
-                        if ok && UI_SHARED.with(|s| s.borrow().as_ref()
-                            .is_some_and(|sh| applied.is_selected_in(&sh.borrow().rt)))
-                        {
-                            st.set_applied_effect(idx);
-                        }
-                        st.set_status_line(msg.into());
-                    }
-                },
-            ) {
-                Ok(()) => {
-                    // Stop only this board, and only once the queue has accepted the replacement.
-                    let mut s = sh.borrow_mut();
-                    s.rt.stop_animation(selected.pid, &selected.unit);
-                    let _ = release.send(s.rt.lighting_stop_tokens_for(&selected.unit));
+            let gen_key: EffectGenKey = (target.pid, target.unit.clone(), target.dialect.clone());
+            let gen = {
+                let mut map = EFFECT_GENS
+                    .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if map.len() >= 64 && !map.contains_key(&gen_key) {
+                    map.clear();
                 }
-                Err(e) => st.set_status_line(e.into()),
+                let next = map.get(&gen_key).copied().unwrap_or(0).wrapping_add(1);
+                map.insert(gen_key.clone(), next);
+                next
+            };
+            // Fast path: no active retiring animation thread — submit directly without stalling or spawning.
+            if tokens
+                .iter()
+                .all(|done| done.load(std::sync::atomic::Ordering::Acquire))
+            {
+                if let Err(e) = submit_effect_now(target, name, col, idx, w.clone(), gen_key, gen) {
+                    st.set_status_line(e.into());
+                }
+                return;
             }
+            // Slow path: hand off to the single persistent `neuron-effect-wait` thread so rapid
+            // clicks coalesce per board without spawning extra threads or stalling `neuron-device-io`.
+            let (lock, cv) = EFFECT_WAITER.get_or_init(|| {
+                (
+                    std::sync::Mutex::new(EffectWaitState {
+                        pending: std::collections::HashMap::new(),
+                        started: false,
+                    }),
+                    std::sync::Condvar::new(),
+                )
+            });
+            let mut wait_st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !wait_st.started {
+                if crate::worker::spawn_detached("neuron-effect-wait", effect_wait_loop) {
+                    wait_st.started = true;
+                } else {
+                    drop(wait_st);
+                    st.set_status_line("couldn't start lighting handoff worker".into());
+                    return;
+                }
+            }
+            if wait_st.pending.len() >= 64 && !wait_st.pending.contains_key(&gen_key) {
+                wait_st.pending.clear();
+            }
+            wait_st.pending.insert(
+                gen_key,
+                PendingEffectWait {
+                    target,
+                    name,
+                    col,
+                    idx,
+                    tokens,
+                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(3),
+                    w: w.clone(),
+                    gen,
+                },
+            );
+            cv.notify_one();
         });
     });
     bind(app, &shared, |app, sh| {
+        static FAN_RPM_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_set_fan_rpm(move |rpm| {
@@ -2666,11 +2900,23 @@ pub fn install(app: &AppWindow) -> SharedRt {
             let st = app.global::<State>();
             let target_rpm = (rpm.round() as i32).clamp(500, 3200) as u16;
             let target = sh.borrow().rt.target();
+            let target_check = target.clone();
+            let gen = FAN_RPM_GEN
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                .wrapping_add(1);
+            let key = target.io_key(runtime::OpKind::Fan);
             let w2 = w.clone();
-            if let Err(e) = runtime::submit_device_io(
+            if let Err(e) = runtime::submit_device_io_keyed(
+                Some(key),
                 move || runtime::apply_fan_rpm_target(&target, target_rpm),
                 move |res| {
+                    if FAN_RPM_GEN.load(std::sync::atomic::Ordering::Acquire) != gen {
+                        return;
+                    }
                     if let Some(app) = w2.upgrade() {
+                        if !with_shared_ret(|sh| target_check.is_selected_in(&sh.borrow().rt)).unwrap_or(false) {
+                            return;
+                        }
                         let st = app.global::<State>();
                         let (msg, applied) = res.unwrap_or_else(|e| (e.into(), None));
                         if let Some(v) = applied {
@@ -2692,8 +2938,10 @@ pub fn install(app: &AppWindow) -> SharedRt {
             let Some(app) = w.upgrade() else { return };
             let st = app.global::<State>();
             let target = sh.borrow().rt.target();
+            let key = target.io_key(runtime::OpKind::Fan);
             let w2 = w.clone();
-            if let Err(e) = runtime::submit_device_io(
+            if let Err(e) = runtime::submit_device_io_keyed(
+                Some(key),
                 move || runtime::apply_fan_off_target(&target),
                 move |res| {
                     if let Some(app) = w2.upgrade() {
@@ -4257,24 +4505,45 @@ pub fn install(app: &AppWindow) -> SharedRt {
         let w = app.as_weak();
         app.global::<State>().on_feel_pad(move || {
             let Some(app) = w.upgrade() else { return };
-            let st = app.global::<State>();
-            let msg = crate::host::test_haptics_pulse();
-            st.set_status_line(msg.into());
+            app.global::<State>().set_status_line("sending haptics pulse…".into());
+            let back = app.as_weak();
+            crate::host::request_test_haptics_pulse(None, Box::new(move |msg| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = back.upgrade() {
+                        app.global::<State>().set_status_line(msg.into());
+                    }
+                });
+            }));
         });
     });
     // A DEVICE BADGE edit: set (or return to automatic) a device's emblem and name; every surface
     // that names the device redraws.
-    bind(app, &shared, |app, sh| {
+    bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
-        let sh = sh.clone();
         app.global::<State>().on_badge_set(move |pid, emblem, name| {
             let Some(app) = w.upgrade() else { return };
             let Ok(raw) = u16::from_str_radix(pid.as_str(), 16) else { return };
             let emblem = neuron::badge::Emblem::parse(emblem.as_str());
-            let name = Some(name.as_str()).filter(|n| !n.trim().is_empty());
-            match neuron::badge::set(neuron::registry::CanonicalPid::of(raw), emblem, name) {
-                Ok(()) => refresh_badges(&app, &sh),
-                Err(e) => app.global::<State>().set_status_line(format!("couldn't save the device badge: {e}").into()),
+            let name = (!name.trim().is_empty()).then(|| name.to_string());
+            let w2 = w.clone();
+            if let Err(e) = crate::light_metadata::submit(
+                move || neuron::badge::set(neuron::registry::CanonicalPid::of(raw), emblem, name.as_deref()),
+                move |res| {
+                    let Some(app) = w2.upgrade() else { return };
+                    match res {
+                        Ok(()) => {
+                            if let Some(sh) = UI_SHARED.with(|s| s.borrow().clone()) {
+                                refresh_badges(&app, &sh);
+                            }
+                        }
+                        Err(e) => app
+                            .global::<State>()
+                            .set_status_line(format!("couldn't save the device badge: {e}").into()),
+                    }
+                },
+            ) {
+                app.global::<State>()
+                    .set_status_line(format!("couldn't save the device badge: {e}").into());
             }
         });
     });
@@ -5115,49 +5384,77 @@ pub fn install(app: &AppWindow) -> SharedRt {
     });
 
     // ── Import wizard ────────────────────────────────────────────────────
-    bind(app, &shared, |app, sh| {
+    bind(app, &shared, |app, _sh| {
+        static IMPORT_PARSE_GEN: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
         let w = app.as_weak();
-        let sh = sh.clone();
         app.global::<State>().on_parse_import(move |path| {
-            if let Some(app) = w.upgrade() {
-                let res = migrate::parse(path.as_str());
-                let map = |l: &migrate::PreviewLine| ImportLine {
-                    label: l.label.clone().into(),
-                    detail: l.detail.clone().into(),
-                    ok: l.ok,
-                    category: l.category.into(),
-                };
-                let all: Vec<ImportLine> = res.lines.iter().map(map).collect();
-                let perf: Vec<ImportLine> = res
-                    .lines
-                    .iter()
-                    .filter(|l| l.category == "perf" || l.category == "lighting")
-                    .map(map)
-                    .collect();
-                let binds: Vec<ImportLine> = res
-                    .lines
-                    .iter()
-                    .filter(|l| l.category == "binding")
-                    .map(map)
-                    .collect();
-                let notes: Vec<ImportLine> = res
-                    .lines
-                    .iter()
-                    .filter(|l| l.category == "note")
-                    .map(map)
-                    .collect();
-                let st = app.global::<State>();
-                st.set_import_preview(ModelRc::new(VecModel::from(all)));
-                st.set_import_perf(ModelRc::new(VecModel::from(perf)));
-                st.set_import_bindings(ModelRc::new(VecModel::from(binds)));
-                st.set_import_notes(ModelRc::new(VecModel::from(notes)));
-                st.set_import_status(res.status.into());
-                st.set_import_ready(res.ready);
-                // an ATTEMPT just ran: it failed iff it produced nothing to apply. This (not "a path is
-                // present") is what earns the danger hint — the untried hint stays neutral.
-                st.set_import_parse_failed(!res.ready);
-                sh.borrow_mut().pending_import = res.imported;
-            }
+            let Some(app) = w.upgrade() else { return };
+            let gen = IMPORT_PARSE_GEN
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                .wrapping_add(1);
+            let st = app.global::<State>();
+            st.set_import_ready(false);
+            st.set_import_parse_failed(false);
+            st.set_import_status("parsing export\u{2026}".into());
+            let path_str = path.to_string();
+            let back = w.clone();
+            crate::worker::spawn_notify(
+                "neuron-import-parse",
+                move || migrate::parse(&path_str),
+                move |maybe| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if IMPORT_PARSE_GEN.load(std::sync::atomic::Ordering::Acquire) != gen {
+                            return;
+                        }
+                        let Some(app) = back.upgrade() else { return };
+                        let st = app.global::<State>();
+                        let Some(res) = maybe else {
+                            st.set_import_status("import parser failed to start".into());
+                            st.set_import_ready(false);
+                            st.set_import_parse_failed(true);
+                            return;
+                        };
+                        let map = |l: &migrate::PreviewLine| ImportLine {
+                            label: l.label.clone().into(),
+                            detail: l.detail.clone().into(),
+                            ok: l.ok,
+                            category: l.category.into(),
+                        };
+                        let all: Vec<ImportLine> = res.lines.iter().map(map).collect();
+                        let perf: Vec<ImportLine> = res
+                            .lines
+                            .iter()
+                            .filter(|l| l.category == "perf" || l.category == "lighting")
+                            .map(map)
+                            .collect();
+                        let binds: Vec<ImportLine> = res
+                            .lines
+                            .iter()
+                            .filter(|l| l.category == "binding")
+                            .map(map)
+                            .collect();
+                        let notes: Vec<ImportLine> = res
+                            .lines
+                            .iter()
+                            .filter(|l| l.category == "note")
+                            .map(map)
+                            .collect();
+                        st.set_import_preview(ModelRc::new(VecModel::from(all)));
+                        st.set_import_perf(ModelRc::new(VecModel::from(perf)));
+                        st.set_import_bindings(ModelRc::new(VecModel::from(binds)));
+                        st.set_import_notes(ModelRc::new(VecModel::from(notes)));
+                        st.set_import_status(res.status.into());
+                        st.set_import_ready(res.ready);
+                        // an ATTEMPT just ran: it failed iff it produced nothing to apply. This (not "a path is
+                        // present") is what earns the danger hint — the untried hint stays neutral.
+                        st.set_import_parse_failed(!res.ready);
+                        if let Some(sh) = UI_SHARED.with(|s| s.borrow().clone()) {
+                            sh.borrow_mut().pending_import = res.imported;
+                        }
+                    });
+                },
+            );
         });
     });
     bind(app, &shared, |app, _sh| {
@@ -5186,53 +5483,83 @@ pub fn install(app: &AppWindow) -> SharedRt {
         });
     });
     bind(app, &shared, |app, sh| {
+        static IMPORT_APPLYING: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_apply_import(move || {
-            if let Some(app) = w.upgrade() {
-                let res = {
-                    let s = sh.borrow();
-                    match &s.pending_import {
-                        Some(imp) => migrate::apply(imp),
-                        None => Err("nothing parsed".to_string()),
-                    }
-                };
-                let st = app.global::<State>();
-                match res {
-                    Ok(msg) => {
-                        {
-                            let mut s = sh.borrow_mut();
-                            s.rt.reload_profiles(); // apply wrote profiles/*.toml straight to disk
-                            s.pending_import = None; // the one-time flow is consumed
-                        }
-                        refresh_profiles(&app, &sh);
-                        refresh_rules(&app, &sh);
-                        crate::dispatch::request_reload(); // imported sidecar binds go live now
-                        st.set_import_ready(false);
-                        st.set_import_preview(ModelRc::new(VecModel::<ImportLine>::default()));
-                        st.set_import_perf(ModelRc::new(VecModel::<ImportLine>::default()));
-                        st.set_import_bindings(ModelRc::new(VecModel::<ImportLine>::default()));
-                        st.set_import_notes(ModelRc::new(VecModel::<ImportLine>::default()));
-                        st.set_import_path("".into());
-                        st.set_import_status(
-                            "Pick a Synapse export (.synapse3 / .ChromaEffects).".into(),
-                        );
-                        st.set_status_line(
-                            format!("{msg} · press apply on the profile to make it live").into(),
-                        );
-                        st.set_import_open(false);
-                        // land the user ON the imported profile, where the next press is obvious
-                        // — profiles are a SHEET now (a global affordance), so open it.
-                        st.set_profile_sheet_open(true);
-                    }
-                    Err(msg) => {
-                        // failure keeps the wizard open and armed so the user can see + retry;
-                        // the error lives on the wizard's OWN line, not just the global strip.
-                        st.set_import_status(msg.clone().into());
-                        st.set_status_line(msg.into());
-                    }
-                }
+            let Some(app) = w.upgrade() else { return };
+            let st = app.global::<State>();
+            let Some(imp) = sh.borrow().pending_import.clone() else {
+                let msg = "nothing parsed";
+                st.set_import_status(msg.into());
+                st.set_status_line(msg.into());
+                return;
+            };
+            if IMPORT_APPLYING
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_err()
+            {
+                return;
             }
+            st.set_import_status("importing profile\u{2026}".into());
+            let back = w.clone();
+            crate::worker::spawn_notify(
+                "neuron-import-apply",
+                move || migrate::apply(&imp),
+                move |maybe| {
+                    // Release before event-loop dispatch so closing the window can never leak `true`.
+                    IMPORT_APPLYING.store(false, std::sync::atomic::Ordering::Release);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(app) = back.upgrade() else { return };
+                        let st = app.global::<State>();
+                        let res = maybe.unwrap_or_else(|| {
+                            Err("import apply worker failed to start".to_string())
+                        });
+                        match res {
+                            Ok(msg) => {
+                                if let Some(sh) = UI_SHARED.with(|s| s.borrow().clone()) {
+                                    {
+                                        let mut s = sh.borrow_mut();
+                                        s.rt.reload_profiles(); // apply wrote profiles/*.toml straight to disk
+                                        s.pending_import = None; // the one-time flow is consumed
+                                    }
+                                    refresh_profiles(&app, &sh);
+                                    refresh_rules(&app, &sh);
+                                }
+                                crate::dispatch::request_reload(); // imported sidecar binds go live now
+                                st.set_import_ready(false);
+                                st.set_import_preview(ModelRc::new(VecModel::<ImportLine>::default()));
+                                st.set_import_perf(ModelRc::new(VecModel::<ImportLine>::default()));
+                                st.set_import_bindings(ModelRc::new(VecModel::<ImportLine>::default()));
+                                st.set_import_notes(ModelRc::new(VecModel::<ImportLine>::default()));
+                                st.set_import_path("".into());
+                                st.set_import_status(
+                                    "Pick a Synapse export (.synapse3 / .ChromaEffects).".into(),
+                                );
+                                st.set_status_line(
+                                    format!("{msg} · press apply on the profile to make it live").into(),
+                                );
+                                st.set_import_open(false);
+                                // land the user ON the imported profile, where the next press is obvious
+                                // — profiles are a SHEET now (a global affordance), so open it.
+                                st.set_profile_sheet_open(true);
+                            }
+                            Err(msg) => {
+                                // failure keeps the wizard open and armed so the user can see + retry;
+                                // the error lives on the wizard's OWN line, not just the global strip.
+                                st.set_import_status(msg.clone().into());
+                                st.set_status_line(msg.into());
+                            }
+                        }
+                    });
+                },
+            );
         });
     });
 
@@ -5708,19 +6035,34 @@ pub fn install(app: &AppWindow) -> SharedRt {
             if id.is_empty() {
                 return;
             }
-            if let Some(app) = w.upgrade() {
-                let st = app.global::<State>();
-                match neuron::macros::macro_host::delete_macro(&id) {
-                    Ok(()) => {
-                        refresh_macro_catalog(&app);
-                        refresh_beacon_macros(&app);
-                        st.set_macro_status(format!("deleted macro {id}").into());
-                    }
-                    Err(e) => {
-                        st.set_macro_status(format!("delete failed: {e}").into());
-                    }
-                }
-            }
+            let Some(app) = w.upgrade() else { return };
+            app.global::<State>()
+                .set_macro_status(format!("deleting macro {id}\u{2026}").into());
+            let back = w.clone();
+            let id_done = id.clone();
+            crate::worker::spawn_notify(
+                "neuron-glue-macrodel",
+                move || neuron::macros::macro_host::delete_macro(&id),
+                move |maybe| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(app) = back.upgrade() else { return };
+                        let st = app.global::<State>();
+                        match maybe {
+                            Some(Ok(())) => {
+                                refresh_macro_catalog(&app);
+                                refresh_beacon_macros(&app);
+                                st.set_macro_status(format!("deleted macro {id_done}").into());
+                            }
+                            Some(Err(e)) => {
+                                st.set_macro_status(format!("delete failed: {e}").into());
+                            }
+                            None => {
+                                st.set_macro_status("delete failed: worker failed to start".into());
+                            }
+                        }
+                    });
+                },
+            );
         });
     });
     // RELOAD from disk — the "no janky live-update; press reload" path. Re-scans macros/scripts/,
@@ -5788,18 +6130,34 @@ pub fn install(app: &AppWindow) -> SharedRt {
             if id.is_empty() {
                 return;
             }
-            if let Some(app) = w.upgrade() {
-                let st = app.global::<State>();
-                match neuron::macros::macro_host::delete_macro(&id) {
-                    Ok(()) => {
-                        refresh_beacon_macros(&app);
-                        st.set_status_line(format!("deleted macro {id}").into());
-                    }
-                    Err(e) => {
-                        st.set_status_line(format!("delete failed: {e}").into());
-                    }
-                }
-            }
+            let Some(app) = w.upgrade() else { return };
+            app.global::<State>()
+                .set_status_line(format!("deleting macro {id}\u{2026}").into());
+            let back = w.clone();
+            let id_done = id.clone();
+            crate::worker::spawn_notify(
+                "neuron-glue-macrodel",
+                move || neuron::macros::macro_host::delete_macro(&id),
+                move |maybe| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(app) = back.upgrade() else { return };
+                        let st = app.global::<State>();
+                        match maybe {
+                            Some(Ok(())) => {
+                                refresh_beacon_macros(&app);
+                                refresh_macro_catalog(&app);
+                                st.set_status_line(format!("deleted macro {id_done}").into());
+                            }
+                            Some(Err(e)) => {
+                                st.set_status_line(format!("delete failed: {e}").into());
+                            }
+                            None => {
+                                st.set_status_line("delete failed: worker failed to start".into());
+                            }
+                        }
+                    });
+                },
+            );
         });
     });
     // TEST: run the editor source ONCE against the live context without saving or registering it.
@@ -5945,53 +6303,164 @@ pub fn install(app: &AppWindow) -> SharedRt {
     });
 
     // ── Settings ─────────────────────────────────────────────────────────
+    // Serialized hardware safety-stance worker (`neuron-stance`): `buttonfw::set_stance` enumerates
+    // HID devices and performs synchronous feature-report restores under `OPERATIONS`, which can take
+    // 20ms–5s+. Keep Desired vs. Applied strictly separated: show pending feedback immediately on
+    // the UI thread, and only flip the authoritative safety toggles once the worker confirms.
+    enum StanceCmd {
+        WritesPaused { gen: u64, pause_seq: u64, paused: bool, stopped_anim: bool, back: slint::Weak<AppWindow> },
+        InputArmed { gen: u64, armed: bool, back: slint::Weak<AppWindow> },
+    }
+    struct InFlightGuard(&'static std::sync::atomic::AtomicUsize);
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+    static STANCE_SVC: crate::worker::Service<StanceCmd> = crate::worker::Service::new();
+    static STANCE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static PAUSED_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static ARMED_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static STANCE_DESIRED_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static STANCE_DESIRED_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    fn stance_tx() -> Option<std::sync::mpsc::Sender<StanceCmd>> {
+        crate::worker::service_sender(&STANCE_SVC, "neuron-stance", |rx| {
+            crate::worker::drain(rx, "neuron-stance", |cmd| match cmd {
+                StanceCmd::WritesPaused { gen, pause_seq, paused, stopped_anim, back } => {
+                    let guard = InFlightGuard(&PAUSED_IN_FLIGHT);
+                    let transition_error =
+                        crate::buttonfw::set_stance_with_seq(neuron::action::input_armed(), Some((pause_seq, paused))).err();
+                    let armed = neuron::action::input_armed();
+                    let actual_paused = neuron::writes::writes_paused();
+                    neuron::macros::macro_host().set_armed(armed);
+                    drop(guard);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = back.upgrade() {
+                            let st = app.global::<State>();
+                            let live_paused = neuron::writes::writes_paused();
+                            st.set_writes_paused(live_paused);
+                            st.set_input_armed(armed);
+                            let latest = STANCE_GEN.load(std::sync::atomic::Ordering::Acquire) == gen;
+                            if stopped_anim && latest {
+                                st.set_applied_effect(-1);
+                                st.set_compositing(false);
+                            }
+                            if !actual_paused && !live_paused && latest {
+                                with_shared(|sh| {
+                                    reapply_all_boards(&app, sh);
+                                });
+                            }
+                            if latest {
+                                st.set_status_line(
+                                    if let Some(e) = transition_error {
+                                        format!("button stock restore failed: {e}")
+                                    } else if stopped_anim {
+                                        "writes PAUSED — animation stopped".to_string()
+                                    } else {
+                                        format!("writes {}", if actual_paused { "PAUSED" } else { "armed" })
+                                    }
+                                    .into(),
+                                );
+                            }
+                        }
+                    });
+                }
+                StanceCmd::InputArmed { gen, armed: want_armed, back } => {
+                    let guard = InFlightGuard(&ARMED_IN_FLIGHT);
+                    let restore_error =
+                        crate::buttonfw::set_stance_with_seq(want_armed, None).err();
+                    let armed = neuron::action::input_armed();
+                    neuron::macros::macro_host().set_armed(armed);
+                    if armed {
+                        crate::worker::spawn_detached("neuron-macro-warm", || {
+                            let _ = neuron::macros::macro_host().ensure_warm();
+                        });
+                    }
+                    drop(guard);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = back.upgrade() {
+                            let st = app.global::<State>();
+                            st.set_input_armed(armed);
+                            if STANCE_GEN.load(std::sync::atomic::Ordering::Acquire) == gen {
+                                let status = if armed {
+                                    "INPUT ARMED — remaps + macros now fire real keystrokes".to_string()
+                                } else if let Some(e) = restore_error {
+                                    format!("input disarmed; button stock restore failed: {e}")
+                                } else {
+                                    "safe-mode — input disarmed (simulate only)".to_string()
+                                };
+                                st.set_status_line(status.into());
+                            }
+                        }
+                    });
+                }
+            });
+        })
+    }
+
     bind(app, &shared, |app, sh| {
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_toggle_writes_paused(move || {
             if let Some(app) = w.upgrade() {
-                let paused = !neuron::writes::writes_paused();
+                let current_paused = if PAUSED_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                    STANCE_DESIRED_PAUSED.load(std::sync::atomic::Ordering::Acquire)
+                } else {
+                    neuron::writes::writes_paused()
+                };
+                let paused = !current_paused;
+                let pause_seq = crate::buttonfw::request_writes_paused(paused);
+                STANCE_DESIRED_PAUSED.store(paused, std::sync::atomic::Ordering::Release);
                 let stopped_anim = {
                     let mut s = sh.borrow_mut();
-                    // the kill-switch covers the STREAMING path too: a 30fps generator writing
-                    // through "writes PAUSED" would make the gate a lie. Stop EVERY board's stream.
+                    // Stop streaming immediately on the UI thread (non-blocking atomic flag).
                     let stopped = paused && s.rt.any_animating();
                     if stopped {
                         s.rt.stop_all_animation();
                     }
                     stopped
                 };
-                // Mirror into neuron-core's process-global gate so the LIVE dispatch worker also
-                // freezes its DPI/scroll/profile device writes.
-                let transition_error = crate::buttonfw::set_stance(neuron::action::input_armed(), paused).err();
                 let st = app.global::<State>();
-                let armed = neuron::action::input_armed();
-                neuron::macros::macro_host().set_armed(armed);
-                st.set_writes_paused(paused);
-                st.set_input_armed(armed);
+                if paused {
+                    st.set_writes_paused(true);
+                }
                 if stopped_anim {
                     st.set_applied_effect(-1);
-                    st.set_compositing(false); // streams stopped — the board is no longer live
-                }
-                // AUTO-APPLY: un-pausing RESUMES the selected board's current stack once. Pausing stopped
-                // the stream (above) and the manual apply button is gone, so this toggle is what brings
-                // lighting back. A no-op on an empty stack; `apply_current_lighting` reads the now-armed
-                // gate (which we just set). `paused` is the NEW state, so `!paused` is the pause→arm edge.
-                // Resume EVERY configured board, not just the selected one — a global pause stopped them
-                // all, so restoring only the on-screen board would leave the rest dark.
-                if !paused {
-                    reapply_all_boards(&app, &sh);
+                    st.set_compositing(false);
                 }
                 st.set_status_line(
-                    if let Some(e) = transition_error {
-                        format!("button stock restore failed: {e}")
-                    } else if stopped_anim {
-                        "writes PAUSED — animation stopped".to_string()
+                    if paused {
+                        "writes PAUSED — confirming stock buttons…"
                     } else {
-                        format!("writes {}", if paused { "PAUSED" } else { "armed" })
+                        "resuming writes…"
                     }
                     .into(),
                 );
+                let gen = STANCE_GEN
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    .wrapping_add(1);
+                PAUSED_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if stance_tx()
+                    .and_then(|tx| tx.send(StanceCmd::WritesPaused {
+                        gen,
+                        pause_seq,
+                        paused,
+                        stopped_anim,
+                        back: app.as_weak(),
+                    }).ok())
+                    .is_none()
+                {
+                    PAUSED_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    st.set_status_line(
+                        if paused {
+                            "writes PAUSED — safety worker unavailable"
+                        } else {
+                            "safety worker unavailable"
+                        }
+                        .into(),
+                    );
+                }
             }
         });
     });
@@ -6006,50 +6475,108 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     st.set_status_line("live input needs a Linux backend".into());
                     return;
                 }
-                let armed = !neuron::action::input_armed();
-                let restore_error = crate::buttonfw::set_stance(armed, neuron::writes::writes_paused()).err();
-                let armed = neuron::action::input_armed();
-                neuron::macros::macro_host().set_armed(armed); // mirror SAFE/arm into the macro sidecar
-                if armed {
-                    crate::worker::spawn_detached("neuron-macro-warm", || {
-                        let _ = neuron::macros::macro_host().ensure_warm();
-                    });
-                }
-                st.set_input_armed(armed);
-                let status = if armed {
-                    "INPUT ARMED — remaps + macros now fire real keystrokes".to_string()
-                } else if let Some(e) = restore_error {
-                    format!("input disarmed; button stock restore failed: {e}")
+                let current_armed = if ARMED_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                    STANCE_DESIRED_ARMED.load(std::sync::atomic::Ordering::Acquire)
                 } else {
-                    "safe-mode — input disarmed (simulate only)".to_string()
+                    neuron::action::input_armed()
                 };
-                st.set_status_line(status.into());
+                let armed = !current_armed;
+                STANCE_DESIRED_ARMED.store(armed, std::sync::atomic::Ordering::Release);
+                st.set_status_line(
+                    if armed {
+                        "arming input…"
+                    } else {
+                        "disarming input — restoring stock buttons…"
+                    }
+                    .into(),
+                );
+                let gen = STANCE_GEN
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    .wrapping_add(1);
+                ARMED_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if stance_tx()
+                    .and_then(|tx| tx.send(StanceCmd::InputArmed {
+                        gen,
+                        armed,
+                        back: app.as_weak(),
+                    }).ok())
+                    .is_none()
+                {
+                    ARMED_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    st.set_status_line("safety worker unavailable".into());
+                }
             }
         });
     });
-    // LAUNCH mode — one selector over the two underlying truths (registry autostart + the
-    // start-minimized pref): 0 Manual · 1 Boot to tray · 2 Boot with window.
+    // LAUNCH mode — one selector over the two underlying truths (scheduled task + start-minimized
+    // pref): 0 Manual · 1 Boot to tray · 2 Boot with window. Offloaded off the UI thread because
+    // Windows scheduled-task registration spawns `powershell.exe` / `schtasks` (1–6s).
+    struct AutostartCmd {
+        gen: u64,
+        mode: i32,
+        back: slint::Weak<AppWindow>,
+    }
+    static AUTOSTART_SVC: crate::worker::Service<AutostartCmd> = crate::worker::Service::new();
+    static LAUNCH_MODE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn autostart_tx() -> Option<std::sync::mpsc::Sender<AutostartCmd>> {
+        crate::worker::service_sender(&AUTOSTART_SVC, "neuron-autostart", |rx| {
+            crate::worker::drain(rx, "neuron-autostart", |cmd| {
+                // Coalesce rapid selector clicks before spawning PowerShell / schtasks.
+                if LAUNCH_MODE_GEN.load(std::sync::atomic::Ordering::Acquire) != cmd.gen {
+                    return;
+                }
+                let msg = match cmd.mode {
+                    1 => {
+                        let a = crate::autostart::set(true);
+                        format!("boot to tray — {a}")
+                    }
+                    2 => {
+                        let a = crate::autostart::set(true);
+                        format!("boot with window — {a}")
+                    }
+                    _ => crate::autostart::set(false),
+                };
+                // Re-derive from the real OS truth off-thread so a failed task write snaps back.
+                let real_mode = launch_mode_now();
+                let gen = cmd.gen;
+                let back = cmd.back;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if LAUNCH_MODE_GEN.load(std::sync::atomic::Ordering::Acquire) != gen {
+                        return;
+                    }
+                    if let Some(app) = back.upgrade() {
+                        let st = app.global::<State>();
+                        st.set_launch_mode(real_mode);
+                        st.set_status_line(msg.into());
+                    }
+                });
+            });
+        })
+    }
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
         app.global::<State>().on_set_launch_mode(move |m| {
             if let Some(app) = w.upgrade() {
                 let st = app.global::<State>();
-                let msg = match m {
+                match m {
                     1 => {
-                        let a = crate::autostart::set(true);
-                        crate::prefs::set_start_minimized(true);
-                        format!("boot to tray — {a}")
+                        let _ = crate::prefs::set_start_minimized(true);
                     }
                     2 => {
-                        let a = crate::autostart::set(true);
-                        crate::prefs::set_start_minimized(false);
-                        format!("boot with window — {a}")
+                        let _ = crate::prefs::set_start_minimized(false);
                     }
-                    _ => crate::autostart::set(false),
-                };
-                // re-derive from the REAL truths so a failed registry write snaps the selector back.
-                st.set_launch_mode(launch_mode_now());
-                st.set_status_line(msg.into());
+                    _ => {}
+                }
+                st.set_launch_mode(m);
+                st.set_status_line("updating startup setting…".into());
+                let gen = LAUNCH_MODE_GEN
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    .wrapping_add(1);
+                if let Some(tx) = autostart_tx() { let _ = tx.send(AutostartCmd {
+                    gen,
+                    mode: m,
+                    back: app.as_weak(),
+                }); }
             }
         });
     });
@@ -6116,7 +6643,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 let msg = crate::prefs::set_weave_accent(hex.as_str());
                 let saved = crate::prefs::weave_accent();
                 apply_weave_accent(&saved); // retint the LIVE spellweaving material
-                render_material_cards(&app, crate::weave::seconds()); // re-render the gallery NOW so the tint shows immediately
+                schedule_material_cards(&app); // re-render the gallery off-thread so the tint shows smoothly
                 let st = app.global::<State>();
                 st.set_weave_accent_col(accent_color(&saved));
                 st.set_weave_accent(saved.into());
@@ -6236,26 +6763,47 @@ pub fn install(app: &AppWindow) -> SharedRt {
         let sh = sh.clone();
         app.global::<State>().on_set_host_enabled(move |v| {
             if let Some(app) = w.upgrade() {
-                if HOST_SWITCH_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) { return; }
+                if HOST_SWITCH_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    app.global::<State>().set_status_line("connections transition already in progress…".into());
+                    return;
+                }
                 let tokens = {
                     let mut s = sh.borrow_mut();
                     s.rt.stop_all_animation();
                     s.rt.lighting_stop_tokens()
                 };
                 crate::prefs::set_host_enabled(v);
+                app.global::<State>().set_status_line(
+                    if v { "opening connections…" } else { "closing connections…" }.into(),
+                );
                 let back = app.as_weak();
                 crate::worker::spawn_notify("neuron-host-switch", move || {
-                    crate::runtime::await_lighting_stop(&tokens).map(|()| crate::host::set_enabled(v))
+                    crate::runtime::await_lighting_stop(&tokens).map(|()| {
+                        let msg = crate::host::set_enabled(v);
+                        let st = crate::host::status();
+                        (msg, st)
+                    })
                 }, move |result| {
                     let _ = slint::invoke_from_event_loop(move || {
                         HOST_SWITCH_PENDING.store(false, std::sync::atomic::Ordering::Release);
                         if let Some(app) = back.upgrade() {
                             with_shared(|sh| {
-                                refresh_host_status(&app);
                                 let msg = match result {
-                                    Some(Ok(msg)) => { reapply_all_boards(&app, sh); msg },
-                                    Some(Err(error)) => error,
-                                    None => "lighting ownership switch failed".into(),
+                                    Some(Ok((msg, status))) => {
+                                        refresh_host_status_from(&app, &status);
+                                        if status.active == v {
+                                            reapply_all_boards(&app, sh);
+                                        }
+                                        msg
+                                    }
+                                    Some(Err(error)) => {
+                                        refresh_host_status(&app);
+                                        error
+                                    }
+                                    None => {
+                                        refresh_host_status(&app);
+                                        "lighting ownership switch failed".into()
+                                    }
                                 };
                                 app.global::<State>().set_status_line(msg.into());
                             });
@@ -6265,15 +6813,26 @@ pub fn install(app: &AppWindow) -> SharedRt {
             }
         });
     });
-    // Per-protocol gates: rebind/drop just that server while the host keeps running.
+    // Per-protocol gates: update pref + Slint state immediately, then offload server bind/drop/join
+    // to `neuron-host-ops` and reconcile live status via `invoke_from_event_loop`.
+    let make_status_cb = |back: slint::Weak<AppWindow>| -> Box<dyn FnOnce(crate::host::Status) + Send> {
+        Box::new(move |status| {
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = back.upgrade() {
+                    refresh_host_status_from(&app, &status);
+                }
+            });
+        })
+    };
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
         app.global::<State>().on_set_host_chroma(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_chroma(v);
-                crate::host::apply_protocol_prefs();
-                refresh_host_status(&app);
-                app.global::<State>().set_status_line(msg.into());
+                let st = app.global::<State>();
+                st.set_host_chroma(crate::prefs::host_chroma());
+                st.set_status_line(msg.into());
+                crate::host::request_apply_protocol_prefs(Some(make_status_cb(app.as_weak())));
             }
         });
     });
@@ -6283,9 +6842,10 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_set_host_openrgb(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_openrgb(v);
-                crate::host::apply_protocol_prefs();
-                refresh_host_status(&app);
-                app.global::<State>().set_status_line(msg.into());
+                let st = app.global::<State>();
+                st.set_host_openrgb(crate::prefs::host_openrgb());
+                st.set_status_line(msg.into());
+                crate::host::request_apply_protocol_prefs(Some(make_status_cb(app.as_weak())));
             }
         });
     });
@@ -6294,9 +6854,10 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_set_host_openrgb_client(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_openrgb_client(v);
-                crate::host::apply_protocol_prefs();
-                refresh_host_status(&app);
-                app.global::<State>().set_status_line(msg.into());
+                let st = app.global::<State>();
+                st.set_host_openrgb_client(crate::prefs::host_openrgb_client());
+                st.set_status_line(msg.into());
+                crate::host::request_apply_protocol_prefs(Some(make_status_cb(app.as_weak())));
             }
         });
     });
@@ -6305,10 +6866,10 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_set_host_openrgb_client_addr(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_openrgb_client_addr(&v);
-                crate::host::reconnect_openrgb_client();
-                refresh_host_status(&app);
-                app.global::<State>().set_host_openrgb_client_addr(crate::prefs::host_openrgb_client_addr().into());
-                app.global::<State>().set_status_line(msg.into());
+                let st = app.global::<State>();
+                st.set_host_openrgb_client_addr(crate::prefs::host_openrgb_client_addr().into());
+                st.set_status_line(msg.into());
+                crate::host::request_reconnect_openrgb_client(Some(make_status_cb(app.as_weak())));
             }
         });
     });
@@ -6317,22 +6878,21 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_set_host_obs(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_obs(v);
-                crate::host::apply_protocol_prefs();
-                refresh_host_status(&app);
-                app.global::<State>().set_status_line(msg.into());
+                let st = app.global::<State>();
+                st.set_host_obs(crate::prefs::host_obs());
+                st.set_status_line(msg.into());
+                crate::host::request_apply_protocol_prefs(Some(make_status_cb(app.as_weak())));
             }
         });
     });
-    // OBS password — save it (masked; never echoed) and reconnect with the new secret so a
-    // corrected password takes effect without toggling OBS off and on.
+    // OBS password — save it (masked; never echoed) and reconnect off-thread with the new secret.
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
         app.global::<State>().on_set_host_obs_password(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_obs_password(&v);
-                crate::host::reconnect_obs();
-                refresh_host_status(&app);
                 app.global::<State>().set_status_line(msg.into());
+                crate::host::request_reconnect_obs(Some(make_status_cb(app.as_weak())));
             }
         });
     });
@@ -6340,9 +6900,29 @@ pub fn install(app: &AppWindow) -> SharedRt {
         let w = app.as_weak();
         app.global::<State>().on_retry_chroma_broker(move || {
             if let Some(app) = w.upgrade() {
-                crate::host::retry_chroma_broker_setup();
-                refresh_host_status(&app);
                 app.global::<State>().set_status_line("requesting Chroma broker setup…".into());
+                crate::host::request_retry_chroma_broker_setup(Some(make_status_cb(app.as_weak())));
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_open_razer_runtime(move || {
+            open_external("https://www.razer.com/chroma");
+            if let Some(app) = w.upgrade() {
+                let st = app.global::<State>();
+                st.set_host_wyvrn_runtime_guide_open(true);
+                st.set_status_line("opened Razer Chroma page — pick RAZER CHROMA APP only, then Continue as Guest".into());
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_fetch_wyvrn_catalog(move || {
+            if let Some(app) = w.upgrade() {
+                crate::host::fetch_wyvrn_catalog();
+                refresh_host_status_async(&app);
+                app.global::<State>().set_status_line("fetching Razer WYVRN catalog…".into());
             }
         });
     });
@@ -6350,8 +6930,15 @@ pub fn install(app: &AppWindow) -> SharedRt {
         let w = app.as_weak();
         app.global::<State>().on_test_haptics_pulse(move || {
             if let Some(app) = w.upgrade() {
-                let msg = crate::host::test_haptics_pulse();
-                app.global::<State>().set_status_line(msg.into());
+                let back = app.as_weak();
+                app.global::<State>().set_status_line("sending haptics pulse…".into());
+                crate::host::request_test_haptics_pulse(None, Box::new(move |msg| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = back.upgrade() {
+                            app.global::<State>().set_status_line(msg.into());
+                        }
+                    });
+                }));
             }
         });
     });
@@ -6362,20 +6949,27 @@ pub fn install(app: &AppWindow) -> SharedRt {
             let Some(app) = w.upgrade() else { return };
             let st = app.global::<State>();
             let idx = st.get_selected_device();
-            let msg = if idx >= 0 {
-                if let Some(row) = st.get_devices().row_data(idx as usize) {
-                    if row.kind == "pad" {
-                        crate::host::test_haptics_pulse_for(Some(row.id.as_str()))
-                    } else {
-                        "no controller selected".into()
-                    }
-                } else {
-                    "no controller selected".into()
-                }
+            let target = if idx >= 0 {
+                st.get_devices()
+                    .row_data(idx as usize)
+                    .filter(|row| row.kind == "pad")
+                    .map(|row| row.id.to_string())
             } else {
-                "no controller selected".into()
+                None
             };
-            st.set_status_line(msg.into());
+            let Some(id) = target else {
+                st.set_status_line("no controller selected".into());
+                return;
+            };
+            st.set_status_line("sending controller pulse…".into());
+            let back = app.as_weak();
+            crate::host::request_test_haptics_pulse(Some(id), Box::new(move |msg| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = back.upgrade() {
+                        app.global::<State>().set_status_line(msg.into());
+                    }
+                });
+            }));
         });
     });
     bind(app, &shared, |app, _sh| {
@@ -6413,6 +7007,140 @@ pub fn install(app: &AppWindow) -> SharedRt {
             });
         });
     });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_host_haptic_device(move |id, enabled| {
+            let msg = crate::prefs::set_host_haptic_device(id.as_str(), enabled);
+            crate::host::apply_haptic_prefs();
+            if let Some(app) = w.upgrade() {
+                let st = app.global::<State>();
+                let model = st.get_host_haptic_devices();
+                if let Some(vec) = model.as_any().downcast_ref::<VecModel<HapticDeviceRow>>() {
+                    for i in 0..vec.row_count() {
+                        if let Some(mut row) = vec.row_data(i) {
+                            if row.id == id {
+                                row.enabled = enabled;
+                                vec.set_row_data(i, row);
+                                break;
+                            }
+                        }
+                    }
+                }
+                st.set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        static HAPTIC_DEV_SAVE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let w = app.as_weak();
+        app.global::<State>().on_set_host_haptic_device_gain(move |id, val| {
+            let clamped = if val.is_finite() { val.clamp(0.0, 1.0) } else { 1.0 };
+            crate::host::set_haptic_device_gain_live(id.as_str(), clamped);
+            if let Some(app) = w.upgrade() {
+                let st = app.global::<State>();
+                let model = st.get_host_haptic_devices();
+                if let Some(vec) = model.as_any().downcast_ref::<VecModel<HapticDeviceRow>>() {
+                    for i in 0..vec.row_count() {
+                        if let Some(mut row) = vec.row_data(i) {
+                            if row.id == id {
+                                row.gain = clamped;
+                                vec.set_row_data(i, row);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let gen = HAPTIC_DEV_SAVE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel).wrapping_add(1);
+            let id_owned = id.to_string();
+            let w2 = w.clone();
+            slint::Timer::single_shot(std::time::Duration::from_millis(250), move || {
+                if HAPTIC_DEV_SAVE_GEN.load(std::sync::atomic::Ordering::Acquire) != gen {
+                    return;
+                }
+                let msg = crate::prefs::set_host_haptic_device_gain(&id_owned, clamped);
+                if let Some(app) = w2.upgrade() {
+                    app.global::<State>().set_status_line(msg.into());
+                }
+            });
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_host_wyvrn_preview_missing(move |on| {
+            if let Some(app) = w.upgrade() {
+                let st = app.global::<State>();
+                st.set_host_wyvrn_preview_missing(on);
+                refresh_host_status(&app);
+                st.set_status_line(if on {
+                    "previewing missing Razer runtime — real DLL is untouched".into()
+                } else {
+                    "exited preview — showing live WYVRN state".into()
+                });
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_celebrate(move || {
+            if let Some(app) = w.upgrade() {
+                trigger_confetti(&app);
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_egg_tap(move |id| {
+            thread_local! {
+                static EGG: RefCell<crate::particles::SequenceEgg> = RefCell::new(crate::particles::SequenceEgg::default());
+            }
+            let Ok(id_u8) = u8::try_from(id) else { return };
+            let hit = EGG.with(|e| e.borrow_mut().tap(id_u8, std::time::Instant::now()));
+            if hit {
+                if let Some(app) = w.upgrade() {
+                    trigger_confetti(&app);
+                }
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_tick_particles(move |dt, vw, vh, fascia_y| {
+            let Some(app) = w.upgrade() else { return };
+            let st = app.global::<State>();
+            let w = vw.max(320.0);
+            let top = fascia_y.max(32.0);
+            let shelves = [
+                // Top fascia ledge (split with center gap so some confetti cascades down).
+                crate::particles::Shelf { x: 0.0, y: top, w: w * 0.36, h: 4.0 },
+                crate::particles::Shelf { x: w * 0.64, y: top, w: w * 0.36, h: 4.0 },
+                // Content card / header ledges scaled to viewport width.
+                crate::particles::Shelf { x: w * 0.08, y: (top + 118.0).min(vh - 96.0), w: w * 0.30, h: 4.0 },
+                crate::particles::Shelf { x: w * 0.56, y: (top + 196.0).min(vh - 76.0), w: w * 0.34, h: 4.0 },
+                crate::particles::Shelf { x: w * 0.14, y: (top + 286.0).min(vh - 56.0), w: w * 0.28, h: 4.0 },
+            ];
+            let live = crate::particles::tick(dt, w, vh.max(200.0), &shelves);
+            if live.is_empty() {
+                st.set_particles(ModelRc::new(VecModel::default()));
+                st.set_particles_active(false);
+                return;
+            }
+            let items: Vec<ParticleItem> = live
+                .into_iter()
+                .map(|p| ParticleItem {
+                    x: p.x,
+                    y: p.y,
+                    w: p.w,
+                    h: p.h,
+                    angle: p.angle,
+                    color: slint::Color::from_rgb_u8(p.color[0], p.color[1], p.color[2]),
+                    opacity: p.opacity(),
+                    round: p.is_round(),
+                })
+                .collect();
+            st.set_particles(ModelRc::new(VecModel::from(items)));
+        });
+    });
     // VISITORS — how external paint (games via Chroma, tools via OpenRGB) combines with your own
     // lighting. Two independent lanes, one universal hands-off list, one "my lighting always wins"
     // switch. Each persists then pushes the live policy via `apply_protocol_prefs` (which refreshes
@@ -6429,7 +7157,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     _ => "merge",
                 };
                 let msg = crate::prefs::set_host_chroma_paint_mode(mode);
-                crate::host::apply_protocol_prefs();
+                crate::host::request_apply_protocol_prefs(None);
                 let st = app.global::<State>();
                 st.set_host_chroma_mode(crate::prefs::host_chroma_paint_mode_index());
                 st.set_status_line(msg.into());
@@ -6441,7 +7169,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_set_host_chroma_strength(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_chroma_paint_strength(v.round() as u8);
-                crate::host::apply_protocol_prefs();
+                crate::host::request_apply_protocol_prefs(None);
                 let st = app.global::<State>();
                 st.set_host_chroma_strength(f32::from(crate::prefs::host_chroma_paint_strength()));
                 st.set_status_line(msg.into());
@@ -6453,7 +7181,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_set_host_chroma_fade(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_chroma_paint_fade_ms(v.round() as u32);
-                crate::host::apply_protocol_prefs();
+                crate::host::request_apply_protocol_prefs(None);
                 let st = app.global::<State>();
                 st.set_host_chroma_fade(crate::prefs::host_chroma_paint_fade_ms() as f32);
                 st.set_status_line(msg.into());
@@ -6472,7 +7200,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     _ => "merge",
                 };
                 let msg = crate::prefs::set_host_openrgb_paint_mode(mode);
-                crate::host::apply_protocol_prefs();
+                crate::host::request_apply_protocol_prefs(None);
                 let st = app.global::<State>();
                 st.set_host_openrgb_mode(crate::prefs::host_openrgb_paint_mode_index());
                 st.set_status_line(msg.into());
@@ -6484,7 +7212,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_set_host_openrgb_strength(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_openrgb_paint_strength(v.round() as u8);
-                crate::host::apply_protocol_prefs();
+                crate::host::request_apply_protocol_prefs(None);
                 let st = app.global::<State>();
                 st.set_host_openrgb_strength(f32::from(crate::prefs::host_openrgb_paint_strength()));
                 st.set_status_line(msg.into());
@@ -6496,7 +7224,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_set_host_openrgb_fade(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_openrgb_paint_fade_ms(v.round() as u32);
-                crate::host::apply_protocol_prefs();
+                crate::host::request_apply_protocol_prefs(None);
                 let st = app.global::<State>();
                 st.set_host_openrgb_fade(crate::prefs::host_openrgb_paint_fade_ms() as f32);
                 st.set_status_line(msg.into());
@@ -6509,7 +7237,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_set_host_paint_device(move |id, enabled| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_paint_device(&id, enabled);
-                crate::host::apply_protocol_prefs();
+                crate::host::request_apply_protocol_prefs(None);
                 refresh_host_paint_devices(&app);
                 app.global::<State>().set_status_line(msg.into());
             }
@@ -6899,72 +7627,115 @@ pub fn install(app: &AppWindow) -> SharedRt {
         });
     });
 
-    // ── HyperShift stance (feel.toml) ─────────────────────────────────────
+    // ── HyperShift stance & FEEL timing (feel.toml) ───────────────────────
+    // Project immediately on the UI thread, then persist `feel.toml` on a serialized background
+    // worker so `atomic_write` + `sync_all` never stalls the Slint event loop.
+    enum FeelIoCmd {
+        Hypershift { gen: u64, mode: neuron::feel::LayerMode, back: slint::Weak<AppWindow> },
+        Timing { gen: u64, hold_ms: u64, gap_ms: u64, coyote_ms: u64, back: slint::Weak<AppWindow> },
+    }
+    static FEEL_IO_SVC: crate::worker::Service<FeelIoCmd> = crate::worker::Service::new();
+    static FEEL_HYPER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static FEEL_TIMING_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn feel_io_tx() -> Option<std::sync::mpsc::Sender<FeelIoCmd>> {
+        crate::worker::service_sender(&FEEL_IO_SVC, "neuron-feel-io", |rx| {
+            crate::worker::drain(rx, "neuron-feel-io", |cmd| match cmd {
+                FeelIoCmd::Hypershift { gen, mode, back } => {
+                    if FEEL_HYPER_GEN.load(std::sync::atomic::Ordering::Acquire) != gen {
+                        return;
+                    }
+                    let mut cfg = neuron::feel::FeelConfig::load();
+                    cfg.hypershift = mode;
+                    match cfg.save() {
+                        Ok(()) => crate::dispatch::request_reload(),
+                        Err(e) => {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(app) = back.upgrade() {
+                                    app.global::<State>()
+                                        .set_status_line(format!("stance not saved: {e}").into());
+                                }
+                            });
+                        }
+                    }
+                }
+                FeelIoCmd::Timing { gen, hold_ms, gap_ms, coyote_ms, back } => {
+                    if FEEL_TIMING_GEN.load(std::sync::atomic::Ordering::Acquire) != gen {
+                        return;
+                    }
+                    let mut cfg = neuron::feel::FeelConfig::load();
+                    cfg.hold_ms = hold_ms;
+                    cfg.gap_ms = gap_ms;
+                    cfg.coyote_ms = coyote_ms;
+                    match cfg.save() {
+                        Ok(()) => crate::dispatch::request_reload(),
+                        Err(e) => {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(app) = back.upgrade() {
+                                    app.global::<State>()
+                                        .set_status_line(format!("feel timing not saved: {e}").into());
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+        })
+    }
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
         app.global::<State>().on_set_hypershift_mode(move |mode| {
             if let Some(app) = w.upgrade() {
                 let st = app.global::<State>();
                 let m = neuron::feel::LayerMode::parse(mode.as_str());
-                let mut cfg = neuron::feel::FeelConfig::load();
-                cfg.hypershift = m;
-                match cfg.save() {
-                    Ok(()) => {
-                        st.set_hypershift_mode(m.describe().into());
-                        // the live engine adopts the stance on its next tick.
-                        crate::dispatch::request_reload();
-                        st.set_status_line(
-                            format!(
-                                "HyperShift stance -> {} ({})",
-                                m.describe(),
-                                match m {
-                                    neuron::feel::LayerMode::Hold => "live while held",
-                                    neuron::feel::LayerMode::Latch => "tap on, tap off",
-                                    neuron::feel::LayerMode::Smart =>
-                                        "tap latches, hold is momentary",
-                                    neuron::feel::LayerMode::OneShot => "next press only",
-                                }
-                            )
-                            .into(),
-                        );
-                    }
-                    Err(e) => st.set_status_line(format!("stance not saved: {e}").into()),
+                st.set_hypershift_mode(m.describe().into());
+                st.set_status_line(
+                    format!(
+                        "HyperShift stance -> {} ({})",
+                        m.describe(),
+                        match m {
+                            neuron::feel::LayerMode::Hold => "live while held",
+                            neuron::feel::LayerMode::Latch => "tap on, tap off",
+                            neuron::feel::LayerMode::Smart => "tap latches, hold is momentary",
+                            neuron::feel::LayerMode::OneShot => "next press only",
+                        }
+                    )
+                    .into(),
+                );
+                let gen = FEEL_HYPER_GEN
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    .wrapping_add(1);
+                if let Some(tx) = feel_io_tx() {
+                    let _ = tx.send(FeelIoCmd::Hypershift { gen, mode: m, back: app.as_weak() });
                 }
             }
         });
     });
-
-    // ── FEEL timing windows (feel.toml) ───────────────────────────────────
-    // Mirrors the stance picker exactly: load FeelConfig → set the three ms fields → save →
-    // request_reload so the live engine adopts the new windows on its next tick. The three GUI
-    // props are re-pinned to the persisted values so the sliders never drift from disk. (The only
-    // clamp here is a 0 floor; the upper bound is enforced by the sliders' `maximum` in bindings.slint.)
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
         app.global::<State>()
             .on_set_feel_timing(move |hold_ms, gap_ms, coyote_ms| {
                 if let Some(app) = w.upgrade() {
                     let st = app.global::<State>();
-                    let mut cfg = neuron::feel::FeelConfig::load();
-                    cfg.hold_ms = hold_ms.max(0) as u64;
-                    cfg.gap_ms = gap_ms.max(0) as u64;
-                    cfg.coyote_ms = coyote_ms.max(0) as u64;
-                    match cfg.save() {
-                        Ok(()) => {
-                            st.set_feel_hold_ms(cfg.hold_ms as i32);
-                            st.set_feel_gap_ms(cfg.gap_ms as i32);
-                            st.set_feel_coyote_ms(cfg.coyote_ms as i32);
-                            // the live engine adopts the new timing on its next tick.
-                            crate::dispatch::request_reload();
-                            st.set_status_line(
-                                format!(
-                                    "feel timing -> hold {}ms · gap {}ms · coyote {}ms",
-                                    cfg.hold_ms, cfg.gap_ms, cfg.coyote_ms
-                                )
-                                .into(),
-                            );
-                        }
-                        Err(e) => st.set_status_line(format!("feel timing not saved: {e}").into()),
+                    let h = hold_ms.max(0) as u64;
+                    let g = gap_ms.max(0) as u64;
+                    let c = coyote_ms.max(0) as u64;
+                    st.set_feel_hold_ms(h as i32);
+                    st.set_feel_gap_ms(g as i32);
+                    st.set_feel_coyote_ms(c as i32);
+                    st.set_status_line(
+                        format!("feel timing -> hold {h}ms · gap {g}ms · coyote {c}ms").into(),
+                    );
+                    let gen = FEEL_TIMING_GEN
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                        .wrapping_add(1);
+                    if let Some(tx) = feel_io_tx() {
+                        let _ = tx.send(FeelIoCmd::Timing {
+                            gen,
+                            hold_ms: h,
+                            gap_ms: g,
+                            coyote_ms: c,
+                            back: app.as_weak(),
+                        });
                     }
                 }
             });
@@ -7438,6 +8209,7 @@ pub fn refresh_app_prefs(app: &AppWindow) {
         let hi = crate::prefs::haptics_intensity();
         crate::host::set_haptics_profile(i32::from(hp));
         crate::host::set_haptics_intensity(hi);
+        crate::host::apply_haptic_prefs();
         st.set_host_haptics_profile(crate::host::haptics_profile_idx());
         st.set_host_haptics_intensity(crate::host::haptics_intensity());
     }
@@ -8000,6 +8772,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
                     submit_perf_io(
                         &w,
                         &sh,
+                        Some(runtime::OpKind::DpiStages),
                         move |t| runtime::apply_dpi_stages_target(&t, &stages, active),
                         |_app, _sh, _t, msg| msg,
                     );
@@ -8022,6 +8795,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
             submit_perf_io(
                 &w,
                 &sh,
+                Some(runtime::OpKind::ScrollStage),
                 move |t| runtime::apply_scroll_stage_target(&t, stage),
                 |app, _sh, _t, (got, msg)| {
                     if let Some(s) = got {
@@ -8054,6 +8828,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
                 submit_perf_io(
                     &w,
                     &sh,
+                    Some(runtime::OpKind::ScrollStages),
                     move |t| runtime::apply_scroll_stages_target(&t, &modes),
                     |_app, _sh, _t, msg| msg,
                 );
@@ -8075,6 +8850,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
             submit_perf_io(
                 &w,
                 &sh,
+                Some(runtime::OpKind::Idle),
                 move |t| runtime::apply_idle_target(&t, secs as u32),
                 |app, sh, target, (msg, readout)| {
                     if target.is_selected_in(&sh.borrow().rt) {
@@ -8101,6 +8877,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
             submit_perf_io(
                 &w,
                 &sh,
+                Some(runtime::OpKind::Lod),
                 move |t| runtime::apply_lod_target(&t, lvl.max(0) as u8),
                 |app, sh, target, (msg, readout)| {
                     if target.is_selected_in(&sh.borrow().rt) {
@@ -8118,6 +8895,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
             submit_perf_io(
                 &w,
                 &sh,
+                Some(runtime::OpKind::Lod),
                 move |t| runtime::apply_lod_async_target(&t, lift.max(0) as u8, land.max(0) as u8),
                 |app, sh, target, (msg, readout)| {
                     if target.is_selected_in(&sh.borrow().rt) {
@@ -8136,6 +8914,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
                 submit_perf_io(
                     &w,
                     &sh,
+                    Some(runtime::OpKind::IngamePolling),
                     move |t| {
                         let msg = runtime::apply_ingame_polling_target(&t, hz as u32);
                         let known = neuron::writes::verified_in_game_polling(t.pid).unwrap_or(0);
@@ -8153,18 +8932,27 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
     // SNAP TAP (MECHANICAL ADVANTAGES) — verified via 0x02/0xA7 read-back and updated straight
     // from hardware truth so toggling on and back off both reflect the real board state.
     bind(app, shared, |app, sh| {
+        static SNAP_TAP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_set_snap_tap(move |enable| {
+            let gen = SNAP_TAP_GEN
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                .wrapping_add(1);
             submit_perf_io(
                 &w,
                 &sh,
+                Some(runtime::OpKind::SnapTap),
                 move |t| runtime::apply_snap_tap_target(&t, enable),
-                |app, sh, _t, (verified, msg)| {
-                    if let Some(v) = verified {
-                        app.global::<State>().set_snap_tap_enabled(v);
+                move |app, sh, t, (verified, msg)| {
+                    if SNAP_TAP_GEN.load(std::sync::atomic::Ordering::Acquire) == gen
+                        && t.is_selected_in(&sh.borrow().rt)
+                    {
+                        if let Some(v) = verified {
+                            app.global::<State>().set_snap_tap_enabled(v);
+                        }
+                        refresh_snap_tap(app, sh);
                     }
-                    refresh_snap_tap(app, sh);
                     msg
                 },
             );
@@ -8213,6 +9001,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
             submit_perf_io(
                 &w,
                 &sh,
+                None,
                 move |t| runtime::toggle_game_mode_target(&t),
                 |app, sh, target, (now, msg)| {
                     if target.is_selected_in(&sh.borrow().rt) {
@@ -8409,17 +9198,40 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
                         .map(|v| v.clamp(100, 30_000) as u16)
                         .collect();
                 }
+                let w_cb = w.clone();
+                let on_static_done: Box<dyn FnOnce(bool, neuron::lighting::Rgb, u32) + Send> =
+                    Box::new(move |painted, rgb, ms| {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(app) = w_cb.upgrade() {
+                                let msg = if painted {
+                                    format!(
+                                        "DPI flash → #{:02x}{:02x}{:02x} ({ms} ms)",
+                                        rgb.r, rgb.g, rgb.b
+                                    )
+                                } else {
+                                    "DPI flash: no active lit surface".to_string()
+                                };
+                                app.global::<State>().set_status_line(msg.into());
+                            }
+                        });
+                    });
                 let msg = match crate::notifs::dispatch_dpi_flash(
                     target.pid,
                     &target.unit,
                     dpi,
                     &stages,
+                    Some(on_static_done),
                 ) {
-                    Some((rgb, ms)) => format!(
+                    Some((rgb, ms, runtime::DpiFlashOutcome::AppliedNow)) => format!(
                         "DPI flash → #{:02x}{:02x}{:02x} ({ms} ms)",
                         rgb.r, rgb.g, rgb.b
                     ),
-                    None => "DPI flash: no active lit surface".to_string(),
+                    Some((_, _, runtime::DpiFlashOutcome::QueuedAsync)) => {
+                        "DPI flash queued…".to_string()
+                    }
+                    Some((_, _, runtime::DpiFlashOutcome::NoSurface)) | None => {
+                        "DPI flash: no active lit surface".to_string()
+                    }
                 };
                 st.set_status_line(msg.into());
             }
@@ -8438,10 +9250,11 @@ fn snapshot_write_target(app: &AppWindow, sh: &SharedRt) -> runtime::DeviceTarge
 fn submit_perf_io<T: Send + 'static>(
     w: &slint::Weak<AppWindow>,
     sh: &SharedRt,
+    op: Option<runtime::OpKind>,
     work: impl FnOnce(runtime::DeviceTarget) -> T + Send + 'static,
     on_done: impl FnOnce(&AppWindow, &SharedRt, &runtime::DeviceTarget, T) -> String + Send + 'static,
 ) {
-    submit_target_io(w, sh, true, work, on_done);
+    submit_target_io(w, sh, true, op, work, on_done);
 }
 
 /// Small helper: register a callback against the app + shared runtime.
@@ -8453,16 +9266,18 @@ fn bind(app: &AppWindow, shared: &SharedRt, f: impl FnOnce(&AppWindow, &SharedRt
 fn submit_status_io<T: Send + 'static>(
     w: &slint::Weak<AppWindow>,
     sh: &SharedRt,
+    op: Option<runtime::OpKind>,
     work: impl FnOnce(runtime::DeviceTarget) -> T + Send + 'static,
     on_done: impl FnOnce(&AppWindow, &SharedRt, &runtime::DeviceTarget, T) -> String + Send + 'static,
 ) {
-    submit_target_io(w, sh, false, work, on_done);
+    submit_target_io(w, sh, false, op, work, on_done);
 }
 
 fn submit_target_io<T: Send + 'static>(
     w: &slint::Weak<AppWindow>,
     sh: &SharedRt,
     perf_status: bool,
+    op: Option<runtime::OpKind>,
     work: impl FnOnce(runtime::DeviceTarget) -> T + Send + 'static,
     on_done: impl FnOnce(&AppWindow, &SharedRt, &runtime::DeviceTarget, T) -> String + Send + 'static,
 ) {
@@ -8480,8 +9295,10 @@ fn submit_target_io<T: Send + 'static>(
     }
     let target = snapshot_write_target(&app, sh);
     let applied = target.clone();
+    let key = op.map(|kind| target.io_key(kind));
     let w2 = w.clone();
-    if let Err(e) = runtime::submit_device_io(
+    if let Err(e) = runtime::submit_device_io_keyed(
+        key,
         move || work(target),
         move |result| {
             let Some(app) = w2.upgrade() else { return };
@@ -9586,14 +10403,6 @@ static MACRO_CATALOG_BUILDING: std::sync::atomic::AtomicBool =
 /// sidecar (blocks up to `FIRE_BUDGET`), so it runs OFF the UI thread and posts the finished model back.
 pub(crate) fn refresh_macro_catalog(app: &AppWindow) {
     use std::sync::atomic::Ordering;
-    refresh_clipboard_macro_choices(&app.global::<State>());
-    let macros = neuron::macros::macro_host::scan_macro_dir();
-    if macros.is_empty() {
-        let st = app.global::<State>();
-        st.set_macro_catalog(ModelRc::new(VecModel::<MacroCard>::default()));
-        st.set_macro_catalog_building(false);
-        return;
-    }
     // one rebuild at a time — a request while a worker is running is dropped (it reads fresh disk).
     if MACRO_CATALOG_BUILDING.swap(true, Ordering::SeqCst) {
         return;
@@ -9613,6 +10422,8 @@ pub(crate) fn refresh_macro_catalog(app: &AppWindow) {
             });
         },
         move || {
+        let macros = neuron::macros::macro_host::scan_macro_dir();
+        let names: Vec<String> = macros.iter().map(|(id, _)| id.clone()).collect();
         let rows: Vec<MacroCard> = macros
             .into_iter()
             .map(|(id, src)| {
@@ -9641,6 +10452,11 @@ pub(crate) fn refresh_macro_catalog(app: &AppWindow) {
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(app) = back.upgrade() {
                 let st = app.global::<State>();
+                let index = st.get_clipboard_macro_index().clamp(0, names.len().saturating_sub(1) as i32);
+                st.set_clipboard_macro_index(index);
+                st.set_clipboard_macros(ModelRc::new(VecModel::from(
+                    names.into_iter().map(SharedString::from).collect::<Vec<_>>(),
+                )));
                 st.set_macro_catalog(ModelRc::new(VecModel::from(rows)));
             }
         });
@@ -11061,6 +11877,10 @@ pub fn reset_lighting_cache() { LIGHT_DESIRED.with(|p| p.borrow_mut().clear()); 
 
 /// Cancel the UI debounce and enqueue each pending device snapshot for durable serial persistence.
 /// Shutdown joins the metadata service after this UI-thread snapshot has been flushed.
+pub fn shutdown_colour_journal() {
+    colorsense::shutdown();
+}
+
 pub fn flush_lighting_save() {
     LIGHT_SAVE_TIMER.with(slint::Timer::stop);
     let pending = LIGHT_PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
@@ -11540,7 +12360,6 @@ pub fn refresh_layers(app: &AppWindow, sh: &SharedRt) {
     // …and push the edit to the physical board — debounced, gated on LIGHTING_READY + !writes_paused, and
     // skipped when a load/profile path suppressed it (those stream explicitly). fps doesn't route here.
     if edited { schedule_lighting_apply(app, sh); } else { sh.borrow_mut().light_transition = neuron::pattern::TransitionHint::Edit; }
-    request_light_render(app, sh);
 }
 
 // ── THE UNIFIED LIGHTING SURFACE — tiles + auto-rendered knobs over the layer stack ───────────
@@ -12262,6 +13081,7 @@ fn apply_light_frames(app: &AppWindow, frames: Vec<crate::light_render::Complete
     let mut acknowledged: Option<std::time::Instant> = None;
     LIGHT_PREVIEW.with(|p| {
         let mut p = p.borrow_mut();
+        let mut inserted_saved = false;
         for frame in frames {
             if !p.desired.active || frame.target != p.desired.target { continue; }
             if let crate::light_render::SurfaceId::ParamOption(ref key, opt_idx) = frame.id {
@@ -12271,7 +13091,7 @@ fn apply_light_frames(app: &AppWindow, frames: Vec<crate::light_render::Complete
                     continue;
                 }
                 acknowledged = Some(acknowledged.map_or(frame.requested, |old| old.max(frame.requested)));
-                if p.last_rgb.get(&frame.id).is_some_and(|rgb| **rgb == *frame.rgb) { continue; }
+                if p.last_rgb.get(&frame.id).is_some_and(|rgb| std::sync::Arc::ptr_eq(rgb, &frame.rgb) || **rgb == *frame.rgb) { continue; }
                 let params = st.get_light_params();
                 let mut shown = false;
                 if let (Some(row), Some(buffer)) = (
@@ -12293,30 +13113,31 @@ fn apply_light_frames(app: &AppWindow, frames: Vec<crate::light_render::Complete
             }
             if frame.dims != p.desired.dims { continue; }
             let hero = frame.id == crate::light_render::SurfaceId::Hero;
-            if hero {
+            let tile_pos = if hero {
                 if live_owner || !p.desired.hero || st.get_light_brush_on() || frame.content_rev != p.desired.content_rev
                     || stacksense::previewing() { continue; }
+                None
             } else {
                 let Some(tile) = p.desired.tiles.iter().find(|t| t.id == frame.id) else { continue; };
                 // The tile is re-resolved by id above and demand is checked now, so a frame rendered under an
                 // older layout generation (every scroll bumps it) still lands on the right row.
                 if frame.content_rev != p.desired.content_rev || !p.desired.demand[tile.shelf].warm(tile.row) && !p.desired.demand[tile.shelf].visible(tile.row) { continue; }
-            }
+                Some((tile.shelf, tile.row))
+            };
             acknowledged = Some(acknowledged.map_or(frame.requested, |old| old.max(frame.requested)));
-            if p.last_rgb.get(&frame.id).is_some_and(|rgb| **rgb == *frame.rgb) { continue; }
+            if p.last_rgb.get(&frame.id).is_some_and(|rgb| std::sync::Arc::ptr_eq(rgb, &frame.rgb) || **rgb == *frame.rgb) { continue; }
             if hero {
                 update_grid_model(&st, frame.rgb.iter().map(|c| grid_display(c.r, c.g, c.b)).collect());
-            } else {
-                let Some(tile) = p.desired.tiles.iter().find(|t| t.id == frame.id) else { continue; };
-                let model = match tile.shelf {
+            } else if let Some((shelf, row)) = tile_pos {
+                let model = match shelf {
                     0 => st.get_light_swatches(), 1 => st.get_light_input_swatches(),
                     2 => st.get_light_data_swatches(), _ => st.get_light_user_swatches(),
                 };
-                let row = tile.row;
                 if let (Some(model), Some(buffer)) = (model.as_any().downcast_ref::<VecModel<Image>>(), frame.swatch) {
                     if row < model.row_count() {
                         if matches!(frame.id, crate::light_render::SurfaceId::Saved(_)) {
                             p.saved_images.insert(frame.id.clone(), (buffer.as_slice().len() * 3, std::time::Instant::now()));
+                            inserted_saved = true;
                         }
                         model.set_row_data(row, Image::from_rgb8(buffer));
                     }
@@ -12324,7 +13145,9 @@ fn apply_light_frames(app: &AppWindow, frames: Vec<crate::light_render::Complete
             }
             p.last_rgb.insert(frame.id, frame.rgb);
         }
-        evict_saved_images(&st, &mut p);
+        if inserted_saved {
+            evict_saved_images(&st, &mut p);
+        }
     });
     acknowledged
 }
@@ -12595,16 +13418,26 @@ fn refresh_light_unified(app: &AppWindow, sh: &SharedRt) {
 fn clear_spectrum_surface(app: &AppWindow) {
     SPECTRUM_PROJECTION.with(|cache| *cache.borrow_mut() = None);
     let st = app.global::<State>();
-    st.set_light_stops(ModelRc::new(VecModel::from(Vec::<SpectrumStop>::new())));
-    st.set_light_seq(ModelRc::new(VecModel::from(Vec::<SpectrumFrame>::new())));
+    if st.get_light_stops().row_count() > 0 {
+        st.set_light_stops(ModelRc::new(VecModel::from(Vec::<SpectrumStop>::new())));
+    }
+    if st.get_light_seq().row_count() > 0 {
+        st.set_light_seq(ModelRc::new(VecModel::from(Vec::<SpectrumFrame>::new())));
+    }
     st.set_light_active_frame(0);
     st.set_light_motion("hold".into());
     st.set_light_interp("rgb".into());
-    st.set_light_name_chars(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+    if st.get_light_name_chars().row_count() > 0 {
+        st.set_light_name_chars(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+    }
     // the ramp and header chars too: a stale gradient would paint the next header in the PREVIOUS
     // effect's colours once this layer's name falls back to plain ink
-    st.set_light_name_ramp(ModelRc::new(VecModel::from(Vec::<slint::Color>::new())));
-    st.set_light_effect_chars(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+    if st.get_light_name_ramp().row_count() > 0 {
+        st.set_light_name_ramp(ModelRc::new(VecModel::from(Vec::<slint::Color>::new())));
+    }
+    if st.get_light_effect_chars().row_count() > 0 {
+        st.set_light_effect_chars(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+    }
 }
 
 thread_local! {
@@ -13542,9 +14375,51 @@ fn fmt_uptime(ms: u64) -> String {
 /// CONNECTIONS truth → the System card: pref gates into the toggles, PORT truth into the
 /// per-protocol lines (a bind that failed — real Synapse holding the socket, a second
 /// instance — reads as busy, never green), and the bridged-device count underneath.
+fn trigger_confetti(app: &AppWindow) {
+    let accent = app.global::<Theme>().get_accent();
+    let logical = app.window().size().to_logical(app.window().scale_factor());
+    let ox = (logical.width * 0.55).max(160.0);
+    let oy = (logical.height * 0.32).max(120.0);
+    crate::particles::burst(
+        crate::particles::ParticleKind::Confetti,
+        ox,
+        oy,
+        42,
+        [accent.red(), accent.green(), accent.blue()],
+    );
+    app.global::<State>().set_particles_active(true);
+}
+
+struct WyvrnDisplay {
+    live: bool,
+    label: String,
+    detail: String,
+    needs_runtime: bool,
+    syn_running: bool,
+    syn_label: String,
+}
+
+fn wyvrn_display_overlay(preview_missing: bool, real: WyvrnDisplay) -> WyvrnDisplay {
+    if !preview_missing {
+        return real;
+    }
+    WyvrnDisplay {
+        live: false,
+        label: "WYVRN (preview)".into(),
+        detail: "[preview] simulated missing RzChromatic64.dll >= 2.0.2.0 — real runtime untouched".into(),
+        needs_runtime: true,
+        syn_running: true,
+        syn_label: "[preview] simulated Razer software running (3 svc, 7 proc) — stop Razer is inert in preview".into(),
+    }
+}
+
 fn refresh_host_paint_devices(app: &AppWindow) {
+    let status = crate::host::status_cached();
+    refresh_host_paint_devices_with(app, &status);
+}
+
+fn refresh_host_paint_devices_with(app: &AppWindow, status: &crate::host::Status) {
     let st = app.global::<State>();
-    let status = crate::host::status();
     let out: Vec<ChromaDeviceRow> = if status.active {
         status
             .game_devices
@@ -13567,12 +14442,32 @@ fn refresh_host_paint_devices(app: &AppWindow) {
             })
             .collect()
     };
-    st.set_host_paint_devices(ModelRc::new(VecModel::from(out)));
+    update_value_model(st.get_host_paint_devices(), out, |m| {
+        st.set_host_paint_devices(m);
+    });
 }
 
 pub fn refresh_host_status(app: &AppWindow) {
+    let s = crate::host::status_cached();
+    refresh_host_status_from(app, &s);
+}
+
+/// Project cached host status immediately and kick a coalesced off-thread probe on
+/// `neuron-host-ops` so the 1 Hz System-page tick never acquires `HOST` on the UI thread.
+pub fn refresh_host_status_async(app: &AppWindow) {
+    refresh_host_status(app);
+    let back = app.as_weak();
+    crate::host::request_status_refresh(Some(Box::new(move |status| {
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = back.upgrade() {
+                refresh_host_status_from(&app, &status);
+            }
+        });
+    })));
+}
+
+fn refresh_host_status_from(app: &AppWindow, s: &crate::host::Status) {
     let st = app.global::<State>();
-    let s = crate::host::status();
     // The master toggle shows the LIVE host state, never the saved preference: a bring-up can
     // fail (election lost to another neuron instance, registry error) while the pref still
     // says "on" — the pref is INTENT (kept, so the next launch retries; both the boot path and
@@ -13589,7 +14484,7 @@ pub fn refresh_host_status(app: &AppWindow) {
     st.set_host_openrgb_strength(f32::from(crate::prefs::host_openrgb_paint_strength()));
     st.set_host_openrgb_fade(crate::prefs::host_openrgb_paint_fade_ms() as f32);
     st.set_host_base_always_wins(crate::prefs::host_base_always_wins());
-    refresh_host_paint_devices(app);
+    refresh_host_paint_devices_with(app, s);
     // NB: the password field is deliberately NOT touched here. This runs ~1s while the System
     // page is up, and "empty" is indistinguishable from "the user just cleared the field to
     // remove/replace the secret" — reseeding on empty would let the poller fight that edit and
@@ -13719,7 +14614,9 @@ pub fn refresh_host_status(app: &AppWindow) {
         })
     };
     st.set_host_chroma_status(chroma_status.into());
-    st.set_host_chroma_streams(ModelRc::new(VecModel::from(chroma_streams)));
+    update_value_model(st.get_host_chroma_streams(), chroma_streams, |m| {
+        st.set_host_chroma_streams(m);
+    });
     st.set_host_openrgb_status(
         client_line(&s.openrgb_clients)
             .unwrap_or_else(|| line(crate::prefs::host_openrgb(), s.openrgb_serving, 6742, None))
@@ -13768,16 +14665,22 @@ pub fn refresh_host_status(app: &AppWindow) {
     st.set_host_chroma_setup_busy(s.chroma_setup_busy);
     st.set_host_chroma_roster(s.chroma_shm_roster.join(" · ").into());
 
-    st.set_host_wyvrn_live(chroma_on && s.chroma_native_serving && s.wyvrn_ready);
-    st.set_host_wyvrn_label(if s.wyvrn.active {
-        format!("WYVRN · {}", s.wyvrn.active_game).into()
+    let wyvrn_ready_end_to_end =
+        s.wyvrn_ready && (s.wyvrn.active || (s.wyvrn.runtime_ok && s.wyvrn.catalog_games > 0));
+    let real_live = chroma_on && s.chroma_native_serving && wyvrn_ready_end_to_end;
+    let real_label = if s.wyvrn.active {
+        format!("WYVRN · {}", s.wyvrn.active_game)
     } else if broker_upgrade {
-        "WYVRN (upgrade broker)".into()
+        "WYVRN (upgrade broker)".to_string()
+    } else if s.wyvrn_ready && !s.wyvrn.runtime_ok && !s.wyvrn.runtime_label.is_empty() {
+        format!("WYVRN ({})", s.wyvrn.runtime_label)
     } else if s.wyvrn.catalog_games > 0 {
-        format!("WYVRN · {} games", s.wyvrn.catalog_games).into()
+        format!("WYVRN · {} games", s.wyvrn.catalog_games)
+    } else if s.wyvrn_ready {
+        "WYVRN (no catalog)".to_string()
     } else {
-        "WYVRN".into()
-    });
+        "WYVRN".to_string()
+    };
     let wyvrn_detail = if s.wyvrn.active {
         let mut parts = vec![format!("{} (pid {})", s.wyvrn.active_game, s.wyvrn.pid)];
         if s.wyvrn.event_count > 0 {
@@ -13789,15 +14692,99 @@ pub fn refresh_host_status(app: &AppWindow) {
         parts.join(" · ")
     } else if broker_upgrade {
         format!("broker has {present_sec}/{total_sec} sections — upgrade broker to enable the WYVRN event ring")
-    } else if s.wyvrn.catalog_games > 0 {
-        let overlay = if s.wyvrn.overlay_present { " · user overlay" } else { "" };
-        format!("{} games indexed{overlay} · waiting for game events", s.wyvrn.catalog_games)
     } else if s.wyvrn_ready {
-        "no WYVRN game catalogues found · add overlays in %APPDATA%\\neuron\\wyvrn".into()
+        let mut parts: Vec<String> = Vec::new();
+        if !s.wyvrn.runtime_detail.is_empty() {
+            parts.push(s.wyvrn.runtime_detail.clone());
+        }
+        if s.wyvrn.catalog_games > 0 {
+            let src = if !s.wyvrn.catalog_source.is_empty() {
+                format!(" ({})", s.wyvrn.catalog_source)
+            } else if s.wyvrn.overlay_present {
+                " (overlay)".into()
+            } else {
+                String::new()
+            };
+            parts.push(format!("{} games indexed{src}", s.wyvrn.catalog_games));
+            if s.wyvrn.runtime_ok {
+                parts.push("waiting for game events".into());
+            }
+        } else {
+            parts.push("no WYVRN catalog yet · fetch Razer's public pack or add overlays in %APPDATA%\\neuron\\wyvrn".into());
+        }
+        parts.join(" · ")
     } else {
         String::new()
     };
-    st.set_host_wyvrn_detail(wyvrn_detail.into());
+    let needs_runtime = chroma_on
+        && s.active
+        && s.wyvrn_ready
+        && !broker_upgrade
+        && !s.wyvrn.runtime_ok
+        && !s.wyvrn.runtime_label.is_empty();
+    let syn_running = chroma_on
+        && s.active
+        && s.wyvrn_ready
+        && !broker_upgrade
+        && (s.wyvrn.synapse_running_services > 0 || s.wyvrn.synapse_running_procs > 0);
+    let real_syn_label = if syn_running {
+        format!(
+            "Razer software running ({} svc, {} proc) — stop it so it doesn't fight Neuron (keeps RzChromatic64.dll)",
+            s.wyvrn.synapse_running_services, s.wyvrn.synapse_running_procs
+        )
+    } else {
+        String::new()
+    };
+    let preview_missing = st.get_host_wyvrn_preview_missing();
+    let disp = wyvrn_display_overlay(
+        preview_missing,
+        WyvrnDisplay {
+            live: real_live,
+            label: real_label,
+            detail: wyvrn_detail,
+            needs_runtime,
+            syn_running,
+            syn_label: real_syn_label,
+        },
+    );
+    st.set_host_wyvrn_live(disp.live);
+    st.set_host_wyvrn_label(disp.label.into());
+    st.set_host_wyvrn_detail(disp.detail.into());
+    st.set_host_wyvrn_runtime_needs_update(disp.needs_runtime);
+    st.set_host_wyvrn_synapse_running(disp.syn_running);
+    st.set_host_wyvrn_synapse_label(disp.syn_label.into());
+    // Edge-triggered milestone confetti always tracks real runtime truth, never preview flips.
+    thread_local! {
+        static PREV_RUNTIME_OK: Cell<Option<bool>> = const { Cell::new(None) };
+        static SAW_SYNAPSE_RUNNING: Cell<bool> = const { Cell::new(false) };
+    }
+    if chroma_on && s.active && s.wyvrn_ready && !broker_upgrade && !s.wyvrn.runtime_label.is_empty() {
+        let prev = PREV_RUNTIME_OK.with(|c| c.replace(Some(s.wyvrn.runtime_ok)));
+        if !preview_missing && prev == Some(false) && s.wyvrn.runtime_ok {
+            trigger_confetti(app);
+        }
+    }
+    if syn_running {
+        SAW_SYNAPSE_RUNNING.with(|c| c.set(true));
+    } else if SAW_SYNAPSE_RUNNING.with(|c| c.replace(false)) && !preview_missing {
+        trigger_confetti(app);
+        if st.get_purge_status().starts_with("requesting admin") {
+            let done_msg = "Razer software stopped — services set to Manual (RzChromatic64.dll kept)";
+            st.set_purge_status(done_msg.into());
+            st.set_status_line(done_msg.into());
+        }
+    }
+    let has_cached_catalog = s.wyvrn.catalog_source.split(" + ").any(|p| p.starts_with("cached "));
+    let show_catalog_btn =
+        chroma_on && s.active && s.wyvrn_ready && !broker_upgrade && (s.wyvrn.catalog_games == 0 || has_cached_catalog);
+    st.set_host_wyvrn_can_fetch_catalog(show_catalog_btn);
+    st.set_host_wyvrn_fetch_label(if s.wyvrn.catalog_games == 0 {
+        "fetch catalog".into()
+    } else {
+        "update catalog".into()
+    });
+    st.set_host_wyvrn_fetch_busy(s.wyvrn.catalog_fetch_busy);
+    st.set_host_wyvrn_fetch_status(s.wyvrn.catalog_fetch_status.as_str().into());
 
     let mut haptic_parts: Vec<String> = Vec::new();
     if !s.wyvrn.wideband_sinks.is_empty() {
@@ -13812,6 +14799,46 @@ pub fn refresh_host_status(app: &AppWindow) {
     st.set_host_haptics_available(haptics_available);
     st.set_host_haptics_active(s.wyvrn.haptic_active);
     st.set_host_haptics_line(haptic_parts.join(" \u{00b7} ").into());
+    {
+        let next_rows: Vec<HapticDeviceRow> = s
+            .wyvrn
+            .haptic_devices
+            .iter()
+            .map(|d| HapticDeviceRow {
+                id: d.id.as_str().into(),
+                name: d.name.as_str().into(),
+                kind: d.kind.as_str().into(),
+                gated: d.gated,
+                enabled: d.enabled,
+                gain: d.gain,
+            })
+            .collect();
+        let cur = st.get_host_haptic_devices();
+        let same_shape = cur.row_count() == next_rows.len()
+            && next_rows
+                .iter()
+                .enumerate()
+                .all(|(i, nr)| cur.row_data(i).is_some_and(|cr| cr.id == nr.id));
+        if same_shape {
+            if let Some(vec) = cur.as_any().downcast_ref::<VecModel<HapticDeviceRow>>() {
+                for (i, nr) in next_rows.into_iter().enumerate() {
+                    if vec.row_data(i).is_some_and(|cr| {
+                        cr.name != nr.name
+                            || cr.kind != nr.kind
+                            || cr.gated != nr.gated
+                            || cr.enabled != nr.enabled
+                            || (cr.gain - nr.gain).abs() > 0.002
+                    }) {
+                        vec.set_row_data(i, nr);
+                    }
+                }
+            } else {
+                st.set_host_haptic_devices(ModelRc::new(VecModel::from(next_rows)));
+            }
+        } else {
+            st.set_host_haptic_devices(ModelRc::new(VecModel::from(next_rows)));
+        }
+    }
     st.set_pad_haptics_connected(
         !s.wyvrn.gamepad_sinks.is_empty()
             || s.wyvrn
@@ -13918,12 +14945,14 @@ pub fn refresh_host_status(app: &AppWindow) {
         }
         .into(),
     );
-    st.set_host_openrgb_devices(ModelRc::new(VecModel::from(
-        s.openrgb_remote_devices
-            .iter()
-            .map(|d| d.clone().into())
-            .collect::<Vec<slint::SharedString>>(),
-    )));
+    let remote_rows: Vec<slint::SharedString> = s
+        .openrgb_remote_devices
+        .iter()
+        .map(|d| d.clone().into())
+        .collect();
+    update_value_model(st.get_host_openrgb_devices(), remote_rows, |m| {
+        st.set_host_openrgb_devices(m);
+    });
     st.set_host_openrgb_mirror_note(
         if s.openrgb_remote_devices.is_empty() {
             ""
@@ -13989,7 +15018,8 @@ fn safety_notice_line() -> String {
 }
 
 pub fn refresh_reliability(app: &AppWindow) {
-    let respawned = std::env::args().any(|a| a == "--respawned");
+    static RESPAWNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let respawned = *RESPAWNED.get_or_init(|| std::env::args().any(|a| a == "--respawned"));
     let st = app.global::<State>();
     st.set_safety_notice(safety_notice_line().into());
     st.set_uptime(fmt_uptime(crate::flight::uptime_ms()).into());
@@ -14009,7 +15039,7 @@ pub fn refresh_reliability(app: &AppWindow) {
             }
         })
         .collect();
-    st.set_organs(ModelRc::new(VecModel::from(rows)));
+    update_value_model(st.get_organs(), rows, |m| st.set_organs(m));
     let dumps = crate::flight::crash_dump_count();
     let (summary, present) = if respawned {
         (
@@ -14991,5 +16021,37 @@ mod param_visibility_tests {
         assert!(!safety_notice_line().contains("hardware"));
         std::env::set_var(KEY, "1");
         assert!(safety_notice_line().contains("hardware"));
+    }
+
+    #[test]
+    fn wyvrn_preview_overlay_is_honest_and_passes_real_state_when_off() {
+        let real = WyvrnDisplay {
+            live: true,
+            label: "WYVRN · 260 games".into(),
+            detail: "RzChromatic64.dll 2.3.5.0".into(),
+            needs_runtime: false,
+            syn_running: false,
+            syn_label: String::new(),
+        };
+        let passthrough = wyvrn_display_overlay(false, WyvrnDisplay {
+            live: real.live,
+            label: real.label.clone(),
+            detail: real.detail.clone(),
+            needs_runtime: real.needs_runtime,
+            syn_running: real.syn_running,
+            syn_label: real.syn_label.clone(),
+        });
+        assert!(passthrough.live);
+        assert_eq!(passthrough.label, "WYVRN · 260 games");
+        assert!(!passthrough.needs_runtime);
+        assert!(!passthrough.syn_running);
+
+        let preview = wyvrn_display_overlay(true, real);
+        assert!(!preview.live);
+        assert!(preview.label.contains("preview"));
+        assert!(preview.detail.starts_with("[preview]"));
+        assert!(preview.needs_runtime);
+        assert!(preview.syn_running);
+        assert!(preview.syn_label.starts_with("[preview]"));
     }
 }

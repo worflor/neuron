@@ -56,6 +56,13 @@ pub enum Note {
 /// Set once at startup (in `main`, beside `confirm::set_sink` + the forwarder).
 static NOTE_SINK: OnceLock<SyncSender<Note>> = OnceLock::new();
 
+/// Out-of-band pending `ClearAsk` set so a burst saturating `NOTE_SINK` can never drop a clear
+/// and permanently strand a persistent ask card on screen.
+fn pending_clear_asks() -> &'static std::sync::Mutex<std::collections::HashSet<u64>> {
+    static SET: OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> = OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
 /// Maximum buffered notifications waiting for the engine thread.
 pub const NOTE_QUEUE_CAP: usize = 256;
 /// Maximum retained non-ask card slots so bursts stay O(1) per ingest.
@@ -85,6 +92,10 @@ pub fn set_note_sink(tx: SyncSender<Note>) {
 /// once when an ask is presented; the WHEEL (the thing you flick) is still drawn on the beacon's own
 /// overlay — only the waiting ANNOUNCEMENT moved here.
 pub fn post_ask(pid: u64, macro_id: &str, question: &str, grammar: &str) {
+    pending_clear_asks()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&pid);
     let Some(tx) = NOTE_SINK.get() else {
         return;
     };
@@ -99,6 +110,10 @@ pub fn post_ask(pid: u64, macro_id: &str, question: &str, grammar: &str) {
 /// Remove the persistent ask card for `pid` from the stack — the beacon calls this on EVERY exit
 /// (answered / passed / timeout / retire / stop / superseded), so an ask card never strands.
 pub fn clear_ask(pid: u64) {
+    pending_clear_asks()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(pid);
     if let Some(tx) = NOTE_SINK.get() {
         let _ = tx.try_send(Note::ClearAsk { pid });
     }
@@ -275,6 +290,19 @@ pub fn run(rx: Receiver<Note>) {
         while let Ok(n) = rx.try_recv() {
             handle_note(&mut slots, &mut sound, &mut music, n);
         }
+        let clears: Vec<u64> = {
+            let mut set = pending_clear_asks()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if set.is_empty() {
+                Vec::new()
+            } else {
+                set.drain().collect()
+            }
+        };
+        for pid in clears {
+            handle_note(&mut slots, &mut sound, &mut music, Note::ClearAsk { pid });
+        }
 
         // advance phases + animation, then present.
         let p = Prefs::load_cached();
@@ -323,7 +351,8 @@ pub(crate) fn dispatch_dpi_flash(
     unit: &str,
     dpi: u16,
     stages: &[u16],
-) -> Option<(neuron::lighting::Rgb, u32)> {
+    on_static_done: Option<Box<dyn FnOnce(bool, neuron::lighting::Rgb, u32) + Send>>,
+) -> Option<(neuron::lighting::Rgb, u32, crate::runtime::DpiFlashOutcome)> {
     if neuron::writes::writes_paused() {
         return None;
     }
@@ -342,12 +371,26 @@ pub(crate) fn dispatch_dpi_flash(
     let dur = Duration::from_millis(u64::from(ms));
     let all = crate::prefs::dpi_flash_scope() == "all";
     let host_handled = crate::host::flash_dpi_cue(pid, unit, (rgb.r, rgb.g, rgb.b), dur, all);
-    let local_handled = if all || (!host_handled && !crate::host::owns_surface(pid, unit)) {
-        crate::runtime::flash_dpi_cue_local(pid, unit, rgb, dur, all)
+    let local_cb: Option<Box<dyn FnOnce(bool) + Send>> = if host_handled {
+        None
     } else {
-        false
+        on_static_done.map(|cb| -> Box<dyn FnOnce(bool) + Send> {
+            Box::new(move |painted| cb(painted, rgb, ms))
+        })
     };
-    (host_handled || local_handled).then_some((rgb, ms))
+    let local_outcome = if all || (!host_handled && !crate::host::owns_surface(pid, unit)) {
+        crate::runtime::flash_dpi_cue_local_with_callback(pid, unit, rgb, dur, all, local_cb)
+    } else {
+        crate::runtime::DpiFlashOutcome::NoSurface
+    };
+    let outcome = if host_handled || local_outcome == crate::runtime::DpiFlashOutcome::AppliedNow {
+        crate::runtime::DpiFlashOutcome::AppliedNow
+    } else if local_outcome == crate::runtime::DpiFlashOutcome::QueuedAsync {
+        crate::runtime::DpiFlashOutcome::QueuedAsync
+    } else {
+        return None;
+    };
+    Some((rgb, ms, outcome))
 }
 
 fn dpi_flash_request(c: &Confirmation) -> Option<(u16, String, u16, Vec<u16>)> {
@@ -373,7 +416,7 @@ fn trigger_dpi_flash(c: &Confirmation) {
     let Some((pid, unit, dpi, stages)) = dpi_flash_request(c) else {
         return;
     };
-    let _ = dispatch_dpi_flash(pid, &unit, dpi, &stages);
+    let _ = dispatch_dpi_flash(pid, &unit, dpi, &stages, None);
 }
 
 /// Apply one [`Note`] to the live set: gate + audio + ingest a confirmation, post/coalesce a
@@ -1685,4 +1728,26 @@ mod tests {
         };
         assert_eq!(dpi_flash_request(&untargeted), None);
     }
+
+    #[test]
+    fn clear_ask_records_pending_clear_and_post_ask_resets_it() {
+        let pid = 0x00DE_ADBE_EF42_u64;
+        clear_ask(pid);
+        assert!(
+            pending_clear_asks()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&pid),
+            "clear_ask must record out-of-band pending clear so full NOTE_SINK never drops it"
+        );
+        post_ask(pid, "test_macro", "continue?", "yes/no");
+        assert!(
+            !pending_clear_asks()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&pid),
+            "post_ask for the same pid must clear stale pending clear"
+        );
+    }
+
 }

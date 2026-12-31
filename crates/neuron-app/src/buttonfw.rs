@@ -8,7 +8,7 @@
 
 use neuron::controls::ControlRef;
 use neuron::engine::Rule;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// What the firmware should hold: the latest rule set, the held cast trigger, and whether a
@@ -25,6 +25,9 @@ static WANT: Mutex<Option<Want>> = Mutex::new(None);
 /// through each other.
 static OPERATIONS: Mutex<()> = Mutex::new(());
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+/// Monotonic sequence for pause/resume requests so an older queued resume can never undo a newer
+/// emergency pause requested without waiting on `OPERATIONS`.
+static PAUSE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Why an armed stance is waiting: a device's button functions could not be verified, so input
 /// stays disarmed until a retry restores every device to stock. `None` = not waiting.
@@ -104,8 +107,31 @@ pub fn restore_all() -> Result<(), String> {
     restore_stock_now(true)
 }
 
+/// Request a write-gate transition without waiting on `OPERATIONS`.
+///
+/// Pausing closes admission immediately (lock-free) so a stalled peripheral op cannot delay the
+/// kill-switch; resuming only mints a sequence token so [`set_stance_with_seq`] clears the gate
+/// after `OPERATIONS` drains and stock custody verifies (and only if no newer request superseded
+/// it).
+pub fn request_writes_paused(paused: bool) -> u64 {
+    let seq = PAUSE_SEQ.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    if paused {
+        neuron::writes::set_writes_paused(true);
+    }
+    seq
+}
+
 /// Move the app's input and write gates with firmware button custody ordered around them.
 pub fn set_stance(armed: bool, paused: bool) -> Result<(), String> {
+    let seq = request_writes_paused(paused);
+    set_stance_with_seq(armed, Some((seq, paused)))
+}
+
+/// Move the input gate and optionally apply a sequenced write-gate transition.
+///
+/// Passing `None` leaves `writes_paused` untouched so an input arm/disarm transition can never
+/// race and overwrite a concurrent pause request.
+pub fn set_stance_with_seq(armed: bool, pause: Option<(u64, bool)>) -> Result<(), String> {
     let _operation = OPERATIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if SHUTTING_DOWN.load(Ordering::SeqCst) {
         return Err("button firmware is shutting down".into());
@@ -113,13 +139,22 @@ pub fn set_stance(armed: bool, paused: bool) -> Result<(), String> {
     set_hold(None);
     neuron::buttons::begin_private_pool_quarantine();
     neuron::action::arm_input(false);
-    neuron::writes::set_writes_paused(paused);
+    if let Some((seq, true)) = pause {
+        if PAUSE_SEQ.load(Ordering::SeqCst) == seq {
+            neuron::writes::set_writes_paused(true);
+        }
+    }
     if let Err(e) = restore_stock_now(false) {
         if armed {
             set_hold(Some(e.clone()));
             kick();
         }
         return Err(e);
+    }
+    if let Some((seq, false)) = pause {
+        if PAUSE_SEQ.load(Ordering::SeqCst) == seq && !SHUTTING_DOWN.load(Ordering::SeqCst) {
+            neuron::writes::set_writes_paused(false);
+        }
     }
     if armed && arm_if_running() {
         reapply();
@@ -192,7 +227,7 @@ pub fn stop() {
     if SHUTTING_DOWN.load(Ordering::SeqCst) {
         return;
     }
-    if let Err(e) = set_stance(false, neuron::writes::writes_paused()) {
+    if let Err(e) = set_stance_with_seq(false, None) {
         eprintln!("[buttons] stop restore failed: {e}");
     }
     *want() = None;
@@ -278,7 +313,7 @@ fn sync() {
                     eprintln!("[buttons] pid={:04x}: {e}", d.pid);
                 }
             }
-            if live && !neuron::action::input_armed() {
+            if live && (!neuron::action::input_armed() || neuron::writes::writes_paused()) {
                 inconsistent = true;
                 break;
             }
@@ -286,7 +321,7 @@ fn sync() {
         if inconsistent {
             // `performs` is pid-scoped, so a same-model unit cannot retain a firmware-performed
             // record when another unit of that model failed to accept its plan.
-            if !neuron::action::input_armed() {
+            if !neuron::action::input_armed() || neuron::writes::writes_paused() {
                 neuron::buttons::begin_private_pool_quarantine();
             }
             let mut restore_failures = Vec::new();
@@ -301,15 +336,17 @@ fn sync() {
             if !restore_failures.is_empty() {
                 whole_stock_verified = false;
                 fail_closed(&format!("same-PID stock restore failed: {}", restore_failures.join("; ")));
-            } else if !neuron::action::input_armed() {
+            } else if !neuron::action::input_armed() || neuron::writes::writes_paused() {
                 // The next serialized whole-inventory stock pass owns clearing quarantine after
                 // every physical unit verifies stock.
                 neuron::buttons::begin_private_pool_quarantine();
             }
         }
-        if live && !neuron::action::input_armed() { break; }
+        if live && (!neuron::action::input_armed() || neuron::writes::writes_paused()) { break; }
     }
-    if whole_stock_verified && !SHUTTING_DOWN.load(Ordering::SeqCst) {
+    let can_clear_hold =
+        !capturing && !neuron::writes::writes_paused() && (!groups.is_empty() || arm_hold().is_none());
+    if whole_stock_verified && can_clear_hold && !SHUTTING_DOWN.load(Ordering::SeqCst) {
         neuron::buttons::clear_private_pool_quarantine();
         // Every device verified stock: a stance that was waiting on custody arms now.
         if arm_hold().is_some() && !neuron::action::input_armed() && arm_if_running() {
@@ -349,4 +386,47 @@ fn devices() -> Result<Vec<neuron::device::Device>, String> {
         out.push(d);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pause_closes_admission_immediately_and_blocks_stale_resume() {
+        struct ResetGate(bool);
+        impl Drop for ResetGate {
+            fn drop(&mut self) {
+                neuron::writes::set_writes_paused(self.0);
+            }
+        }
+        let _cwd = crate::testsupport::cwd_guard("buttonfw_pause_seq");
+        let _reset = ResetGate(neuron::writes::writes_paused());
+        neuron::writes::set_writes_paused(false);
+
+        // Hold OPERATIONS to simulate a stalled peripheral op while emergency pause fires.
+        let op = OPERATIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pause_1 = request_writes_paused(true);
+        assert!(
+            neuron::writes::writes_paused(),
+            "pause must close write admission immediately without waiting on OPERATIONS"
+        );
+        // A resume must not open admission while OPERATIONS is still held.
+        let stale_resume = request_writes_paused(false);
+        assert!(neuron::writes::writes_paused(), "resume must wait for OPERATIONS to drain");
+        // A newer pause supersedes the queued resume.
+        let pause_2 = request_writes_paused(true);
+        assert!(pause_2 > stale_resume && stale_resume > pause_1);
+        drop(op);
+
+        // Running the superseded resume must leave writes paused.
+        let _ = set_stance_with_seq(false, Some((stale_resume, false)));
+        assert!(
+            neuron::writes::writes_paused(),
+            "stale resume must never undo a newer pause"
+        );
+        // Running an input-arm stance transition must not touch writes_paused.
+        let _ = set_stance_with_seq(false, None);
+        assert!(neuron::writes::writes_paused());
+    }
 }

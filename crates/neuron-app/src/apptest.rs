@@ -181,14 +181,21 @@ fn nav_pages_switch() {
 #[ignore = "run by gui_tests_in_fresh_processes"]
 fn safety_gate_toggles() {
     let _cwd = crate::testsupport::cwd_guard("apptest_safety_gate");
+    ensure_sta();
     let Some(app) = try_window() else { return };
     let _shared = glue::install(&app);
     let st = app.global::<State>();
     let before = st.get_writes_paused();
     st.invoke_toggle_writes_paused();
-    assert_ne!(st.get_writes_paused(), before, "gate must flip");
+    assert!(
+        pump_until(2000, || st.get_writes_paused() != before),
+        "gate must flip"
+    );
     st.invoke_toggle_writes_paused();
-    assert_eq!(st.get_writes_paused(), before, "gate must flip back");
+    assert!(
+        pump_until(2000, || st.get_writes_paused() == before),
+        "gate must flip back"
+    );
 }
 
 /// SAFE-MODE is the default: a freshly-installed GUI reports input DISARMED, mirroring neuron-core's
@@ -569,16 +576,19 @@ fn activation_rhythm_sets_and_persists() {
 #[test]
 #[ignore = "run by gui_tests_in_fresh_processes"]
 fn hypershift_stance_sets_and_persists() {
-    let Some(app) = try_window() else { return };
     let _cwd = crate::testsupport::cwd_guard("apptest_stance");
+    ensure_sta();
+    let Some(app) = try_window() else { return };
     let _shared = glue::install(&app);
     let st = app.global::<State>();
     assert_eq!(st.get_hypershift_mode(), "hold", "Razer-compatible default");
     st.invoke_set_hypershift_mode("smart".into());
     assert_eq!(st.get_hypershift_mode(), "smart");
-    assert_eq!(
-        neuron::feel::FeelConfig::load().hypershift,
-        neuron::feel::LayerMode::Smart,
+    assert!(
+        pump_until(
+            2000,
+            || neuron::feel::FeelConfig::load().hypershift == neuron::feel::LayerMode::Smart,
+        ),
         "the stance persists"
     );
     assert!(st.get_status_line().contains("tap latches"));
@@ -664,6 +674,7 @@ fn input_arm_single_callback_defaults_safe() {
 #[ignore = "run by gui_tests_in_fresh_processes"]
 fn perf_controls_honor_paused_gate() {
     let _cwd = crate::testsupport::cwd_guard("apptest_perf_paused");
+    ensure_sta();
     let Some(app) = try_window() else { return };
     let _shared = glue::install(&app);
     let st = app.global::<State>();
@@ -671,7 +682,7 @@ fn perf_controls_honor_paused_gate() {
     if !st.get_writes_paused() {
         st.invoke_toggle_writes_paused();
     }
-    assert!(st.get_writes_paused());
+    assert!(pump_until(2000, || st.get_writes_paused()));
     // every surfaced perf write should now refuse without touching a device.
     st.invoke_apply_dpi_stages("800/1600".into(), 0);
     assert!(st.get_perf_status().to_string().contains("paused"));
@@ -681,6 +692,7 @@ fn perf_controls_honor_paused_gate() {
     assert!(st.get_perf_status().to_string().contains("paused"));
     // un-pause to leave clean state.
     st.invoke_toggle_writes_paused();
+    let _ = pump_until(2000, || !st.get_writes_paused());
 }
 
 /// The Action palette carries the OUTPUT audio entries (out-gain / out-mute) so a binding / radial /
@@ -747,13 +759,14 @@ fn beacon_state_is_inert_and_defer_pref_persists() {
 #[ignore = "run by gui_tests_in_fresh_processes"]
 fn all_perf_controls_have_callbacks() {
     let _cwd = crate::testsupport::cwd_guard("apptest_perf_callbacks");
+    ensure_sta();
     let Some(app) = try_window() else { return };
     let _shared = glue::install(&app);
     let st = app.global::<State>();
     if !st.get_writes_paused() {
         st.invoke_toggle_writes_paused();
     }
-    assert!(st.get_writes_paused());
+    assert!(pump_until(2000, || st.get_writes_paused()));
     // every surfaced perf write refuses (paused) without a device.
     st.invoke_apply_dpi_stages("400/800/1600".into(), 1);
     assert!(st.get_perf_status().to_string().contains("paused"));
@@ -770,6 +783,7 @@ fn all_perf_controls_have_callbacks() {
     st.set_disable_alt_tab(false);
     st.invoke_apply_gaming_mode();
     st.invoke_toggle_writes_paused(); // un-pause
+    let _ = pump_until(2000, || !st.get_writes_paused());
 }
 
 /// Adding then removing an app-rule round-trips through the runtime + repopulates the model — and
@@ -1543,6 +1557,7 @@ fn a_received_share_opens_in_the_catalog() {
 #[ignore = "run by gui_tests_in_fresh_processes"]
 fn the_palette_shelf_and_tile_rename_draw() {
     let _cwd = crate::testsupport::cwd_guard("palette_shelf");
+    ensure_sta();
     std::env::set_var("SLINT_BACKEND", "winit-software");
     std::env::set_var("SLINT_SCALE_FACTOR", "1");
     let Some(app) = try_window() else { return };
@@ -1604,7 +1619,34 @@ fn the_palette_shelf_and_tile_rename_draw() {
     st.set_palette_noting(-1);
     // a palette action through the same callback the menu uses: move the imported one to the front
     st.invoke_palette_action(builtins as i32 + 1, "first".into());
-    assert_eq!(neuron::palettes::list()[0].name, "kept");
+    assert!(
+        pump_until(1500, || neuron::palettes::list().first().is_some_and(|p| p.name == "kept")),
+        "palette reorder must land"
+    );
+}
+
+/// Set up the STA apartment before any audio probe initializes MTA on this thread.
+fn ensure_sta() {
+    #[cfg(windows)]
+    // SAFETY: OleInitialize takes a null reserved pointer; on a thread already in an apartment it
+    // returns an error code and changes nothing.
+    unsafe {
+        windows_sys::Win32::System::Ole::OleInitialize(std::ptr::null_mut());
+    }
+}
+
+/// Run the event loop in short slices until `pred` holds or `timeout_ms` elapses.
+fn pump_until(timeout_ms: u64, pred: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        if pred() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        pump(15);
+    }
 }
 
 /// Run the event loop for `ms`, so work handed to a worker reports back and animations play.
@@ -4240,7 +4282,7 @@ fn device_blueprint_dna_strip_fits_at_min_width() {
 #[test]
 #[ignore = "run by gui_tests_in_fresh_processes"]
 fn lighting_visitors_haptics_and_owners_fits_at_min_width() {
-    use crate::ui::SurfaceOwnerRow;
+    use crate::ui::{HapticDeviceRow, SurfaceOwnerRow};
     use slint::{ModelRc, VecModel};
     let _cwd = crate::testsupport::cwd_guard("apptest_visitors_haptics_min_width");
     std::env::set_var("SLINT_BACKEND", "winit-software");
@@ -4259,7 +4301,33 @@ fn lighting_visitors_haptics_and_owners_fits_at_min_width() {
     st.set_host_haptics_active(true);
     st.set_host_haptics_profile(1);
     st.set_host_haptics_intensity(0.75);
-    st.set_host_haptics_line("wideband: Kraken V4 Pro (gated: NEURON_SENSA_WRITE=1) · gamepad: Xbox Pad".into());
+    st.set_host_haptics_line("wideband: Kraken V4 Pro (gated: NEURON_SENSA_WRITE=1) · gamepad: Switch Pro, Wii U Pro".into());
+    st.set_host_haptic_devices(ModelRc::new(VecModel::from(vec![
+        HapticDeviceRow {
+            id: "pad:switch-pro".into(),
+            name: "Nintendo Switch Pro Controller".into(),
+            kind: "HD rumble".into(),
+            gated: false,
+            enabled: true,
+            gain: 0.85,
+        },
+        HapticDeviceRow {
+            id: "pad:wii-u-pro".into(),
+            name: "Wii U Pro Controller".into(),
+            kind: "rumble".into(),
+            gated: false,
+            enabled: false,
+            gain: 0.5,
+        },
+        HapticDeviceRow {
+            id: "wb:kraken-v4-pro".into(),
+            name: "Kraken V4 Pro".into(),
+            kind: "wideband".into(),
+            gated: true,
+            enabled: true,
+            gain: 1.0,
+        },
+    ])));
     st.set_host_surface_owners(ModelRc::new(VecModel::from(vec![
         SurfaceOwnerRow {
             surface: "Razer Huntsman V3 Pro".into(),
@@ -4307,7 +4375,14 @@ fn settings_connections_3lamps_and_broker_btn_fits_at_min_width() {
     st.set_host_chroma_broker_needs_action(true);
     st.set_host_chroma_broker_action_label("upgrade broker".into());
     st.set_host_chroma_setup_status("broker setup failed: elevation declined".into());
-    st.set_host_wyvrn_detail("broker has 14/15 sections — upgrade broker to enable the WYVRN event ring".into());
+    st.set_host_wyvrn_detail("WYVRN requires Razer's RzChromatic64.dll >= 2.0.2.0 (installed: 1.0.0.30) · no WYVRN catalog yet".into());
+    st.set_host_wyvrn_runtime_needs_update(true);
+    st.set_host_wyvrn_runtime_guide_open(true);
+    st.set_host_wyvrn_synapse_running(true);
+    st.set_host_wyvrn_synapse_label("Razer software running (3 svc, 7 proc) — stop it so it doesn't fight Neuron (keeps RzChromatic64.dll)".into());
+    st.set_host_wyvrn_can_fetch_catalog(true);
+    st.set_host_wyvrn_fetch_label("update catalog".into());
+    st.set_host_wyvrn_fetch_status("downloading 0.0.1.105 (42.3 / 76.3 MB, 55%)…".into());
     st.set_host_haptics_line("wideband: Kraken V4 Pro (gated: NEURON_SENSA_WRITE=1)".into());
     st.set_page(3);
     st.set_window_shown(true);
@@ -4319,6 +4394,44 @@ fn settings_connections_3lamps_and_broker_btn_fits_at_min_width() {
     }
     let f = snap(&app).expect("Connections 3 lamps + broker upgrade button fit at 900px width");
     save_shot_opt("settings-broker-upgrade", &f);
+}
+
+#[test]
+#[ignore = "run by gui_tests_in_fresh_processes"]
+fn settings_connections_wyvrn_preview_fits_at_min_width() {
+    let _cwd = crate::testsupport::cwd_guard("apptest_settings_wyvrn_preview_min_width");
+    std::env::set_var("SLINT_BACKEND", "winit-software");
+    std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    let Some(app) = try_window() else { return };
+    let _shared = glue::install(&app);
+    let st = app.global::<State>();
+    st.set_host_enabled(true);
+    st.set_host_chroma(true);
+    st.set_host_chroma_live(true);
+    st.set_host_chroma_http_live(true);
+    st.set_host_chroma_http_label("HTTP :54235".into());
+    st.set_host_chroma_shm_live(true);
+    st.set_host_chroma_shm_label("SHM 15/15".into());
+    st.set_host_wyvrn_live(false);
+    st.set_host_wyvrn_label("WYVRN (preview)".into());
+    st.set_host_wyvrn_detail("[preview] simulated missing RzChromatic64.dll >= 2.0.2.0 — real runtime untouched".into());
+    st.set_host_wyvrn_runtime_needs_update(true);
+    st.set_host_wyvrn_runtime_guide_open(true);
+    st.set_host_wyvrn_preview_missing(true);
+    st.set_host_wyvrn_synapse_running(true);
+    st.set_host_wyvrn_synapse_label("[preview] simulated Razer software running (3 svc, 7 proc) — stop Razer is inert in preview".into());
+    st.set_host_wyvrn_can_fetch_catalog(true);
+    st.set_host_wyvrn_fetch_label("update catalog".into());
+    st.set_page(3);
+    st.set_window_shown(true);
+    app.window().set_size(slint::LogicalSize::new(900.0, 3200.0));
+    app.show().expect("show the window");
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        slint::platform::update_timers_and_animations();
+    }
+    let f = snap(&app).expect("WYVRN preview missing state + WyvrnFinder fit at 900px width");
+    save_shot_opt("settings-wyvrn-preview", &f);
 }
 
 #[test]

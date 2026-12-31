@@ -563,7 +563,11 @@ impl Drop for HeroLane {
         self.shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stopped = true;
         self.shared.1.notify_all();
         if let Some(worker) = self.worker.take() {
-            if worker.join().is_err() { eprintln!("neuron: isolated lighting worker panicked"); }
+            let _ = neuron_host::worker::join_bounded(
+                worker,
+                Duration::from_secs(2),
+                "neuron-light-hero",
+            );
         }
     }
 }
@@ -735,15 +739,42 @@ fn run_lane(shared: Arc<(Mutex<Shared>, Condvar)>, seed: Option<HeroSeed>, hero_
                 eprintln!("neuron: discarded failed lighting preview session");
         }
         if !hero_only && hero_lane.is_none() && !hero && started.elapsed() > Duration::from_millis(15) {
-            let seed = (cache.remove(&SurfaceId::Hero), std::mem::take(&mut hub), last_target.clone(), last_input);
+            let seed_slot: Arc<Mutex<Option<HeroSeed>>> = Arc::new(Mutex::new(Some((
+                cache.remove(&SurfaceId::Hero),
+                std::mem::take(&mut hub),
+                last_target.clone(),
+                last_input,
+            ))));
+            let worker_seed = Arc::clone(&seed_slot);
             let lane_shared = shared.clone();
-            match neuron::worker::spawn_named("neuron-light-hero", move || run_lane(lane_shared, Some(seed), true)) {
+            match neuron::worker::spawn_named("neuron-light-hero", move || {
+                let seed = worker_seed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                run_lane(lane_shared, seed, true);
+            }) {
                 Ok(worker) => {
                     hero_lane = Some(HeroLane { shared: shared.clone(), worker: Some(worker) });
                     #[cfg(test)] { shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).hero_isolated = true; }
                     eprintln!("neuron: isolated hero preview after a slow catalog job");
-                },
-                Err(error) => eprintln!("neuron: hero isolation unavailable ({error})"),
+                }
+                Err(error) => {
+                    // Restore the live Hero session and ProcessInputHub if isolation spawn failed.
+                    if let Some((saved_hero, saved_hub, saved_target, saved_input)) = seed_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    {
+                        if let Some(h) = saved_hero {
+                            cache.insert(SurfaceId::Hero, h);
+                        }
+                        hub = saved_hub;
+                        last_target = saved_target;
+                        last_input = saved_input;
+                    }
+                    eprintln!("neuron: hero isolation unavailable ({error})");
+                }
             }
         }
         evict_dormant(&mut cache);

@@ -1421,11 +1421,9 @@ export component LightingPanel inherits VerticalLayout {
                     // preview/board disagreement reads as arbitration, not a glitch. Settles in
                     // and out with the claim.
                     border-radius: Theme.radius;
-                    border-width: State.light-foreign ? Theme.hair : 0px;
-                    border-color: Theme.accent.with-alpha(0.45);
-                    drop-shadow-color: State.light-foreign ? Theme.accent.with-alpha(0.22) : transparent;
-                    drop-shadow-blur: State.light-foreign ? 10px : 0px;
-                    animate drop-shadow-color, drop-shadow-blur { duration: Theme.settle; }
+                    border-width: State.light-foreign ? 2px : 0px;
+                    border-color: State.light-foreign ? Theme.accent.with-alpha(0.55) : transparent;
+                    animate border-color, border-width { duration: Theme.settle; }
                     hero_render := DeviceRender {
                         width: 100%; height: 100%;
                         rows: root.has-surface ? State.grid-rows : 0;
@@ -2241,12 +2239,12 @@ export component LightingPanel inherits VerticalLayout {
             // the universal pair beneath the lanes: which devices stay yours, and who outranks whom.
             HorizontalLayout {
                 spacing: Theme.gap-col;
-                // HANDS-OFF DEVICES — universal (both lanes). A device toggled OFF here stays yours;
+                // VISITOR PERMISSIONS — universal (both lanes). A device toggled OFF here stays yours;
                 // no visitor may paint it, whether it speaks Chroma or OpenRGB.
                 VerticalLayout {
                     horizontal-stretch: 1;
                     spacing: 6px;
-                    SubLabel { text: "HANDS-OFF DEVICES"; }
+                    SubLabel { text: "VISITOR PERMISSIONS"; }
                     HorizontalLayout {
                         alignment: start;
                         spacing: 22px;
@@ -2363,6 +2361,52 @@ export component LightingPanel inherits VerticalLayout {
                         changed(v) => {
                             State.host-haptics-intensity = v / 100.0;
                             State.set-host-haptics-intensity(v / 100.0);
+                        }
+                    }
+                }
+                if State.host-haptic-devices.length > 0 : VerticalLayout {
+                    spacing: 5px;
+                    padding-left: 18px;
+                    for d in State.host-haptic-devices : HorizontalLayout {
+                        spacing: 10px;
+                        Toggle {
+                            width: 268px;
+                            horizontal-stretch: 0;
+                            caption: d.name;
+                            checked: d.enabled;
+                            enabled: !State.writes-paused;
+                            toggled(v) => { State.set-host-haptic-device(d.id, v); }
+                        }
+                        Mono {
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                            text: d.gated ? d.kind + " · gated" : d.kind;
+                            color: d.gated ? Theme.warn : Theme.text-faint;
+                            font-size: Theme.fs-small;
+                            overflow: elide;
+                        }
+                        Mono {
+                            horizontal-stretch: 0;
+                            vertical-alignment: center;
+                            width: 34px;
+                            horizontal-alignment: right;
+                            text: Math.round(d.gain * 100) + "%";
+                            color: d.enabled ? Theme.text-faint : Theme.text-faint.with-alpha(0.5);
+                            font-size: Theme.fs-small;
+                        }
+                        Slider {
+                            width: 110px;
+                            horizontal-stretch: 0;
+                            compact: true;
+                            minimum: 0;
+                            maximum: 100;
+                            step: 5;
+                            wheel: false;
+                            value: Math.round(d.gain * 100);
+                            enabled: !State.writes-paused && d.enabled;
+                            changed(v) => {
+                                State.set-host-haptic-device-gain(d.id, v / 100.0);
+                            }
                         }
                     }
                 }

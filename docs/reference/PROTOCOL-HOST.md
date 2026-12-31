@@ -46,6 +46,49 @@ On a successful upgrade from the Connections card, the tray releases its legacy 
 Chroma session so the new broker can create the WYVRN ring. The tray reconnects when the
 sections are available. Chroma REST remains available during the handoff.
 
+### WYVRN runtime and catalog
+
+Shipping WYVRN games hardcode `System32\RzChromatic64.dll`, check PE file version
+`>= 2.0.2.0`, verify Authenticode signer `"Razer USA Ltd."`, and resolve
+`PluginCoreInitSDK`, `PluginCoreSetEventName`, and `PluginCoreUnInit` (see
+`WyvrnOfficial/CSDK_WyvrnSDK_GameSample`, `UnicodeWyvrnAPI.cpp` and
+`VerifyLibrarySignature.cpp`). Neuron cannot replace or redistribute Razer's signed
+DLL, so it inspects `System32\RzChromatic64.dll` read-only (PE version, `PluginCore*`
+exports, and `WinVerifyTrust` Authenticode signer `"Razer USA Ltd."`, without loading or
+executing the DLL) and surfaces missing, outdated (such as Synapse 3's `1.0.0.30`),
+unsigned, or incomplete runtimes honestly under `SYSTEM → CONNECTIONS`, with a
+**get Razer runtime** button that opens Razer's Chroma page
+(`https://www.razer.com/chroma`) and an inline setup guide showing the standalone
+**Razer Chroma App** flow (`RAZER CHROMA APP` only — no Synapse 4, decline Cortex,
+click the unaccented **Continue as Guest** option on sign-in, then **stop Razer** to
+set Razer services to `Manual` while keeping `RzChromatic64.dll`, and restart any
+already-open game). Note that Razer's installer removes Synapse 3.
+
+On 2026-12-31, this zero-account flow was verified live on Windows 11 with **Marvel
+Rivals** (`-EnableChroma`, PID `22856`): **Razer Chroma App `4.0.896`** installed
+Razer-signed `System32\RzChromatic64.dll` **`2.3.5.0`** (`CN=Razer USA Ltd.`), all 8
+Razer services were stopped and set to `Manual` with 0 Razer processes running, and
+UTF-16LE records flowed into `Global\{280F4D44-6AC8-4B21-9F33-EFD0548D76B4}`
+driving keyboard RGB, Wii U Pro ERM rumble, and Switch Pro HD Rumble. Per-device
+visitor haptic toggles and gain sliders live under `LIGHTING → VISITORS`. Whether
+Razer's uninstaller retains `System32\RzChromatic64.dll` after uninstalling Razer
+Chroma App has not been tested yet.
+
+For the per-game `WYVRN.config` / `.chroma` / `.haps` catalog, Neuron checks in order:
+
+1. Local vendor `Interhaptics\HapticFolders` directories (if installed).
+2. An opt-in cached download at `%LOCALAPPDATA%\neuron\wyvrn-catalog\<version>`,
+   fetched or updated only when the user clicks **fetch catalog** / **update catalog**
+   in `SYSTEM → CONNECTIONS` (HTTPS-only
+   `https://apps.razer.com/hapticfolders/manifest.json`, SHA-256 verified before
+   extraction, path-traversal/symlink/size-capped, stale-temp and superseded-version
+   pruning, hot-reloading any active game without restarting it).
+3. User overlays in `%APPDATA%\neuron\wyvrn`, which always take precedence.
+
+Wideband controllers that register on both haptic surfaces (such as Switch Pro HD
+Rumble) receive body-targeted wideband frames once instead of `Head` frames followed
+by ERM rumble clobbering.
+
 The broker and startup task are machine-wide. One Windows user owns their installation;
 the installer, updater, and uninstaller refuse to replace or remove another user's copy.
 Separate per-user Neuron installations on the same machine are not supported yet.

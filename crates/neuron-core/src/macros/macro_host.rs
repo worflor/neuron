@@ -1020,8 +1020,12 @@ impl MacroHost {
     }
 
     fn retire_all_arm_links(&self) {
-        let Ok(links) = self.arm_links.try_lock() else { return };
-        for link in links.snapshot() {
+        let links = self
+            .arm_links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot();
+        for link in links {
             if let Some(process) = link.process.upgrade() {
                 process.terminate();
             }
@@ -2003,7 +2007,7 @@ impl MacroHost {
         let (rx, shared, rid, sent) = {
             let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.sync_manifest(&mut g);
-            let mode = g.modes.get(id).copied().unwrap_or(MacroMode::Raw);
+            let mode = g.modes.get(id).copied().unwrap_or(MacroMode::Bound);
             if let Err(e) = self.ensure_lane_locked(&mut g, mode) {
                 return format!("[{e}]");
             }
@@ -2483,6 +2487,16 @@ fn spawn_session(
         })
         .ok()
     };
+    if reader.is_none() {
+        shared.mark_dead();
+        process.terminate();
+        drop(writer);
+        if let Some(wt) = writer_thread {
+            let _ = wt.join();
+        }
+        let _ = process.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wait();
+        return Err("python sidecar reader thread could not start".into());
+    }
     // logger thread: macro output off child STDERR -> bounded ring.
     let logger = stderr.and_then(|stderr| {
         let shared = shared.clone();

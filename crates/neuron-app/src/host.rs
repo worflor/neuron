@@ -63,7 +63,10 @@ struct BaseLayer {
     band: i32,
     content: CompositorContent,
     pace: Arc<std::sync::atomic::AtomicU32>,
+    seq: u64,
 }
+
+static BASE_SCENE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl BaseLayer {
     fn has_claim(&self) -> bool { self.layer.is_some() && self.content.healthy() }
@@ -139,13 +142,280 @@ struct HostState {
 /// poll); writer threads never touch this — they hold their own channel
 /// handles into the kernel.
 static HOST: Mutex<Option<HostState>> = Mutex::new(None);
+static HOST_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WYVRN_READY: AtomicBool = AtomicBool::new(false);
+static REMOTE_SURFACES_PRESENT: AtomicBool = AtomicBool::new(false);
 static EXITING: AtomicBool = AtomicBool::new(false);
+static HOST_STATUS_CACHE: std::sync::OnceLock<Mutex<Option<Status>>> = std::sync::OnceLock::new();
+
+struct HostOpQueue {
+    apply_prefs: bool,
+    reconnect_orgb_client: bool,
+    reconnect_obs: bool,
+    retry_chroma_broker: bool,
+    heartbeat: bool,
+    refresh_status: bool,
+    haptics_tests: Vec<(Option<String>, Box<dyn FnOnce(String) + Send>)>,
+    status_callbacks: Vec<Box<dyn FnOnce(Status) + Send>>,
+    worker_started: bool,
+    shutting_down: bool,
+}
+
+impl HostOpQueue {
+    fn new() -> Self {
+        Self {
+            apply_prefs: false,
+            reconnect_orgb_client: false,
+            reconnect_obs: false,
+            retry_chroma_broker: false,
+            heartbeat: false,
+            refresh_status: false,
+            haptics_tests: Vec::new(),
+            status_callbacks: Vec::new(),
+            worker_started: false,
+            shutting_down: false,
+        }
+    }
+
+    fn has_work(&self) -> bool {
+        self.apply_prefs
+            || self.reconnect_orgb_client
+            || self.reconnect_obs
+            || self.retry_chroma_broker
+            || self.heartbeat
+            || self.refresh_status
+            || !self.haptics_tests.is_empty()
+            || !self.status_callbacks.is_empty()
+    }
+}
+
+static HOST_OPS: std::sync::OnceLock<Mutex<HostOpQueue>> = std::sync::OnceLock::new();
+static HOST_OPS_CV: std::sync::OnceLock<std::sync::Condvar> = std::sync::OnceLock::new();
+
+fn host_ops() -> &'static Mutex<HostOpQueue> {
+    HOST_OPS.get_or_init(|| Mutex::new(HostOpQueue::new()))
+}
+
+fn host_ops_cv() -> &'static std::sync::Condvar {
+    HOST_OPS_CV.get_or_init(std::sync::Condvar::new)
+}
+
+fn cache_status(st: &Status) {
+    *HOST_STATUS_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(st.clone());
+}
+
+const MAX_QUEUED_STATUS_CALLBACKS: usize = 4;
+const MAX_QUEUED_HAPTICS_TESTS: usize = 4;
+
+fn push_bounded_status_cb(q: &mut HostOpQueue, cb: Box<dyn FnOnce(Status) + Send>) {
+    if q.status_callbacks.len() >= MAX_QUEUED_STATUS_CALLBACKS {
+        let _ = q.status_callbacks.remove(0);
+    }
+    q.status_callbacks.push(cb);
+}
+
+fn push_bounded_haptics_test(
+    q: &mut HostOpQueue,
+    target: Option<String>,
+    cb: Box<dyn FnOnce(String) + Send>,
+) {
+    if q.haptics_tests.len() >= MAX_QUEUED_HAPTICS_TESTS {
+        let _ = q.haptics_tests.remove(0);
+    }
+    q.haptics_tests.push((target, cb));
+}
+
+fn enqueue_host_op(f: impl FnOnce(&mut HostOpQueue)) {
+    if EXITING.load(Ordering::Acquire) {
+        return;
+    }
+    let mut should_spawn = false;
+    {
+        let mut q = host_ops().lock().unwrap_or_else(PoisonError::into_inner);
+        if q.shutting_down {
+            return;
+        }
+        f(&mut q);
+        if !q.worker_started {
+            q.worker_started = true;
+            should_spawn = true;
+        }
+        host_ops_cv().notify_all();
+    }
+    if should_spawn && !crate::worker::spawn_detached("neuron-host-ops", host_ops_worker_loop) {
+        let mut q = host_ops().lock().unwrap_or_else(PoisonError::into_inner);
+        q.worker_started = false;
+        host_ops_cv().notify_all();
+    }
+}
+
+fn host_ops_worker_loop() {
+    let lock = host_ops();
+    let cv = host_ops_cv();
+    loop {
+        let (apply_prefs, reconnect_orgb, reconnect_obs_op, retry_broker, do_heartbeat, do_refresh, haptics, callbacks) = {
+            let mut q = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while !q.shutting_down && !q.has_work() {
+                q = cv.wait(q).unwrap_or_else(PoisonError::into_inner);
+            }
+            if q.shutting_down {
+                return;
+            }
+            let apply = std::mem::take(&mut q.apply_prefs);
+            let orgb = std::mem::take(&mut q.reconnect_orgb_client);
+            let obs = std::mem::take(&mut q.reconnect_obs);
+            let broker = std::mem::take(&mut q.retry_chroma_broker);
+            let hb = std::mem::take(&mut q.heartbeat);
+            let rf = std::mem::take(&mut q.refresh_status);
+            let haps = std::mem::take(&mut q.haptics_tests);
+            let cbs = std::mem::take(&mut q.status_callbacks);
+            (apply, orgb, obs, broker, hb, rf, haps, cbs)
+        };
+
+        let mut touched_host = false;
+        if apply_prefs && !EXITING.load(Ordering::Acquire) {
+            apply_protocol_prefs();
+            touched_host = true;
+        }
+        if reconnect_orgb && !EXITING.load(Ordering::Acquire) {
+            reconnect_openrgb_client();
+            touched_host = true;
+        }
+        if reconnect_obs_op && !EXITING.load(Ordering::Acquire) {
+            reconnect_obs();
+            touched_host = true;
+        }
+        if retry_broker && !EXITING.load(Ordering::Acquire) {
+            retry_chroma_broker_setup();
+            touched_host = true;
+        }
+        if do_heartbeat && !EXITING.load(Ordering::Acquire) {
+            heartbeat();
+        }
+        for (target, cb) in haptics {
+            if EXITING.load(Ordering::Acquire) {
+                return;
+            }
+            let msg = test_haptics_pulse_for(target.as_deref());
+            cb(msg);
+        }
+        if EXITING.load(Ordering::Acquire) {
+            return;
+        }
+        if touched_host || do_refresh || !callbacks.is_empty() || (do_heartbeat && active()) {
+            let st = status();
+            for cb in callbacks {
+                cb(st.clone());
+            }
+        }
+    }
+}
+
+/// Non-blocking UI-thread host status snapshot. Never acquires `HOST` or `SHM_LIFECYCLE`;
+/// returns the latest cached status computed off-thread (seeding an async refresh on first call).
+pub fn status_cached() -> Status {
+    if let Some(st) = HOST_STATUS_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    {
+        return st;
+    }
+    request_status_refresh(None);
+    Status {
+        active: active(),
+        ..Status::default()
+    }
+}
+
+/// Coalesced off-thread `apply_protocol_prefs()`. Safe to call from UI toggle/slider callbacks.
+pub fn request_apply_protocol_prefs(on_done: Option<Box<dyn FnOnce(Status) + Send>>) {
+    enqueue_host_op(|q| {
+        q.apply_prefs = true;
+        if let Some(cb) = on_done {
+            push_bounded_status_cb(q, cb);
+        }
+    });
+}
+
+/// Coalesced off-thread `reconnect_openrgb_client()`. Safe to call from UI callbacks.
+pub fn request_reconnect_openrgb_client(on_done: Option<Box<dyn FnOnce(Status) + Send>>) {
+    enqueue_host_op(|q| {
+        q.reconnect_orgb_client = true;
+        if let Some(cb) = on_done {
+            push_bounded_status_cb(q, cb);
+        }
+    });
+}
+
+/// Coalesced off-thread `reconnect_obs()`. Safe to call from UI callbacks.
+pub fn request_reconnect_obs(on_done: Option<Box<dyn FnOnce(Status) + Send>>) {
+    enqueue_host_op(|q| {
+        q.reconnect_obs = true;
+        if let Some(cb) = on_done {
+            push_bounded_status_cb(q, cb);
+        }
+    });
+}
+
+/// Coalesced off-thread `retry_chroma_broker_setup()`. Safe to call from UI callbacks.
+pub fn request_retry_chroma_broker_setup(on_done: Option<Box<dyn FnOnce(Status) + Send>>) {
+    enqueue_host_op(|q| {
+        q.retry_chroma_broker = true;
+        if let Some(cb) = on_done {
+            push_bounded_status_cb(q, cb);
+        }
+    });
+}
+
+/// Coalesced off-thread 1 Hz heartbeat (base-layer recovery, remote scene sync, SHM refresh).
+/// Never acquires `HOST` or `SHM_LIFECYCLE` on the UI thread.
+pub fn request_heartbeat() {
+    if !active() {
+        return;
+    }
+    enqueue_host_op(|q| {
+        q.heartbeat = true;
+    });
+}
+
+/// Coalesced off-thread status probe that updates `HOST_STATUS_CACHE` and invokes `on_done`.
+pub fn request_status_refresh(on_done: Option<Box<dyn FnOnce(Status) + Send>>) {
+    enqueue_host_op(|q| {
+        q.refresh_status = true;
+        if let Some(cb) = on_done {
+            push_bounded_status_cb(q, cb);
+        }
+    });
+}
+
+/// Offload a haptics test pulse (`knob::demo` / `haptics::set_wideband`) to `neuron-host-ops`.
+pub fn request_test_haptics_pulse(target: Option<String>, on_done: Box<dyn FnOnce(String) + Send>) {
+    enqueue_host_op(|q| {
+        push_bounded_haptics_test(q, target, on_done);
+    });
+}
 
 pub fn begin_shutdown() {
     EXITING.store(true, Ordering::Release);
+    if let Some(lock) = HOST_OPS.get() {
+        let mut q = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        q.shutting_down = true;
+        host_ops_cv().notify_all();
+    }
 }
 
 pub fn stop_writers_for_shutdown() -> Result<(), String> {
+    WYVRN_FETCH_CANCEL.store(true, Ordering::Release);
+    // Serialize with any in-flight `bring_up()` so shutdown cannot miss a `bridge::attach`
+    // constructing outside `HOST` (preserves strict `SHM_LIFECYCLE -> HOST` lock order).
+    let _shm_lifecycle = SHM_LIFECYCLE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let pausers: Vec<_> = guard().as_ref().into_iter().flat_map(|state| {
         state.bridge.surfaces.iter().filter_map(|surface| state.bridge.pauser(&surface.key))
     }).collect();
@@ -492,6 +762,17 @@ pub struct Status {
     pub openrgb_clients: Vec<ClientStatus>,
 }
 
+/// Per-device haptic participation + gain snapshot for `LIGHTING → VISITORS`.
+#[derive(Clone, Debug, Default)]
+pub struct HapticDeviceStatus {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub gated: bool,
+    pub enabled: bool,
+    pub gain: f32,
+}
+
 /// Live WYVRN game integration and Sensa HD / ERM haptics snapshot for the UI.
 #[derive(Clone, Debug, Default)]
 pub struct WyvrnStatus {
@@ -500,11 +781,20 @@ pub struct WyvrnStatus {
     pub pid: u32,
     pub catalog_games: usize,
     pub overlay_present: bool,
+    pub catalog_source: String,
+    pub runtime_ok: bool,
+    pub runtime_label: String,
+    pub runtime_detail: String,
+    pub synapse_running_services: u32,
+    pub synapse_running_procs: u32,
+    pub catalog_fetch_busy: bool,
+    pub catalog_fetch_status: String,
     pub event_count: u64,
     pub last_event: String,
     pub haptic_active: bool,
     pub wideband_sinks: Vec<String>,
     pub gamepad_sinks: Vec<String>,
+    pub haptic_devices: Vec<HapticDeviceStatus>,
     /// True when a wideband haptic headset is connected but `NEURON_SENSA_WRITE=1` is off.
     pub sensa_write_gated: bool,
 }
@@ -588,7 +878,13 @@ pub fn start() {
         Ok(v) if v == "1" || v.eq_ignore_ascii_case("on") => true,
         _ => crate::prefs::host_enabled(),
     };
-    if on && !bring_up(&mut guard()) {
+    if !on {
+        return;
+    }
+    let _shm_lifecycle = SHM_LIFECYCLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !bring_up() {
         eprintln!(
             "neuron-host: boot-time enable failed (election lost or registry error) — \
              connections stay OFF this session; the saved preference is preserved"
@@ -619,8 +915,11 @@ pub fn set_enabled(on: bool) -> String {
         (true, true) => "connections already open".into(),
         (false, false) => "connections already closed".into(),
         (true, false) => {
-            if bring_up(&mut g) {
-                let s = status_of(g.as_ref());
+            // Release `HOST` before constructing sockets, bridge writers, SHM, and OBS/OpenRGB
+            // clients; `SHM_LIFECYCLE` remains held to serialize lifecycle transitions.
+            drop(g);
+            if bring_up() {
+                let s = status();
                 format!(
                     "connections open — {} device(s), chroma {}, openrgb {}",
                     s.devices,
@@ -654,8 +953,12 @@ pub fn set_enabled(on: bool) -> String {
                 }
             }
             let retired = g.take();
+            HOST_ACTIVE.store(false, Ordering::Release);
+            WYVRN_READY.store(false, Ordering::Release);
+            REMOTE_SURFACES_PRESENT.store(false, Ordering::Release);
             drop(g);
             drop(retired);
+            let _ = status();
             "connections closed".into()
         }
     }
@@ -731,6 +1034,7 @@ fn game_device_scope(bridge: &Bridge) -> Vec<GameDeviceScope> {
 static SHM_LIFECYCLE: Mutex<()> = Mutex::new(());
 
 fn retire_native_chroma(s: &mut HostState) -> Option<ChromaShm> {
+    WYVRN_READY.store(false, Ordering::Release);
     let shm = s.chroma_shm.take()?;
     s.handle.release_owner(shm.src);
     #[cfg(windows)]
@@ -767,6 +1071,10 @@ pub fn apply_protocol_prefs() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut retired_clients: Vec<OrgbClientConn> = Vec::new();
     let mut retired_shm = None;
+    let mut retired_chroma = None;
+    let mut retired_orgb = None;
+    let mut retired_obs = None;
+    let mut retired_obs_follow = None;
     let mut g = guard();
     let Some(s) = g.as_mut() else { return };
     refresh_paint_policies(&s.chroma_policy, &s.openrgb_policy, &s.bridge);
@@ -797,6 +1105,7 @@ pub fn apply_protocol_prefs() {
                 for (owner, _) in chroma.sessions() {
                     s.handle.release_owner(owner);
                 }
+                retired_chroma = Some(chroma);
             }
             s.chroma_http_error = None;
         }
@@ -812,6 +1121,7 @@ pub fn apply_protocol_prefs() {
         (true, false) => {
             let mut h = s.handle.clone();
             let (shm, err) = spawn_chroma_shm(&s.bridge, &mut h, Arc::clone(&s.chroma_policy), true);
+            WYVRN_READY.store(wyvrn_ring_ready(shm.as_ref()), Ordering::Release);
             s.chroma_shm = shm;
             s.chroma_native_error = err;
             s.chroma_native_retry_at = Instant::now() + Duration::from_secs(5);
@@ -839,7 +1149,7 @@ pub fn apply_protocol_prefs() {
             )
             .ok();
         }
-        (false, true) => s.orgb = None,
+        (false, true) => retired_orgb = s.orgb.take(),
         _ => {}
     }
     let orgb_just_bound = !was_orgb && s.orgb.is_some();
@@ -865,13 +1175,17 @@ pub fn apply_protocol_prefs() {
     match (crate::prefs::host_obs(), s.obs.is_some()) {
         (true, false) => connect_obs(s),
         (false, true) => {
-            s.obs = None; // Drop joins the OBS thread
-            s.obs_follow = None; // Drop joins the follower (tally released, mirror reset)
+            retired_obs = s.obs.take();
+            retired_obs_follow = s.obs_follow.take();
             neuron::obs_hook::clear_sink();
         }
         _ => {}
     }
     drop(g);
+    drop(retired_chroma);
+    drop(retired_orgb);
+    drop(retired_obs);
+    drop(retired_obs_follow);
     drop(retired_shm);
     if !retired_clients.is_empty() {
         let _ = crate::worker::spawn_detached("neuron-orgb-retire", move || drop(retired_clients));
@@ -935,14 +1249,21 @@ fn prune_remote_base_layers(s: &mut HostState) {
 /// password field changes, so a corrected secret takes effect without toggling
 /// OBS off and on). No-op unless OBS is currently on.
 pub fn reconnect_obs() {
-    let mut g = guard();
-    let Some(s) = g.as_mut() else { return };
-    if s.obs.is_some() {
-        s.obs = None; // drop the old connection (joins its thread)
-        s.obs_follow = None; // and its follower (tally released, mirror reset)
-        neuron::obs_hook::clear_sink();
-        connect_obs(s);
-    }
+    let (retired_obs, retired_follow) = {
+        let mut g = guard();
+        let Some(s) = g.as_mut() else { return };
+        if s.obs.is_some() {
+            let old_obs = s.obs.take();
+            let old_follow = s.obs_follow.take();
+            neuron::obs_hook::clear_sink();
+            connect_obs(s);
+            (old_obs, old_follow)
+        } else {
+            (None, None)
+        }
+    };
+    drop(retired_obs);
+    drop(retired_follow);
 }
 
 /// Bring up the OBS connection, install the act-verb forwarder (so any macro's
@@ -1166,12 +1487,447 @@ struct ChromaShm {
 /// into `HostHandle`, and forwards evaluated Sensa HD haptics to wideband & gamepad sinks.
 #[cfg(windows)]
 static WYVRN_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static WYVRN_CATALOG_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static SYNAPSE_CHECK_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static SYNAPSE_WATCH_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+static WYVRN_FETCH_CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// Ask the WYVRN pump to re-check running Razer services/processes immediately and keep checking
+/// once per second for 30 s (e.g. right after an elevated `--purge-synapse` UAC launch).
+pub fn request_synapse_recheck() {
+    #[cfg(windows)]
+    {
+        SYNAPSE_CHECK_EPOCH.fetch_add(1, Ordering::AcqRel);
+        *SYNAPSE_WATCH_UNTIL.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(Instant::now() + Duration::from_secs(30));
+    }
+}
+
+#[derive(Default)]
+struct WyvrnFetchState {
+    busy: bool,
+    status: String,
+}
+
+static WYVRN_CATALOG_FETCH: Mutex<WyvrnFetchState> = Mutex::new(WyvrnFetchState {
+    busy: false,
+    status: String::new(),
+});
+
+#[cfg(windows)]
+fn system_rzchromatic_path() -> Option<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = vec![0u16; 512];
+    // SAFETY: buf is a writable UTF-16 buffer matching the length passed.
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(OsString::from_wide(&buf[..n])).join("RzChromatic64.dll"))
+}
+
+/// Verify Windows Authenticode trust and confirm the embedded signer certificate simple name
+/// is `"Razer USA Ltd."`, matching Razer's `VerifyLibrarySignature.cpp`.
+#[cfg(windows)]
+fn verify_razer_authenticode(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Security::Cryptography::{
+        CertCloseStore, CertFindCertificateInStore, CertFreeCertificateContext,
+        CertGetNameStringW, CryptMsgClose, CryptMsgGetParam, CryptQueryObject,
+        CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+        CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY,
+        CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM,
+        PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+    };
+    use windows_sys::Win32::Security::WinTrust::{
+        WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
+        WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+        WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    };
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: wide is NUL-terminated and lives across both WinVerifyTrust calls.
+    let status = unsafe {
+        let mut file_info: WINTRUST_FILE_INFO = std::mem::zeroed();
+        file_info.cbStruct = std::mem::size_of::<WINTRUST_FILE_INFO>() as u32;
+        file_info.pcwszFilePath = wide.as_ptr();
+
+        let mut policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        let mut data: WINTRUST_DATA = std::mem::zeroed();
+        data.cbStruct = std::mem::size_of::<WINTRUST_DATA>() as u32;
+        data.dwUIChoice = WTD_UI_NONE;
+        data.fdwRevocationChecks = WTD_REVOKE_NONE;
+        data.dwUnionChoice = WTD_CHOICE_FILE;
+        data.Anonymous = WINTRUST_DATA_0 { pFile: &raw mut file_info };
+        data.dwStateAction = WTD_STATEACTION_VERIFY;
+
+        let res = WinVerifyTrust(std::ptr::null_mut(), &raw mut policy, (&raw mut data).cast());
+        data.dwStateAction = WTD_STATEACTION_CLOSE;
+        let _ = WinVerifyTrust(std::ptr::null_mut(), &raw mut policy, (&raw mut data).cast());
+        res
+    };
+    if status != ERROR_SUCCESS as i32 {
+        return Err(format!("Authenticode trust failed ({status:#x})"));
+    }
+
+    // SAFETY: All output pointers are valid local stack slots; handles are closed before return.
+    unsafe {
+        let mut store = std::ptr::null_mut();
+        let mut msg = std::ptr::null_mut();
+        let ok = CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            wide.as_ptr().cast(),
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_BINARY,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut store,
+            &raw mut msg,
+            std::ptr::null_mut(),
+        );
+        if ok == 0 {
+            return Err("missing embedded Authenticode signature".into());
+        }
+        struct Handles(*mut core::ffi::c_void, *mut core::ffi::c_void);
+        impl Drop for Handles {
+            fn drop(&mut self) {
+                // SAFETY: Valid handles returned by CryptQueryObject; closed exactly once.
+                unsafe {
+                    if !self.1.is_null() {
+                        CryptMsgClose(self.1);
+                    }
+                    if !self.0.is_null() {
+                        CertCloseStore(self.0, 0);
+                    }
+                }
+            }
+        }
+        let _handles = Handles(store, msg);
+
+        let mut needed = 0u32;
+        if CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, std::ptr::null_mut(), &raw mut needed) == 0
+            || (needed as usize) < std::mem::size_of::<CMSG_SIGNER_INFO>()
+            || needed > 64 * 1024
+        {
+            return Err("cannot read Authenticode signer info".into());
+        }
+        // Align buffer to u64 for CMSG_SIGNER_INFO layout.
+        let mut signer_words = vec![0u64; (needed as usize).div_ceil(8)];
+        if CryptMsgGetParam(
+            msg,
+            CMSG_SIGNER_INFO_PARAM,
+            0,
+            signer_words.as_mut_ptr().cast(),
+            &raw mut needed,
+        ) == 0
+        {
+            return Err("cannot decode Authenticode signer info".into());
+        }
+        let signer = &*signer_words.as_ptr().cast::<CMSG_SIGNER_INFO>();
+        let mut cert_info: CERT_INFO = std::mem::zeroed();
+        cert_info.Issuer = signer.Issuer;
+        cert_info.SerialNumber = signer.SerialNumber;
+        let ctx = CertFindCertificateInStore(
+            store,
+            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+            0,
+            CERT_FIND_SUBJECT_CERT,
+            (&raw const cert_info).cast(),
+            std::ptr::null(),
+        );
+        if ctx.is_null() {
+            return Err("signer certificate not found in embedded store".into());
+        }
+        let len = CertGetNameStringW(ctx, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, std::ptr::null(), std::ptr::null_mut(), 0);
+        if len <= 1 || len > 512 {
+            CertFreeCertificateContext(ctx);
+            return Err("cannot read signer certificate name".into());
+        }
+        let mut name_buf = vec![0u16; len as usize];
+        let got = CertGetNameStringW(
+            ctx,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            0,
+            std::ptr::null(),
+            name_buf.as_mut_ptr(),
+            len,
+        );
+        CertFreeCertificateContext(ctx);
+        if got <= 1 {
+            return Err("cannot decode signer certificate name".into());
+        }
+        let end = name_buf.iter().position(|&c| c == 0).unwrap_or(name_buf.len());
+        let subject = String::from_utf16_lossy(&name_buf[..end]);
+        if !subject.eq_ignore_ascii_case("Razer USA Ltd.") {
+            return Err(format!("unexpected signer: {subject}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn probe_system_rzchromatic() -> (bool, String, String) {
+    use neuron_host::adapters::wyvrn::{format_file_version, probe_rzchromatic_file, RzChromaticStatus};
+    let Some(path) = system_rzchromatic_path() else {
+        return (
+            false,
+            "runtime unknown".into(),
+            "cannot resolve System32\\RzChromatic64.dll".into(),
+        );
+    };
+    match probe_rzchromatic_file(&path) {
+        RzChromaticStatus::Ready { version } => {
+            let v = format_file_version(version);
+            match verify_razer_authenticode(&path) {
+                Ok(()) => (true, String::new(), format!("runtime v{v} (Razer-signed)")),
+                Err(reason) => (
+                    false,
+                    "runtime unsigned".into(),
+                    format!("WYVRN requires Razer-signed RzChromatic64.dll >= 2.0.2.0 ({v}: {reason})"),
+                ),
+            }
+        }
+        RzChromaticStatus::Missing => (
+            false,
+            "runtime missing".into(),
+            "WYVRN requires Razer-signed RzChromatic64.dll >= 2.0.2.0 (not installed)".into(),
+        ),
+        RzChromaticStatus::TooOld { version } => {
+            let v = format_file_version(version);
+            (
+                false,
+                format!("runtime {v}"),
+                format!("WYVRN requires Razer-signed RzChromatic64.dll >= 2.0.2.0 (installed: {v})"),
+            )
+        }
+        RzChromaticStatus::MissingExports { version, missing } => {
+            let ver = version.map_or_else(|| "unknown".into(), format_file_version);
+            (
+                false,
+                format!("runtime {ver}"),
+                format!("WYVRN requires RzChromatic64.dll >= 2.0.2.0 ({ver} missing {})", missing.join(", ")),
+            )
+        }
+        RzChromaticStatus::Unreadable(err) => (
+            false,
+            "runtime error".into(),
+            format!("System32\\RzChromatic64.dll unreadable: {err}"),
+        ),
+    }
+}
+
+#[cfg(windows)]
+fn load_wyvrn_catalog(
+    stop_flag: &AtomicBool,
+) -> (neuron_host::adapters::wyvrn::HapticCatalog, bool, String) {
+    use neuron_host::adapters::wyvrn::HapticCatalog;
+    let mut catalog = HapticCatalog::new();
+    let mut sources: Vec<String> = Vec::new();
+    for dir in HapticCatalog::default_windows_dirs() {
+        if stop_flag.load(Ordering::Acquire) {
+            return (catalog, false, String::new());
+        }
+        if let Ok(loaded) = HapticCatalog::index_from_dir_cancellable(&dir, Some(stop_flag)) {
+            if loaded.available_game_count() > 0 {
+                if !sources.iter().any(|s| s == "local") {
+                    sources.push("local".into());
+                }
+                catalog.merge_overlay(loaded);
+            }
+        }
+    }
+    if !stop_flag.load(Ordering::Acquire) {
+        if let Some(root) = neuron::wyvrn_catalog::cache_root() {
+            if let Some(ver) = neuron::wyvrn_catalog::active_catalog_version(&root) {
+                let cached_dir = root.join(&ver);
+                if let Ok(loaded) =
+                    HapticCatalog::index_from_dir_cancellable(&cached_dir, Some(stop_flag))
+                {
+                    if loaded.available_game_count() > 0 {
+                        sources.push(format!("cached {ver}"));
+                        catalog.merge_overlay(loaded);
+                    }
+                }
+            }
+        }
+    }
+    let mut overlay_present = false;
+    if !stop_flag.load(Ordering::Acquire) {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let user_wyvrn = std::path::PathBuf::from(appdata).join("neuron").join("wyvrn");
+            overlay_present = user_wyvrn.is_dir();
+            if let Ok(overlay) =
+                HapticCatalog::index_from_dir_cancellable(&user_wyvrn, Some(stop_flag))
+            {
+                if overlay.available_game_count() > 0 {
+                    sources.push("overlay".into());
+                    catalog.merge_overlay(overlay);
+                }
+            }
+        }
+    }
+    (catalog, overlay_present, sources.join(" + "))
+}
 
 #[cfg(windows)]
 struct WyvrnPump {
     stop: Arc<AtomicBool>,
     epoch: u64,
+    haptics: Arc<WyvrnHapticMailbox>,
     join: Option<thread::JoinHandle<()>>,
+}
+
+/// Non-blocking latest-frame mailbox decoupling `neuron-wyvrn` from blocking HID/BT I/O.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug)]
+struct WyvrnHapticFrame {
+    head: neuron_host::adapters::wyvrn_haps::HapticFrame,
+    body: neuron_host::adapters::wyvrn_haps::HapticFrame,
+    now_secs: f64,
+    writes_paused: bool,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct WyvrnHapticState {
+    latest: Option<WyvrnHapticFrame>,
+    pending_stop: bool,
+    pending_refresh: bool,
+    shutdown: bool,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct WyvrnHapticMailbox {
+    inner: Mutex<WyvrnHapticState>,
+    cvar: std::sync::Condvar,
+    haptic_active: AtomicBool,
+    cached_sinks: Mutex<(Vec<String>, Vec<String>)>,
+}
+
+#[cfg(any(windows, test))]
+impl WyvrnHapticMailbox {
+    fn push_frame(&self, frame: WyvrnHapticFrame) {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        g.latest = Some(frame);
+        self.cvar.notify_one();
+    }
+
+    fn request_stop(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        g.latest = None;
+        g.pending_stop = true;
+        self.cvar.notify_one();
+    }
+
+    fn request_refresh(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        g.pending_refresh = true;
+        self.cvar.notify_one();
+    }
+
+    fn request_shutdown(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        g.latest = None;
+        g.pending_stop = true;
+        g.shutdown = true;
+        self.cvar.notify_one();
+    }
+
+    fn take_pending(&self) -> (Option<WyvrnHapticFrame>, bool, bool, bool) {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let frame = g.latest.take();
+        let stop = std::mem::take(&mut g.pending_stop);
+        let refresh = std::mem::take(&mut g.pending_refresh);
+        let shutdown = g.shutdown;
+        (frame, stop, refresh, shutdown)
+    }
+}
+
+/// Cached Windows process handle for sub-microsecond exit checks (`Alt+F4` / crash / kill).
+#[cfg(windows)]
+struct WatchedProcess {
+    pid: Option<u32>,
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl WatchedProcess {
+    fn new() -> Self {
+        Self { pid: None, handle: std::ptr::null_mut() }
+    }
+
+    fn close_handle(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` was returned by `OpenProcess` and is nulled immediately.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+    }
+
+    fn is_alive(&mut self, pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        if pid == 0 {
+            self.close_handle();
+            self.pid = None;
+            return false;
+        }
+        if self.pid != Some(pid) {
+            self.close_handle();
+            self.pid = Some(pid);
+            // SAFETY: Standard Win32 handle open; null handled below.
+            let h = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if h.is_null() {
+                // Access-denied handles fall back to the existing query-only probe.
+                return unsafe { GetLastError() } == ERROR_ACCESS_DENIED
+                    && neuron_host::adapters::chroma_shm::server::process_alive(pid);
+            }
+            self.handle = h;
+        }
+        if self.handle.is_null() {
+            return neuron_host::adapters::chroma_shm::server::process_alive(pid);
+        }
+        // SAFETY: `self.handle` is a live SYNCHRONIZE process handle owned by `self`.
+        unsafe { WaitForSingleObject(self.handle, 0) == WAIT_TIMEOUT }
+    }
+
+    fn clear(&mut self) {
+        self.close_handle();
+        self.pid = None;
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WatchedProcess {
+    fn drop(&mut self) {
+        self.close_handle();
+    }
+}
+
+#[cfg(windows)]
+struct WyvrnSlowProbeResult {
+    runtime: Option<(bool, String, String)>,
+    synapse: Option<(u32, u32)>,
+    catalog: Option<(u64, neuron_host::adapters::wyvrn::HapticCatalog, bool, String)>,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct WyvrnSlowProbes {
+    in_flight: AtomicBool,
+    result: Mutex<Option<WyvrnSlowProbeResult>>,
 }
 
 #[cfg(windows)]
@@ -1193,8 +1949,309 @@ fn any_sensa_gated(wb_devs: &[String]) -> bool {
         && wb_devs.iter().any(|d| neuron::sensa::requires_sensa_gate(d))
 }
 
+/// Partition registered haptic paths so wideband controllers (e.g. Switch Pro) receive
+/// body-targeted wideband frames once instead of `Head`-only frames plus ERM clobbering.
+#[cfg(any(windows, test))]
+struct WyvrnHapticPlan {
+    head_wb: Vec<String>,
+    body_wb: Vec<String>,
+    erm_pads: Vec<String>,
+}
+
+#[cfg(any(windows, test))]
+fn plan_wyvrn_haptics(wb_devs: &[String], pads: &[String]) -> WyvrnHapticPlan {
+    let mut head_wb = Vec::new();
+    let mut body_wb = Vec::new();
+    for dev in wb_devs {
+        if pads.iter().any(|p| p.eq_ignore_ascii_case(dev)) {
+            body_wb.push(dev.clone());
+        } else {
+            head_wb.push(dev.clone());
+        }
+    }
+    let erm_pads = pads
+        .iter()
+        .filter(|pad| !wb_devs.iter().any(|w| w.eq_ignore_ascii_case(pad)))
+        .cloned()
+        .collect();
+    WyvrnHapticPlan { head_wb, body_wb, erm_pads }
+}
+
+#[cfg(windows)]
+fn drive_wideband_group(
+    devs: &[String],
+    frame: neuron_host::adapters::wyvrn_haps::HapticFrame,
+    gamut: &mut neuron::haptics::HapticGamutState,
+    active: &mut std::collections::HashSet<String>,
+    now_secs: f64,
+) {
+    if devs.is_empty() {
+        if !active.is_empty() {
+            gamut.reset();
+            for dev in active.drain() {
+                let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+            }
+        }
+        return;
+    }
+    let intent = neuron::haptics::TactileIntent {
+        amp_left: frame.left.amplitude,
+        amp_right: frame.right.amplitude,
+        freq_left_hz: frame.left.frequency_hz,
+        freq_right_hz: frame.right.frequency_hz,
+        transient_l: frame.left.transient,
+        transient_r: frame.right.transient,
+        texture_l: frame.left.texture,
+        texture_r: frame.right.texture,
+        stiffness_l: frame.left.stiffness,
+        stiffness_r: frame.right.stiffness,
+    };
+    let gain = haptics_intensity();
+    let mapped = gamut.map(intent, active_wideband_profile(), now_secs);
+    let base_amp = (mapped.wideband.amplitude * gain).clamp(0.0, 1.0);
+    let base_tr = (mapped.wideband.transient * gain).clamp(0.0, 1.0);
+    let silent = base_amp <= 0.005 && base_tr <= 0.005;
+    if !silent || !active.is_empty() {
+        if silent {
+            gamut.reset();
+            for dev in active.drain() {
+                let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+            }
+        } else {
+            for dev in devs {
+                let (enabled, dev_gain) = haptic_device_policy(dev);
+                let amp = (base_amp * dev_gain).clamp(0.0, 1.0);
+                let tr = (base_tr * dev_gain).clamp(0.0, 1.0);
+                if !enabled || (amp <= 0.005 && tr <= 0.005) {
+                    if active.remove(dev) {
+                        let _ = neuron::haptics::set_wideband(dev, neuron::haptics::WidebandHaptic::OFF);
+                    }
+                    continue;
+                }
+                let sample = neuron::haptics::WidebandHaptic {
+                    amplitude: amp,
+                    frequency_hz: mapped.wideband.frequency_hz,
+                    transient: tr,
+                };
+                if neuron::haptics::set_wideband(dev, sample) {
+                    active.insert(dev.clone());
+                }
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 impl WyvrnPump {
+    fn spawn_haptics_worker(
+        mailbox: Arc<WyvrnHapticMailbox>,
+        stop_flag: Arc<AtomicBool>,
+        my_epoch: u64,
+    ) {
+        let _ = crate::worker::spawn_detached("neuron-wyvrn-haptics", move || {
+            let mut pad_gamut = neuron::haptics::HapticGamutState::default();
+            let mut head_wb_gamut = neuron::haptics::HapticGamutState::default();
+            let mut body_wb_gamut = neuron::haptics::HapticGamutState::default();
+            let mut active_head_wb: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut active_body_wb: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut active_pads: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut wb_devs = neuron::haptics::wideband_devices();
+            let mut pads = neuron::haptics::devices();
+            let mut haptic_plan = plan_wyvrn_haptics(&wb_devs, &pads);
+            *mailbox.cached_sinks.lock().unwrap_or_else(PoisonError::into_inner) =
+                (wb_devs.clone(), pads.clone());
+
+            let zero_all = |head_g: &mut neuron::haptics::HapticGamutState,
+                            body_g: &mut neuron::haptics::HapticGamutState,
+                            pad_g: &mut neuron::haptics::HapticGamutState,
+                            ah: &mut std::collections::HashSet<String>,
+                            ab: &mut std::collections::HashSet<String>,
+                            ap: &mut std::collections::HashSet<String>| {
+                if !ah.is_empty() {
+                    head_g.reset();
+                    for dev in ah.drain() {
+                        let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+                    }
+                }
+                if !ab.is_empty() {
+                    body_g.reset();
+                    for dev in ab.drain() {
+                        let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+                    }
+                }
+                if !ap.is_empty() {
+                    pad_g.reset();
+                    for pad in ap.drain() {
+                        let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
+                    }
+                }
+            };
+
+            loop {
+                {
+                    let g = mailbox.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    if g.latest.is_none() && !g.pending_stop && !g.pending_refresh && !g.shutdown {
+                        let _ = mailbox.cvar.wait_timeout(g, Duration::from_millis(250));
+                    }
+                }
+                let (frame, pending_stop, pending_refresh, shutdown) = mailbox.take_pending();
+                if shutdown || stop_flag.load(Ordering::Acquire) {
+                    if WYVRN_EPOCH.load(Ordering::Acquire) == my_epoch {
+                        zero_all(
+                            &mut head_wb_gamut,
+                            &mut body_wb_gamut,
+                            &mut pad_gamut,
+                            &mut active_head_wb,
+                            &mut active_body_wb,
+                            &mut active_pads,
+                        );
+                    }
+                    mailbox.haptic_active.store(false, Ordering::Release);
+                    break;
+                }
+                if pending_refresh {
+                    wb_devs = neuron::haptics::wideband_devices();
+                    pads = neuron::haptics::devices();
+                    haptic_plan = plan_wyvrn_haptics(&wb_devs, &pads);
+                    *mailbox.cached_sinks.lock().unwrap_or_else(PoisonError::into_inner) =
+                        (wb_devs.clone(), pads.clone());
+                    active_head_wb.retain(|dev| {
+                        if haptic_plan.head_wb.iter().any(|d| d == dev) {
+                            true
+                        } else {
+                            let _ = neuron::haptics::set_wideband(dev, neuron::haptics::WidebandHaptic::OFF);
+                            false
+                        }
+                    });
+                    active_body_wb.retain(|dev| {
+                        if haptic_plan.body_wb.iter().any(|d| d == dev) {
+                            true
+                        } else {
+                            let _ = neuron::haptics::set_wideband(dev, neuron::haptics::WidebandHaptic::OFF);
+                            false
+                        }
+                    });
+                    active_pads.retain(|pad| {
+                        if haptic_plan.erm_pads.iter().any(|p| p == pad) {
+                            true
+                        } else {
+                            let _ = neuron::haptics::set(pad, neuron::haptics::Rumble::OFF);
+                            false
+                        }
+                    });
+                }
+                if pending_stop {
+                    zero_all(
+                        &mut head_wb_gamut,
+                        &mut body_wb_gamut,
+                        &mut pad_gamut,
+                        &mut active_head_wb,
+                        &mut active_body_wb,
+                        &mut active_pads,
+                    );
+                }
+                if let Some(cmd) = frame {
+                    if cmd.writes_paused {
+                        zero_all(
+                            &mut head_wb_gamut,
+                            &mut body_wb_gamut,
+                            &mut pad_gamut,
+                            &mut active_head_wb,
+                            &mut active_body_wb,
+                            &mut active_pads,
+                        );
+                    } else {
+                        drive_wideband_group(
+                            &haptic_plan.head_wb,
+                            cmd.head,
+                            &mut head_wb_gamut,
+                            &mut active_head_wb,
+                            cmd.now_secs,
+                        );
+                        drive_wideband_group(
+                            &haptic_plan.body_wb,
+                            cmd.body,
+                            &mut body_wb_gamut,
+                            &mut active_body_wb,
+                            cmd.now_secs,
+                        );
+                        if !haptic_plan.erm_pads.is_empty() {
+                            let intent = neuron::haptics::TactileIntent {
+                                amp_left: cmd.body.left.amplitude,
+                                amp_right: cmd.body.right.amplitude,
+                                freq_left_hz: cmd.body.left.frequency_hz,
+                                freq_right_hz: cmd.body.right.frequency_hz,
+                                transient_l: cmd.body.left.transient,
+                                transient_r: cmd.body.right.transient,
+                                texture_l: cmd.body.left.texture,
+                                texture_r: cmd.body.right.texture,
+                                stiffness_l: cmd.body.left.stiffness,
+                                stiffness_r: cmd.body.right.stiffness,
+                            };
+                            let mapped = pad_gamut.map(
+                                intent,
+                                neuron::haptics::TactileProfile::QuadTriggerGamepad,
+                                cmd.now_secs,
+                            );
+                            let gain = haptics_intensity();
+                            let scaled = neuron::haptics::Rumble {
+                                low: (mapped.rumble.low * gain).clamp(0.0, 1.0),
+                                high: (mapped.rumble.high * gain).clamp(0.0, 1.0),
+                                left_trigger: (mapped.rumble.left_trigger * gain).clamp(0.0, 1.0),
+                                right_trigger: (mapped.rumble.right_trigger * gain).clamp(0.0, 1.0),
+                            };
+                            let silent = scaled.low <= 0.005
+                                && scaled.high <= 0.005
+                                && scaled.left_trigger <= 0.005
+                                && scaled.right_trigger <= 0.005;
+                            if !silent || !active_pads.is_empty() {
+                                if silent {
+                                    pad_gamut.reset();
+                                    for pad in active_pads.drain() {
+                                        let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
+                                    }
+                                } else {
+                                    for pad in &haptic_plan.erm_pads {
+                                        let (enabled, dev_gain) = haptic_device_policy(pad);
+                                        let dev_scaled = neuron::haptics::Rumble {
+                                            low: (scaled.low * dev_gain).clamp(0.0, 1.0),
+                                            high: (scaled.high * dev_gain).clamp(0.0, 1.0),
+                                            left_trigger: (scaled.left_trigger * dev_gain).clamp(0.0, 1.0),
+                                            right_trigger: (scaled.right_trigger * dev_gain).clamp(0.0, 1.0),
+                                        };
+                                        let dev_silent = !enabled
+                                            || (dev_scaled.low <= 0.005
+                                                && dev_scaled.high <= 0.005
+                                                && dev_scaled.left_trigger <= 0.005
+                                                && dev_scaled.right_trigger <= 0.005);
+                                        if dev_silent {
+                                            if active_pads.remove(pad) {
+                                                let _ = neuron::haptics::set(pad, neuron::haptics::Rumble::OFF);
+                                            }
+                                            continue;
+                                        }
+                                        if neuron::haptics::set(pad, dev_scaled) {
+                                            active_pads.insert(pad.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        } else if !active_pads.is_empty() {
+                            pad_gamut.reset();
+                            for pad in active_pads.drain() {
+                                let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
+                            }
+                        }
+                    }
+                }
+                let active_now = !active_head_wb.is_empty()
+                    || !active_body_wb.is_empty()
+                    || !active_pads.is_empty();
+                mailbox.haptic_active.store(active_now, Ordering::Release);
+            }
+        });
+    }
+
     fn start(
         server: ChromaShmHandle,
         mut host: HostHandle,
@@ -1203,54 +2260,52 @@ impl WyvrnPump {
         wyvrn_owner: Arc<std::sync::atomic::AtomicU64>,
         wyvrn_status: Arc<Mutex<WyvrnStatus>>,
     ) -> Option<Self> {
-        use neuron_host::adapters::chroma_shm::server::process_alive;
-        use neuron_host::adapters::wyvrn::{EventRingReader, HapticCatalog, WyvrnAdapter};
+        use neuron_host::adapters::wyvrn::{EventRingReader, WyvrnAdapter};
         use neuron_host::adapters::wyvrn_haps::HapticTarget;
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let haptics = Arc::new(WyvrnHapticMailbox::default());
+        let haptics_thread = Arc::clone(&haptics);
+        let probes = Arc::new(WyvrnSlowProbes::default());
         let my_epoch = WYVRN_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let join = crate::worker::spawn_named("neuron-wyvrn", move || {
-            // Load vendor HapticFolders first, then merge optional user-local overrides,
-            // checking `stop_flag` between directories so teardown never stalls.
-            let mut catalog = HapticCatalog::new();
-            for dir in HapticCatalog::default_windows_dirs() {
-                if stop_flag.load(Ordering::Acquire) {
-                    return;
-                }
-                if let Ok(loaded) = HapticCatalog::index_from_dir_cancellable(&dir, Some(&stop_flag)) {
-                    catalog.merge_overlay(loaded);
-                }
+            let mut seen_catalog_epoch = WYVRN_CATALOG_EPOCH.load(Ordering::Acquire);
+            let mut seen_synapse_epoch = SYNAPSE_CHECK_EPOCH.load(Ordering::Acquire);
+            let (catalog, mut overlay_present, mut catalog_source) = load_wyvrn_catalog(&stop_flag);
+            if stop_flag.load(Ordering::Acquire) {
+                return;
             }
-            let mut overlay_present = false;
-            if !stop_flag.load(Ordering::Acquire) {
-                if let Some(appdata) = std::env::var_os("APPDATA") {
-                    let user_wyvrn = std::path::PathBuf::from(appdata).join("neuron").join("wyvrn");
-                    overlay_present = user_wyvrn.is_dir();
-                    if let Ok(overlay) = HapticCatalog::index_from_dir_cancellable(&user_wyvrn, Some(&stop_flag)) {
-                        catalog.merge_overlay(overlay);
-                    }
-                }
-            }
+            let (mut runtime_ok, mut runtime_label, mut runtime_detail) = probe_system_rzchromatic();
+            let (mut syn_svcs, mut syn_procs) = crate::purge::active_razer_summary();
 
             let catalog_games = catalog.available_game_count();
             let mut adapter = WyvrnAdapter::with_policy(catalog, policy);
             adapter.set_cancel_flag(Arc::clone(&stop_flag));
             let mut reader = EventRingReader::new();
-            let mut pad_gamut = neuron::haptics::HapticGamutState::default();
-            let mut wb_gamut = neuron::haptics::HapticGamutState::default();
             let pump_origin = Instant::now();
-            let mut active_wb: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut active_pads: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut liveness_ticks: u32 = 0;
-            let mut wb_devs = neuron::haptics::wideband_devices();
-            let mut pads = neuron::haptics::devices();
+            let mut watched_pid = WatchedProcess::new();
+            let mut prev_active = false;
+            Self::spawn_haptics_worker(Arc::clone(&haptics_thread), Arc::clone(&stop_flag), my_epoch);
             {
+                let (wb_devs, pads) = haptics_thread
+                    .cached_sinks
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
                 let mut st = wyvrn_status.lock().unwrap_or_else(PoisonError::into_inner);
                 st.catalog_games = catalog_games;
                 st.overlay_present = overlay_present;
+                st.catalog_source.clone_from(&catalog_source);
+                st.runtime_ok = runtime_ok;
+                st.runtime_label.clone_from(&runtime_label);
+                st.runtime_detail.clone_from(&runtime_detail);
+                st.synapse_running_services = syn_svcs;
+                st.synapse_running_procs = syn_procs;
                 st.wideband_sinks = wb_devs.iter().map(|d| friendly_haptic_label(d, "Wideband haptics")).collect();
                 st.gamepad_sinks = pads.iter().map(|d| friendly_haptic_label(d, "Gamepad")).collect();
+                st.haptic_devices = collect_haptic_devices(&wb_devs, &pads);
                 st.sensa_write_gated = any_sensa_gated(&wb_devs);
             }
 
@@ -1267,6 +2322,22 @@ impl WyvrnPump {
                 let now = Instant::now();
                 let now_secs = now.saturating_duration_since(pump_origin).as_secs_f64();
                 let mut snapshot_dirty = false;
+
+                // Check active game liveness every 33ms via a cached SYNCHRONIZE handle so Alt+F4
+                // or a crash releases lighting immediately instead of waiting up to 1s or stalling.
+                if let Some(pid) = adapter.active_pid() {
+                    if !watched_pid.is_alive(pid) {
+                        adapter.unload_game(&mut host);
+                        watched_pid.clear();
+                        wyvrn_active.store(false, Ordering::Release);
+                        wyvrn_owner.store(0, Ordering::Release);
+                        haptics_thread.request_stop();
+                        snapshot_dirty = true;
+                    }
+                } else {
+                    watched_pid.clear();
+                }
+
                 for rec in server.poll_wyvrn_events(&mut reader) {
                     if stop_flag.load(Ordering::Acquire) {
                         break;
@@ -1276,39 +2347,10 @@ impl WyvrnPump {
                     }
                 }
 
-                // Detect crashed games and refresh haptic device lists at ~1 Hz.
+                // Refresh haptic device lists asynchronously (~1 Hz) off `neuron-wyvrn`.
                 liveness_ticks = liveness_ticks.wrapping_add(1);
                 if liveness_ticks.is_multiple_of(30) {
-                    wb_devs = neuron::haptics::wideband_devices();
-                    pads = neuron::haptics::devices();
-                    // Best-effort zero any previously active device that disappeared on refresh.
-                    active_wb.retain(|dev| {
-                        if wb_devs.iter().any(|d| d == dev) {
-                            true
-                        } else {
-                            let _ = neuron::haptics::set_wideband(dev, neuron::haptics::WidebandHaptic::OFF);
-                            false
-                        }
-                    });
-                    active_pads.retain(|pad| {
-                        if pads.iter().any(|p| p == pad) {
-                            true
-                        } else {
-                            let _ = neuron::haptics::set(pad, neuron::haptics::Rumble::OFF);
-                            false
-                        }
-                    });
-                }
-                if liveness_ticks.is_multiple_of(30)
-                    || ((!active_wb.is_empty() || !active_pads.is_empty())
-                        && liveness_ticks.is_multiple_of(5))
-                {
-                    if let Some(pid) = adapter.active_pid() {
-                        if !process_alive(pid) {
-                            adapter.unload_game(&mut host);
-                            snapshot_dirty = true;
-                        }
-                    }
+                    haptics_thread.request_refresh();
                 }
 
                 wyvrn_owner.store(adapter.owner().map_or(0, |o| o.0), Ordering::Release);
@@ -1316,141 +2358,142 @@ impl WyvrnPump {
                 if is_active {
                     adapter.tick(&mut host, now);
                     wyvrn_active.store(adapter.has_lighting_claims(), Ordering::Release);
-                    if neuron::writes::writes_paused() {
-                        if !active_wb.is_empty() {
-                            wb_gamut.reset();
-                            for dev in active_wb.drain() {
-                                let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
-                            }
-                        }
-                        if !active_pads.is_empty() {
-                            pad_gamut.reset();
-                            for pad in active_pads.drain() {
-                                let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
-                            }
-                        }
+                    let (wb_empty, erm_empty) = {
+                        let c = haptics_thread.cached_sinks.lock().unwrap_or_else(PoisonError::into_inner);
+                        (c.0.is_empty(), c.1.is_empty())
+                    };
+                    let head = if wb_empty {
+                        neuron_host::adapters::wyvrn_haps::HapticFrame::default()
                     } else {
-                    if !wb_devs.is_empty() {
-                        let head = adapter.sample_haptics(HapticTarget::Head, now);
-                        let intent = neuron::haptics::TactileIntent {
-                            amp_left: head.left.amplitude,
-                            amp_right: head.right.amplitude,
-                            freq_left_hz: head.left.frequency_hz,
-                            freq_right_hz: head.right.frequency_hz,
-                            transient_l: head.left.transient,
-                            transient_r: head.right.transient,
-                            texture_l: head.left.texture,
-                            texture_r: head.right.texture,
-                            stiffness_l: head.left.stiffness,
-                            stiffness_r: head.right.stiffness,
-                        };
-                        let gain = haptics_intensity();
-                        let mut mapped = wb_gamut.map(intent, active_wideband_profile(), now_secs);
-                        mapped.wideband.amplitude = (mapped.wideband.amplitude * gain).clamp(0.0, 1.0);
-                        mapped.wideband.transient = (mapped.wideband.transient * gain).clamp(0.0, 1.0);
-                        let silent = mapped.wideband.amplitude <= 0.005 && mapped.wideband.transient <= 0.005;
-                        if !silent || !active_wb.is_empty() {
-                            if silent {
-                                wb_gamut.reset();
-                                for dev in active_wb.drain() {
-                                    let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
-                                }
-                            } else {
-                                for dev in &wb_devs {
-                                    let _ = neuron::haptics::set_wideband(dev, mapped.wideband);
-                                    active_wb.insert(dev.clone());
+                        adapter.sample_haptics(HapticTarget::Head, now)
+                    };
+                    let body = if !wb_empty || !erm_empty {
+                        adapter.sample_body_haptics(now)
+                    } else {
+                        neuron_host::adapters::wyvrn_haps::HapticFrame::default()
+                    };
+                    haptics_thread.push_frame(WyvrnHapticFrame {
+                        head,
+                        body,
+                        now_secs,
+                        writes_paused: neuron::writes::writes_paused(),
+                    });
+                } else {
+                    wyvrn_active.store(false, Ordering::Release);
+                    if prev_active {
+                        watched_pid.clear();
+                        haptics_thread.request_stop();
+                    }
+                }
+                prev_active = is_active;
+
+                // Drain completed off-thread slow probes (WinVerifyTrust, SCM/ToolHelp, catalog reload).
+                if let Some(res) = probes.result.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                    if let Some((epoch_done, fresh, ov, src)) = res.catalog {
+                        if !stop_flag.load(Ordering::Acquire) {
+                            seen_catalog_epoch = seen_catalog_epoch.max(epoch_done);
+                            overlay_present = ov;
+                            catalog_source = src;
+                            adapter.reload_catalog(fresh, &mut host, now);
+                            snapshot_dirty = true;
+                        }
+                    }
+                    if let Some(rt) = res.runtime {
+                        (runtime_ok, runtime_label, runtime_detail) = rt;
+                        snapshot_dirty = true;
+                    }
+                    if let Some((svcs, procs)) = res.synapse {
+                        (syn_svcs, syn_procs) = (svcs, procs);
+                        let watching_synapse = SYNAPSE_WATCH_UNTIL
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .is_some_and(|until| now < until);
+                        if syn_svcs == 0 && syn_procs == 0 && watching_synapse {
+                            *SYNAPSE_WATCH_UNTIL.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                        }
+                        snapshot_dirty = true;
+                    }
+                }
+
+                if snapshot_dirty || liveness_ticks.is_multiple_of(10) {
+                    let epoch_now = WYVRN_CATALOG_EPOCH.load(Ordering::Acquire);
+                    let need_catalog = epoch_now != seen_catalog_epoch;
+                    let need_runtime = need_catalog
+                        || (!runtime_ok && liveness_ticks.is_multiple_of(90))
+                        || (runtime_ok && liveness_ticks.is_multiple_of(900));
+                    let syn_epoch_now = SYNAPSE_CHECK_EPOCH.load(Ordering::Acquire);
+                    let watching_synapse = SYNAPSE_WATCH_UNTIL
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_some_and(|until| now < until);
+                    let need_synapse = syn_epoch_now != seen_synapse_epoch
+                        || (watching_synapse && liveness_ticks.is_multiple_of(30))
+                        || liveness_ticks.is_multiple_of(300);
+                    if (need_catalog || need_runtime || need_synapse)
+                        && !probes.in_flight.swap(true, Ordering::AcqRel)
+                    {
+                        if need_synapse {
+                            seen_synapse_epoch = syn_epoch_now;
+                        }
+                        let probes_bg = Arc::clone(&probes);
+                        let stop_bg = Arc::clone(&stop_flag);
+                        let spawned = crate::worker::spawn_detached("neuron-wyvrn-probe", move || {
+                            struct ClearInFlight(Arc<WyvrnSlowProbes>);
+                            impl Drop for ClearInFlight {
+                                fn drop(&mut self) {
+                                    self.0.in_flight.store(false, Ordering::Release);
                                 }
                             }
-                        }
-                    } else if !active_wb.is_empty() {
-                        wb_gamut.reset();
-                        for dev in active_wb.drain() {
-                            let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+                            let _guard = ClearInFlight(Arc::clone(&probes_bg));
+                            let catalog = if need_catalog {
+                                let (fresh, ov, src) = load_wyvrn_catalog(&stop_bg);
+                                (!stop_bg.load(Ordering::Acquire)).then_some((epoch_now, fresh, ov, src))
+                            } else {
+                                None
+                            };
+                            let runtime = (need_runtime && !stop_bg.load(Ordering::Acquire))
+                                .then(probe_system_rzchromatic);
+                            let synapse = (need_synapse && !stop_bg.load(Ordering::Acquire))
+                                .then(crate::purge::active_razer_summary);
+                            *probes_bg.result.lock().unwrap_or_else(PoisonError::into_inner) =
+                                Some(WyvrnSlowProbeResult { runtime, synapse, catalog });
+                        });
+                        if !spawned {
+                            probes.in_flight.store(false, Ordering::Release);
                         }
                     }
 
-                    if !pads.is_empty() {
-                        let body = adapter.sample_body_haptics(now);
-                        let intent = neuron::haptics::TactileIntent {
-                            amp_left: body.left.amplitude,
-                            amp_right: body.right.amplitude,
-                            freq_left_hz: body.left.frequency_hz,
-                            freq_right_hz: body.right.frequency_hz,
-                            transient_l: body.left.transient,
-                            transient_r: body.right.transient,
-                            texture_l: body.left.texture,
-                            texture_r: body.right.texture,
-                            stiffness_l: body.left.stiffness,
-                            stiffness_r: body.right.stiffness,
-                        };
-                        let mapped = pad_gamut.map(intent, neuron::haptics::TactileProfile::QuadTriggerGamepad, now_secs);
-                        let gain = haptics_intensity();
-                        let scaled = neuron::haptics::Rumble {
-                            low: (mapped.rumble.low * gain).clamp(0.0, 1.0),
-                            high: (mapped.rumble.high * gain).clamp(0.0, 1.0),
-                            left_trigger: (mapped.rumble.left_trigger * gain).clamp(0.0, 1.0),
-                            right_trigger: (mapped.rumble.right_trigger * gain).clamp(0.0, 1.0),
-                        };
-                        let silent = scaled.low <= 0.005
-                            && scaled.high <= 0.005
-                            && scaled.left_trigger <= 0.005
-                            && scaled.right_trigger <= 0.005;
-                        if !silent || !active_pads.is_empty() {
-                            if silent {
-                                pad_gamut.reset();
-                                for pad in active_pads.drain() {
-                                    let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
-                                }
-                            } else {
-                                for pad in &pads {
-                                    let _ = neuron::haptics::set(pad, scaled);
-                                    active_pads.insert(pad.clone());
-                                }
-                            }
-                        }
-                    } else if !active_pads.is_empty() {
-                        pad_gamut.reset();
-                        for pad in active_pads.drain() {
-                            let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
-                        }
-                    }
-                    }
-                } else {
-                    wyvrn_active.store(false, Ordering::Release);
-                    // Game unloaded or crashed — reset gamut state and zero all previously driven motors.
-                    if !active_wb.is_empty() {
-                        wb_gamut.reset();
-                        for dev in active_wb.drain() {
-                            let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
-                        }
-                    }
-                    if !active_pads.is_empty() {
-                        pad_gamut.reset();
-                        for pad in active_pads.drain() {
-                            let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
-                        }
-                    }
-                }
-                if snapshot_dirty || liveness_ticks.is_multiple_of(10) {
+                    let (wb_devs, pads) = haptics_thread
+                        .cached_sinks
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
                     let mut st = wyvrn_status.lock().unwrap_or_else(PoisonError::into_inner);
                     st.active = is_active;
                     st.active_game = adapter.active_game().unwrap_or_default().to_string();
                     st.pid = adapter.active_pid().unwrap_or(0);
                     st.catalog_games = adapter.catalog_game_count();
                     st.overlay_present = overlay_present;
+                    st.catalog_source.clone_from(&catalog_source);
+                    st.runtime_ok = runtime_ok;
+                    st.runtime_label.clone_from(&runtime_label);
+                    st.runtime_detail.clone_from(&runtime_detail);
+                    st.synapse_running_services = syn_svcs;
+                    st.synapse_running_procs = syn_procs;
                     st.event_count = adapter.event_count();
                     st.last_event = adapter.last_event().unwrap_or_default().to_string();
-                    st.haptic_active = !active_wb.is_empty() || !active_pads.is_empty();
+                    st.haptic_active = haptics_thread.haptic_active.load(Ordering::Acquire);
                     st.wideband_sinks = wb_devs.iter().map(|d| friendly_haptic_label(d, "Wideband haptics")).collect();
                     st.gamepad_sinks = pads.iter().map(|d| friendly_haptic_label(d, "Gamepad")).collect();
+                    st.haptic_devices = collect_haptic_devices(&wb_devs, &pads);
                     st.sensa_write_gated = any_sensa_gated(&wb_devs);
                 }
                 thread::sleep(Duration::from_millis(33));
             }
 
-            // Clean teardown: release arbiter layers and zero any active motors only if a newer
-            // pump session has not already taken ownership (prevents a timed-out teardown from
-            // silencing the replacement pump).
+            // Clean teardown: release arbiter layers immediately and signal haptics worker to zero
+            // active motors (never blocks `neuron-wyvrn` on a stalled Bluetooth handle).
+            watched_pid.clear();
             wyvrn_active.store(false, Ordering::Release);
             wyvrn_owner.store(0, Ordering::Release);
             {
@@ -1461,17 +2504,10 @@ impl WyvrnPump {
                 st.haptic_active = false;
             }
             adapter.unload_game(&mut host);
-            if WYVRN_EPOCH.load(Ordering::Acquire) == my_epoch {
-                for dev in active_wb.drain() {
-                    let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
-                }
-                for pad in active_pads.drain() {
-                    let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
-                }
-            }
+            haptics_thread.request_shutdown();
         })
         .ok()?;
-        Some(Self { stop, epoch: my_epoch, join: Some(join) })
+        Some(Self { stop, epoch: my_epoch, haptics, join: Some(join) })
     }
 }
 
@@ -1479,11 +2515,12 @@ impl WyvrnPump {
 impl Drop for WyvrnPump {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.haptics.request_shutdown();
         if let Some(j) = self.join.take() {
             if neuron_host::worker::join_bounded(j, Duration::from_millis(500), "neuron-wyvrn").is_none()
                 && WYVRN_EPOCH.load(Ordering::Acquire) == self.epoch
             {
-                // Fail-safe: if the pump thread timed out (e.g. stalled HID write), stop all motors.
+                // Fail-safe: if the pump thread timed out, stop all motors.
                 neuron::haptics::stop_all();
             }
         }
@@ -1734,9 +2771,43 @@ fn refresh_chroma_shm(s: &mut HostState, now: Instant) {
 #[cfg(not(windows))]
 fn refresh_chroma_shm(_s: &mut HostState, _now: Instant) {}
 
-fn bring_up(g: &mut Option<HostState>) -> bool {
+/// Lock-minimized host initialization: caller MUST hold `SHM_LIFECYCLE` so concurrent bring-ups
+/// and teardowns stay serialized while `HOST` remains unlocked across socket binds, bridge attach,
+/// SHM setup, and OBS/OpenRGB startup, then acquires `HOST` briefly only to publish the completed state.
+fn bring_up() -> bool {
     if EXITING.load(Ordering::Acquire) {
         return false;
+    }
+    {
+        let g = guard();
+        if g.is_some() {
+            return true;
+        }
+    }
+    let Some((state, wyvrn_ok)) = build_host_state() else {
+        return false;
+    };
+    let mut g = guard();
+    if EXITING.load(Ordering::Acquire) || g.is_some() {
+        if state.obs.is_some() {
+            neuron::obs_hook::clear_sink();
+        }
+        drop(g);
+        drop(state);
+        return false;
+    }
+    *g = Some(state);
+    WYVRN_READY.store(wyvrn_ok, Ordering::Release);
+    HOST_ACTIVE.store(true, Ordering::Release);
+    let snapshot = status_of(g.as_ref());
+    drop(g);
+    cache_status(&snapshot);
+    true
+}
+
+fn build_host_state() -> Option<(HostState, bool)> {
+    if EXITING.load(Ordering::Acquire) {
+        return None;
     }
     // THE machine-wide ownership check, ahead of everything else: the protocol ports are the
     // wrong token for it (a Chroma/OpenRGB squatter — usually real Synapse — should only take
@@ -1747,14 +2818,14 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
         eprintln!(
             "neuron-host: another neuron host owns this machine (election port busy) — host disabled, no device writers started"
         );
-        return false;
+        return None;
     };
     let reg = neuron::registry::shared();
     let host = match Host::spawn() {
         Ok(host) => host,
         Err(err) => {
             eprintln!("neuron-host: kernel failed to start: {err}");
-            return false;
+            return None;
         }
     };
     let handle = host.handle();
@@ -1763,17 +2834,23 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
         Ok(listener) => listener,
         Err(err) => {
             eprintln!("neuron-host: event listener failed to start: {err}");
-            return false;
+            return None;
         }
     };
+    if EXITING.load(Ordering::Acquire) {
+        return None;
+    }
     let base_owner = h.next_source();
     let bridge = match bridge::attach(&reg, &handle, 30) {
         Ok(bridge) => bridge,
         Err(err) => {
             eprintln!("neuron-host: device writer failed to start: {err}");
-            return false;
+            return None;
         }
     };
+    if EXITING.load(Ordering::Acquire) {
+        return None;
+    }
     // Two paint policies by design — one for the Chroma faces (games), one for OpenRGB (tools) —
     // so the settings page can blend each family differently. Both fed from prefs now.
     let chroma_policy = PaintPolicy::new();
@@ -1811,6 +2888,9 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
             .ok()
         })
         .flatten();
+    if EXITING.load(Ordering::Acquire) {
+        return None;
+    }
     // The NATIVE face of the same "chroma (games)" feature: native games speak Win32
     // shared memory, not REST, so serving them means BEING the SHM server — gated by the
     // same `host_chroma` switch as the REST face above. Capture why it declined (elevation vs
@@ -1854,14 +2934,16 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
         obs_follow: None,
         _lock: lock,
     };
-    if crate::prefs::host_openrgb_client() {
-        connect_orgb_client(&mut state);
+    if !EXITING.load(Ordering::Acquire) {
+        if crate::prefs::host_openrgb_client() {
+            connect_orgb_client(&mut state);
+        }
+        if crate::prefs::host_obs() {
+            connect_obs(&mut state);
+        }
     }
-    if crate::prefs::host_obs() {
-        connect_obs(&mut state);
-    }
-    *g = Some(state);
-    true
+    let wyvrn_ok = wyvrn_ring_ready(state.chroma_shm.as_ref());
+    Some((state, wyvrn_ok))
 }
 
 /// Whose paint the native SHM game is actually showing under, if anyone: given the topmost
@@ -1993,8 +3075,9 @@ fn wyvrn_ring_ready(_chroma_shm: Option<&ChromaShm>) -> bool {
 }
 
 /// True when the native Chroma broker exposes the 15th WYVRN event-ring section.
+/// Lock-free atomic read (called at 15 fps by Chroma Lab UI).
 pub fn wyvrn_ready() -> bool {
-    guard().as_ref().is_some_and(|s| wyvrn_ring_ready(s.chroma_shm.as_ref()))
+    WYVRN_READY.load(Ordering::Acquire)
 }
 
 #[cfg(not(windows))]
@@ -2023,6 +3106,7 @@ fn chroma_shm_roster_and_wyvrn(probe: Option<&ChromaShmProbe>) -> (Vec<String>, 
             WyvrnStatus {
                 wideband_sinks: wb.iter().map(|d| friendly_haptic_label(d, "Wideband haptics")).collect(),
                 gamepad_sinks: pads.iter().map(|d| friendly_haptic_label(d, "Gamepad")).collect(),
+                haptic_devices: collect_haptic_devices(&wb, &pads),
                 sensa_write_gated: any_sensa_gated(&wb),
                 ..WyvrnStatus::default()
             },
@@ -2107,18 +3191,86 @@ pub fn retry_chroma_broker_setup() {
     }
 }
 
-/// Fire a short, safe tactile test pulse across connected haptic sinks (respecting `writes_paused`
-/// and `NEURON_SENSA_WRITE` for Kraken V4 Pro only; Switch Pro HD Rumble runs directly).
-pub fn test_haptics_pulse() -> String {
-    test_haptics_pulse_for(None)
+/// Opt-in download of Razer's public SHA-256-verified WYVRN `hapticFolders` catalog.
+/// Never runs automatically; only triggered by explicit user click.
+pub fn fetch_wyvrn_catalog() {
+    #[cfg(windows)]
+    {
+        {
+            let mut st = WYVRN_CATALOG_FETCH.lock().unwrap_or_else(PoisonError::into_inner);
+            if st.busy {
+                return;
+            }
+            st.busy = true;
+            st.status = "starting catalog fetch…".into();
+        }
+        let spawned = crate::worker::spawn_detached("wyvrn-catalog-fetch", move || {
+            let Some(root) = neuron::wyvrn_catalog::cache_root() else {
+                let mut st = WYVRN_CATALOG_FETCH.lock().unwrap_or_else(PoisonError::into_inner);
+                st.busy = false;
+                st.status = "cannot resolve local app data directory".into();
+                return;
+            };
+            WYVRN_FETCH_CANCEL.store(false, Ordering::Release);
+            let mut progress = |msg: &str| {
+                let mut st = WYVRN_CATALOG_FETCH.lock().unwrap_or_else(PoisonError::into_inner);
+                st.status = msg.to_string();
+            };
+            let res = neuron::wyvrn_catalog::fetch_catalog_into(
+                neuron::wyvrn_catalog::MANIFEST_URL,
+                &root,
+                &WYVRN_FETCH_CANCEL,
+                &mut progress,
+            );
+            match res {
+                Ok(fetched) => {
+                    let expected_tag = format!("cached {}", fetched.version);
+                    let already_loaded = fetched.from_cache
+                        && guard()
+                            .as_ref()
+                            .and_then(|s| s.chroma_shm.as_ref())
+                            .is_some_and(|shm| {
+                                let wst = shm.wyvrn_status.lock().unwrap_or_else(PoisonError::into_inner);
+                                wst.catalog_games > 0
+                                    && wst.catalog_source.split(" + ").any(|part| part == expected_tag)
+                            });
+                    if !already_loaded {
+                        WYVRN_CATALOG_EPOCH.fetch_add(1, Ordering::AcqRel);
+                    }
+                    let mut st = WYVRN_CATALOG_FETCH.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.busy = false;
+                    st.status = if fetched.from_cache {
+                        format!("catalog {} is up to date", fetched.version)
+                    } else {
+                        format!("catalog {} installed", fetched.version)
+                    };
+                }
+                Err(err) => {
+                    let mut st = WYVRN_CATALOG_FETCH.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.busy = false;
+                    st.status = format!("catalog fetch failed: {err}");
+                }
+            }
+        });
+        if !spawned {
+            let mut st = WYVRN_CATALOG_FETCH.lock().unwrap_or_else(PoisonError::into_inner);
+            st.busy = false;
+            st.status = "could not spawn catalog fetch worker".into();
+        }
+    }
 }
 
-/// Like [`test_haptics_pulse`], optionally scoped to one device path.
+/// Fire a short, safe tactile test pulse across connected haptic sinks (respecting `writes_paused`
+/// and `NEURON_SENSA_WRITE` for Kraken V4 Pro only; Switch Pro HD Rumble runs directly),
+/// optionally scoped to one device path.
 pub fn test_haptics_pulse_for(target: Option<&str>) -> String {
     if neuron::writes::writes_paused() {
         return "device writes are paused".into();
     }
-    let matches_target = |d: &String| target.is_none_or(|t| d.eq_ignore_ascii_case(t));
+    let matches_target = |d: &String| match target {
+        Some(t) => d.eq_ignore_ascii_case(t),
+        None => haptic_device_policy(d).0,
+    };
     let pads: Vec<String> = neuron::haptics::devices().into_iter().filter(matches_target).collect();
     let wb: Vec<String> = neuron::haptics::wideband_devices().into_iter().filter(matches_target).collect();
     if pads.is_empty() && wb.is_empty() {
@@ -2150,24 +3302,31 @@ pub fn test_haptics_pulse_for(target: Option<&str>) -> String {
     static WB_TEST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if !wb_direct.is_empty() {
         let gen = WB_TEST_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        let gain = haptics_intensity();
-        if gain <= 0.005 {
+        let global_gain = haptics_intensity();
+        let freq_hz = match active_wideband_profile() {
+            neuron::haptics::TactileProfile::WidebandLra { resonant_hz, .. } => f32::from(resonant_hz),
+            _ => 110.0,
+        };
+        let mut any_wb = false;
+        for dev in &wb_direct {
+            let dev_gain = global_gain * haptic_device_policy(dev).1;
+            if dev_gain <= 0.005 {
+                continue;
+            }
+            let pulse = neuron::haptics::WidebandHaptic {
+                amplitude: (0.45 * dev_gain).clamp(0.0, 1.0),
+                frequency_hz: freq_hz,
+                transient: (0.5 * dev_gain).clamp(0.0, 1.0),
+            };
+            let _ = neuron::haptics::set_wideband(dev, pulse);
+            any_wb = true;
+        }
+        if !any_wb {
             return if fired.is_empty() {
                 "wideband intensity is 0% (muted)".into()
             } else {
                 format!("pulsed {} · wideband intensity is 0% (muted)", fired.join(" + "))
             };
-        }
-        let pulse = neuron::haptics::WidebandHaptic {
-            amplitude: (0.45 * gain).clamp(0.0, 1.0),
-            frequency_hz: match active_wideband_profile() {
-                neuron::haptics::TactileProfile::WidebandLra { resonant_hz, .. } => f32::from(resonant_hz),
-                _ => 110.0,
-            },
-            transient: (0.5 * gain).clamp(0.0, 1.0),
-        };
-        for dev in &wb_direct {
-            let _ = neuron::haptics::set_wideband(dev, pulse);
         }
         let wb_clone = wb_direct.clone();
         let _ = crate::worker::spawn_detached("wideband-test-pulse-off", move || {
@@ -2395,7 +3554,12 @@ pub fn status() -> Status {
         (out, probe)
     };
     // Probe OS process roster, WYVRN status, broker sections, and setup state outside HOST.
-    let (roster, wyvrn) = chroma_shm_roster_and_wyvrn(shm_probe.as_ref());
+    let (roster, mut wyvrn) = chroma_shm_roster_and_wyvrn(shm_probe.as_ref());
+    {
+        let f = WYVRN_CATALOG_FETCH.lock().unwrap_or_else(PoisonError::into_inner);
+        wyvrn.catalog_fetch_busy = f.busy;
+        wyvrn.catalog_fetch_status.clone_from(&f.status);
+    }
     if !wyvrn.active_game.is_empty() {
         let labeled = format!("WYVRN · {}", wyvrn.active_game);
         for owner in &mut out.surface_owners {
@@ -2413,13 +3577,14 @@ pub fn status() -> Status {
     out.chroma_shm_sections = sections;
     out.chroma_setup_status = setup_status;
     out.chroma_setup_busy = setup_busy;
+    cache_status(&out);
     out
 }
 
 /// Is the host live (i.e. should the app route lighting through it rather
-/// than stream on its own anim thread)?
+/// than stream on its own anim thread)? Lock-free atomic read.
 pub fn active() -> bool {
-    guard().is_some()
+    HOST_ACTIVE.load(Ordering::Acquire)
 }
 
 /// Resolve which surface keys an operation addressed at `(pid, unit)` touches.
@@ -2608,12 +3773,7 @@ pub fn owns_surface(pid: u16, unit: &str) -> bool {
 }
 
 pub fn has_remote_surfaces() -> bool {
-    let mut g = guard();
-    let Some(s) = g.as_mut() else { return false };
-    s.handle
-        .surfaces()
-        .iter()
-        .any(|i| i.key.starts_with(REMOTE_SURFACE_PREFIX) && i.leds > 0)
+    active() && REMOTE_SURFACES_PRESENT.load(Ordering::Acquire)
 }
 
 /// True when the OpenRGB client adapter already owns at least one surface or is currently active
@@ -2650,11 +3810,176 @@ pub fn set_lighting_board(
     if neuron::writes::writes_paused() {
         return LightingRoute::HostOwnedUnavailable;
     }
+    let clamped_fps = fps.clamp(1, neuron::lighting::MAX_STREAM_FPS);
+    let call_seq = BASE_SCENE_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let want_band = if crate::prefs::host_base_always_wins() {
+        band::OVERRIDE
+    } else {
+        band::BASE
+    };
+
+    struct PendingClaim {
+        key: String,
+        target: neuron::pattern::SurfaceIdentity,
+        pace: Arc<std::sync::atomic::AtomicU32>,
+        prev_gen: Option<u64>,
+    }
+
+    let (total, mut accepted, pending) = {
+        let mut g = guard();
+        let Some(s) = g.as_mut() else { return LightingRoute::LocalEligible };
+        let remote_only = pid == 0 && unit.is_empty();
+        if remote_only || (mirror_remotes && !s.explicit_remote_scene) {
+            s.last_base_scene = Some((defs.clone(), fps, hint));
+            if remote_only {
+                s.explicit_remote_scene = true;
+            }
+            let remote_infos = s.handle.surfaces();
+            let remote_claimed = sync_remote_base_scenes(s, &remote_infos, true, Instant::now());
+            if remote_only {
+                return if remote_claimed > 0 || crate::prefs::host_openrgb_client() {
+                    LightingRoute::Hosted
+                } else {
+                    LightingRoute::LocalEligible
+                };
+            }
+        }
+        let keys: Vec<String> = surface_keys(&s.bridge, pid, unit);
+        if keys.is_empty() {
+            return LightingRoute::LocalEligible;
+        }
+        let total = keys.len();
+        let mut accepted = 0;
+        let mut pending = Vec::new();
+        for key in keys {
+            let Some((rows, cols)) = s.bridge.grid_of(&key) else {
+                continue;
+            };
+            let Some(pace) = s.bridge.pace(&key) else {
+                continue;
+            };
+            if let Some(existing) = s.base.get_mut(&key) {
+                if existing.band == want_band && existing.content.healthy() {
+                    if let Err(error) = existing.content.update_scene(defs.clone(), hint) {
+                        eprintln!("neuron-host: scene rejected for {key}: {error}");
+                        continue;
+                    }
+                    existing.seq = call_seq;
+                    pace.store(clamped_fps, Ordering::Relaxed);
+                    if existing.layer.is_some() {
+                        accepted += 1;
+                    }
+                    continue;
+                }
+            }
+            let prev_gen = s.base.get(&key).map(|b| b.content.handle().generation());
+            let target = neuron::pattern::SurfaceIdentity {
+                pid,
+                unit: unit.to_string(),
+                plane: key.clone(),
+                dimensions: (rows, cols),
+            };
+            pending.push(PendingClaim { key, target, pace, prev_gen });
+        }
+        (total, accepted, pending)
+    };
+
+    if pending.is_empty() {
+        return if accepted == total {
+            LightingRoute::Hosted
+        } else {
+            LightingRoute::HostOwnedUnavailable
+        };
+    }
+
+    // Phase 2: construct new `CompositorContent` instances outside `HOST`.
+    let mut built = Vec::with_capacity(pending.len());
+    for item in pending {
+        match CompositorContent::new_bound(defs.clone(), item.target.clone(), Arc::clone(&item.pace)) {
+            Ok(live) => built.push((item, live)),
+            Err(error) => {
+                eprintln!("neuron-host: invalid scene for {}: {error:?}", item.key);
+            }
+        }
+    }
+
+    if neuron::writes::writes_paused() {
+        return LightingRoute::HostOwnedUnavailable;
+    }
+
+    // Phase 3: re-acquire `HOST`, verify each surface & generation, and claim the new layers.
     let mut g = guard();
     let Some(s) = g.as_mut() else { return LightingRoute::LocalEligible };
-    set_lighting_board_state(s, pid, unit, defs, fps, hint, mirror_remotes)
+    let now = Instant::now();
+    let live_band = if crate::prefs::host_base_always_wins() {
+        band::OVERRIDE
+    } else {
+        band::BASE
+    };
+    let mut h = s.handle.clone();
+    for (item, live) in built {
+        let Some(cur_dims) = s.bridge.grid_of(&item.key) else { continue };
+        let Some(cur_pace) = s.bridge.pace(&item.key) else { continue };
+        if cur_dims != item.target.dimensions || !Arc::ptr_eq(&cur_pace, &item.pace) {
+            continue;
+        }
+        if let Some(existing) = s.base.get_mut(&item.key) {
+            if existing.seq > call_seq {
+                // A newer caller already updated or claimed this surface while we built outside `HOST`.
+                if existing.layer.is_some() {
+                    accepted += 1;
+                }
+                continue;
+            }
+            if Some(existing.content.handle().generation()) != item.prev_gen
+                && existing.band == live_band
+                && existing.content.healthy()
+            {
+                if existing.content.update_scene(defs.clone(), hint).is_ok() {
+                    existing.seq = call_seq;
+                    cur_pace.store(clamped_fps, Ordering::Relaxed);
+                    if existing.layer.is_some() {
+                        accepted += 1;
+                    }
+                }
+                continue;
+            }
+        }
+        if let Some(layer) = s.base.remove(&item.key).and_then(|old| old.layer) {
+            h.release(layer);
+        }
+        let content = Content::Live(Box::new(live.clone()));
+        let layer = h.claim(
+            &item.key,
+            s.base_owner,
+            live_band,
+            LeaseSpec::Pinned,
+            content,
+            now,
+        );
+        if layer.is_some() {
+            cur_pace.store(clamped_fps, Ordering::Relaxed);
+            accepted += 1;
+        }
+        s.base.insert(
+            item.key,
+            BaseLayer {
+                layer,
+                band: live_band,
+                content: live,
+                pace: cur_pace,
+                seq: call_seq,
+            },
+        );
+    }
+    if accepted == total {
+        LightingRoute::Hosted
+    } else {
+        LightingRoute::HostOwnedUnavailable
+    }
 }
 
+#[cfg(test)]
 fn set_lighting_board_state(
     s: &mut HostState,
     pid: u16,
@@ -2739,7 +4064,7 @@ fn set_lighting_board_state(
             now,
         );
         if layer.is_some() { accepted += 1; }
-        s.base.insert(key, BaseLayer { layer, band: want_band, content: live, pace });
+        s.base.insert(key, BaseLayer { layer, band: want_band, content: live, pace, seq: 0 });
     }
     if accepted == total { LightingRoute::Hosted } else { LightingRoute::HostOwnedUnavailable }
 }
@@ -2964,6 +4289,8 @@ pub fn heartbeat() {
     let shm_lifecycle = SHM_LIFECYCLE.try_lock().ok();
     #[cfg(not(windows))]
     let _ = &shm_lifecycle;
+    #[allow(unused_mut)]
+    let mut retired_shm: Option<ChromaShm> = None;
     let mut g = guard();
     let Some(s) = g.as_mut() else { return };
     let now = Instant::now();
@@ -2978,16 +4305,19 @@ pub fn heartbeat() {
     {
         s.chroma_native_retry_at = now + Duration::from_secs(5);
         if neuron_host::adapters::chroma_shm::server::seeded_sections_present() {
-            drop(retire_native_chroma(s));
+            retired_shm = retire_native_chroma(s);
             let mut h = s.handle.clone();
             let (shm, err) = spawn_chroma_shm(
                 &s.bridge, &mut h, Arc::clone(&s.chroma_policy), false,
             );
+            WYVRN_READY.store(wyvrn_ring_ready(shm.as_ref()), Ordering::Release);
             s.chroma_shm = shm;
             s.chroma_native_error = err;
         }
     }
     let infos = s.handle.surfaces();
+    let has_remote = infos.iter().any(|i| i.key.starts_with(REMOTE_SURFACE_PREFIX) && i.leds > 0);
+    REMOTE_SURFACES_PRESENT.store(has_remote, Ordering::Release);
     let _ = sync_remote_base_scenes(s, &infos, false, now);
     if neuron::writes::writes_paused() {
         return;
@@ -3039,13 +4369,15 @@ pub fn heartbeat() {
             Content::Live(Box::new(live.clone()))
         };
         let layer = h.claim(&key, s.base_owner, old.band, LeaseSpec::Pinned, content, now);
-        s.base.insert(key, BaseLayer { layer, band: old.band, content: live, pace });
+        s.base.insert(key, BaseLayer { layer, band: old.band, content: live, pace, seq: old.seq });
     }
     // The native-Chroma game layers ride the SAME tick: refresh their Heartbeat leases while a
     // game is live (or fading out), re-claim any a rebirth swept, and let them lapse — base back —
     // once no game remains. This is what keeps the SESSION-band game layer inside the arbiter's
     // "session-shaped ⇒ Heartbeat" invariant rather than pinned-forever.
     refresh_chroma_shm(s, now);
+    drop(g);
+    drop(retired_shm);
 }
 
 #[derive(Clone)]
@@ -3216,6 +4548,7 @@ fn sync_remote_base_scenes(
                 band: want_band,
                 content: live,
                 pace,
+                seq: 0,
             },
         );
     }
@@ -3224,6 +4557,100 @@ fn sync_remote_base_scenes(
 
 static HAPTICS_PROFILE_IDX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HAPTICS_INTENSITY_PERMILLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1000);
+static HAPTIC_POLICY: Mutex<Option<(HashSet<String>, HashMap<String, f32>)>> = Mutex::new(None);
+
+/// Refresh in-memory per-device haptic permissions and gains from saved prefs.
+pub fn apply_haptic_prefs() {
+    let disabled: HashSet<String> = crate::prefs::host_haptic_disabled_devices()
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let gains: HashMap<String, f32> = crate::prefs::host_haptic_device_gains()
+        .into_iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 }))
+        .collect();
+    *HAPTIC_POLICY.lock().unwrap_or_else(PoisonError::into_inner) = Some((disabled, gains));
+}
+
+/// Update one device's in-memory haptic gain immediately (while prefs save is debounced).
+pub fn set_haptic_device_gain_live(id: &str, gain: f32) {
+    let key = id.to_ascii_lowercase();
+    let clamped = if gain.is_finite() { gain.clamp(0.0, 1.0) } else { 1.0 };
+    let mut g = HAPTIC_POLICY.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_, gains) = g.get_or_insert_with(|| {
+        let d = crate::prefs::host_haptic_disabled_devices()
+            .into_iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let m = crate::prefs::host_haptic_device_gains()
+            .into_iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 }))
+            .collect();
+        (d, m)
+    });
+    if (clamped - 1.0).abs() <= 0.001 {
+        gains.remove(&key);
+    } else {
+        gains.insert(key, clamped);
+    }
+}
+
+fn haptic_device_policy(id: &str) -> (bool, f32) {
+    let key = id.to_ascii_lowercase();
+    let mut g = HAPTIC_POLICY.lock().unwrap_or_else(PoisonError::into_inner);
+    let (disabled, gains) = g.get_or_insert_with(|| {
+        let d = crate::prefs::host_haptic_disabled_devices()
+            .into_iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let m = crate::prefs::host_haptic_device_gains()
+            .into_iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 }))
+            .collect();
+        (d, m)
+    });
+    let enabled = !disabled.contains(&key);
+    let gain = gains.get(&key).copied().unwrap_or(1.0);
+    (enabled, gain)
+}
+
+fn collect_haptic_devices(wb_devs: &[String], pads: &[String]) -> Vec<HapticDeviceStatus> {
+    let mut out = Vec::new();
+    for dev in wb_devs {
+        let is_pad = pads.iter().any(|p| p.eq_ignore_ascii_case(dev));
+        let kind = if is_pad { "HD rumble" } else { "wideband" };
+        let fallback = if is_pad { "Controller" } else { "Wideband haptics" };
+        let base = u16::from_str_radix(&neuron::controls::pid_from_path(dev), 16)
+            .map_or_else(|_| fallback.to_string(), |p| neuron::badge::name(neuron::registry::CanonicalPid::of(p)));
+        let gated = neuron::sensa::requires_sensa_gate(dev) && !neuron::sensa::sensa_writes_enabled();
+        let (enabled, gain) = haptic_device_policy(dev);
+        out.push(HapticDeviceStatus {
+            id: dev.clone(),
+            name: base,
+            kind: kind.to_string(),
+            gated,
+            enabled,
+            gain,
+        });
+    }
+    for pad in pads {
+        if wb_devs.iter().any(|w| w.eq_ignore_ascii_case(pad)) {
+            continue;
+        }
+        let base = u16::from_str_radix(&neuron::controls::pid_from_path(pad), 16)
+            .map_or_else(|_| "Gamepad".to_string(), |p| neuron::badge::name(neuron::registry::CanonicalPid::of(p)));
+        let (enabled, gain) = haptic_device_policy(pad);
+        out.push(HapticDeviceStatus {
+            id: pad.clone(),
+            name: base,
+            kind: "rumble".to_string(),
+            gated: false,
+            enabled,
+            gain,
+        });
+    }
+    out
+}
 
 pub fn set_haptics_profile(idx: i32) {
     let clamped = match idx {
@@ -3268,7 +4695,7 @@ mod tests {
         let pace = Arc::new(std::sync::atomic::AtomicU32::new(30));
         let content = CompositorContent::new(vec![LayerDef::default()], 1, 2,
             Arc::clone(&pace)).unwrap();
-        let pending = BaseLayer { layer: None, band: band::BASE, content, pace };
+        let pending = BaseLayer { layer: None, band: band::BASE, content, pace, seq: 0 };
         let handle = pending.content.handle();
         assert!(!pending.has_claim());
         assert!(handle.latest().is_none());
@@ -3647,4 +5074,174 @@ mod tests {
             "explicit remote scene must survive subsequent local board mirror updates"
         );
     }
+
+    #[test]
+    fn wyvrn_haptic_plan_separates_headset_wideband_controller_wideband_and_erm() {
+        let wb = vec![
+            r"\\?\hid#vid_1532&pid_0568#kraken".to_string(),
+            r"\\?\hid#vid_057e&pid_2009#switch".to_string(),
+        ];
+        let pads = vec![
+            r"\\?\hid#vid_057e&pid_2009#switch".to_string(),
+            r"\\?\hid#vid_24c6&pid_543a#powera".to_string(),
+        ];
+        let plan = plan_wyvrn_haptics(&wb, &pads);
+        assert_eq!(plan.head_wb, vec![r"\\?\hid#vid_1532&pid_0568#kraken"]);
+        assert_eq!(plan.body_wb, vec![r"\\?\hid#vid_057e&pid_2009#switch"]);
+        assert_eq!(plan.erm_pads, vec![r"\\?\hid#vid_24c6&pid_543a#powera"]);
+    }
+
+    #[test]
+    fn wyvrn_haptic_mailbox_coalesces_frames_and_prioritizes_stop_all() {
+        let mb = WyvrnHapticMailbox::default();
+        let f1 = WyvrnHapticFrame {
+            head: neuron_host::adapters::wyvrn_haps::HapticFrame::default(),
+            body: neuron_host::adapters::wyvrn_haps::HapticFrame::default(),
+            now_secs: 1.0,
+            writes_paused: false,
+        };
+        let f2 = WyvrnHapticFrame { now_secs: 2.0, ..f1 };
+        mb.push_frame(f1);
+        mb.push_frame(f2);
+        let (got, stop, refresh, shutdown) = mb.take_pending();
+        assert_eq!(got.map(|f| f.now_secs), Some(2.0));
+        assert!(!stop && !refresh && !shutdown);
+
+        mb.push_frame(f1);
+        mb.request_stop();
+        let (got, stop, _, shutdown) = mb.take_pending();
+        assert!(got.is_none());
+        assert!(stop && !shutdown);
+
+        mb.request_refresh();
+        mb.request_shutdown();
+        let (got, stop, refresh, shutdown) = mb.take_pending();
+        assert!(got.is_none() && stop && refresh && shutdown);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn authenticode_rejects_unsigned_file() {
+        let tmp = std::env::temp_dir().join(format!("neuron-unsigned-rz-{}.dll", std::process::id()));
+        std::fs::write(&tmp, b"not a signed dll").unwrap();
+        let res = verify_razer_authenticode(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(res.is_err(), "unsigned file must fail Authenticode verification");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "reads host System32\\RzChromatic64.dll"]
+    fn live_system32_rzchromatic_probe() {
+        let path = system_rzchromatic_path().expect("System32\\RzChromatic64.dll path");
+        let pe = neuron_host::adapters::wyvrn::probe_rzchromatic_file(&path);
+        let sig = verify_razer_authenticode(&path);
+        let ui = probe_system_rzchromatic();
+        eprintln!("path={path:?}\npe={pe:?}\nsig={sig:?}\nui={ui:?}");
+        assert!(path.is_file(), "expected System32\\RzChromatic64.dll on this test machine");
+    }
+
+    /// Neuron on Caffeine responsiveness invariant: even when both `SHM_LIFECYCLE` and `HOST` are
+    /// held locked across a slow teardown/bring-up, UI-thread queries (`active`, `status_cached`)
+    /// and coalesced requests (`request_heartbeat`, `request_apply_protocol_prefs`,
+    /// `request_status_refresh`) must return immediately without blocking.
+    #[test]
+    fn ui_host_queries_and_requests_never_block_under_mutex_contention() {
+        let _shm = SHM_LIFECYCLE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _host = guard();
+
+        let start = Instant::now();
+        for _ in 0..50 {
+            let _ = active();
+            let _ = status_cached();
+            request_heartbeat();
+            request_apply_protocol_prefs(None);
+            request_reconnect_openrgb_client(None);
+            request_reconnect_obs(None);
+            request_status_refresh(Some(Box::new(|_| {})));
+        }
+        let queued_cbs = host_ops()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .status_callbacks
+            .len();
+        assert!(
+            queued_cbs <= MAX_QUEUED_STATUS_CALLBACKS,
+            "status_callbacks grew unboundedly: {queued_cbs}"
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "50x UI host calls under full HOST+SHM_LIFECYCLE contention took {elapsed:?} — blocked!"
+        );
+    }
+
+    #[test]
+    fn host_lock_free_read_contention_stress() {
+        use std::sync::Barrier;
+
+        let barrier = Arc::new(Barrier::new(6));
+        let stop = Arc::new(AtomicBool::new(false));
+        let max_reader_ns = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        let mut handles = Vec::new();
+        // 4 UI-style reader threads hammering lock-free host queries.
+        for _ in 0..4 {
+            let b = Arc::clone(&barrier);
+            let s = Arc::clone(&stop);
+            let m = Arc::clone(&max_reader_ns);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                while !s.load(Ordering::Acquire) {
+                    let t0 = Instant::now();
+                    let _ = status_cached();
+                    let _ = wyvrn_ready();
+                    let _ = active();
+                    let _ = REMOTE_SURFACES_PRESENT.load(Ordering::Acquire);
+                    let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                    m.fetch_max(ns, Ordering::Relaxed);
+                }
+            }));
+        }
+
+        // 2 writer threads holding SHM_LIFECYCLE for 60ms and flipping cached status / atomics.
+        for writer_id in 0..2u64 {
+            let b = Arc::clone(&barrier);
+            let s = Arc::clone(&stop);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for iter in 0..4u64 {
+                    if s.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _shm = SHM_LIFECYCLE
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let mut st = Status::default();
+                    st.active = (iter + writer_id) % 2 == 0;
+                    cache_status(&st);
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+            }));
+        }
+
+        std::thread::sleep(Duration::from_millis(260));
+        stop.store(true, Ordering::Release);
+
+        for (i, h) in handles.into_iter().enumerate() {
+            assert!(
+                neuron_host::worker::join_bounded(h, Duration::from_secs(3), "host-stress").is_some(),
+                "stress thread {i} deadlocked"
+            );
+        }
+
+        let worst = Duration::from_nanos(max_reader_ns.load(Ordering::Relaxed));
+        assert!(
+            worst < Duration::from_millis(50),
+            "lock-free host readers stalled for {worst:?} while SHM_LIFECYCLE was held"
+        );
+    }
+
 }
