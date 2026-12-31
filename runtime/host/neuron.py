@@ -1176,7 +1176,13 @@ def focus(title):
 
 def sleep(ms):
     """Sleep for `ms` milliseconds. A newer fire interrupts this Neuron sleep."""
+    seconds = float(ms) / 1000.0
+    if seconds < 0:
+        # Preserve time.sleep's rejection of negative delays (ValueError).
+        time.sleep(seconds)
     cancel_event = getattr(_tls, "cancel_event", None)
-    if cancel_event is not None and cancel_event.wait(max(0.0, float(ms)) / 1000.0):
-        raise _MacroCancelled()
-    time.sleep(max(0.0, float(ms)) / 1000.0)
+    if cancel_event is not None:
+        if cancel_event.wait(seconds):
+            raise _MacroCancelled()
+    else:
+        time.sleep(seconds)
