@@ -560,14 +560,14 @@ impl WyvrnWireCommand {
 
         match verb.as_str() {
             "load" => {
-                let (game_name, pid) = split_game_and_pid(arg_rest);
+                let (game_name, pid) = parse_session_target(arg_rest);
                 if game_name.is_empty() {
                     return None;
                 }
                 Some(Self::Load { game_name, pid })
             }
             "unload" => {
-                let (game_name, pid) = split_game_and_pid(arg_rest);
+                let (game_name, pid) = parse_session_target(arg_rest);
                 if game_name.is_empty() {
                     return None;
                 }
@@ -667,6 +667,30 @@ impl WyvrnWireCommand {
             }
         }
     }
+}
+
+fn parse_session_target(s: &str) -> (String, Option<u32>) {
+    let trimmed = s.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(meta) = serde_json::from_str::<PlayMetaOuter>(trimmed) {
+            let mut game_name = None;
+            let mut pid = None;
+            if let Some(gid) = meta.game_id {
+                game_name = gid.name;
+                pid = gid.pid;
+            }
+            if game_name.is_none() {
+                game_name = meta.name;
+            }
+            if pid.is_none() {
+                pid = meta.pid;
+            }
+            if let Some(name) = game_name {
+                return (name.trim().to_string(), pid);
+            }
+        }
+    }
+    split_game_and_pid(trimmed)
 }
 
 fn split_game_and_pid(s: &str) -> (String, Option<u32>) {
@@ -5433,5 +5457,41 @@ mod tests {
         // Strength 50% Over
         policy.update(crate::arbiter::BlendMode::Over, 50, 0, None);
         assert_eq!(k.resolve("kb", t0).unwrap()[0], Some(Rgb(110, 105, 120)));
+    }
+
+    #[test]
+    fn parse_unload_accepts_json_game_id_and_enforces_matching_pid() {
+        let cmd = WyvrnWireCommand::parse(r#"v1;unload;{"gameID":{"name":"Marvel Rivals","PID":22856}}"#).unwrap();
+        assert_eq!(
+            cmd,
+            WyvrnWireCommand::Unload {
+                game_name: "Marvel Rivals".to_string(),
+                pid: Some(22856),
+            }
+        );
+        let load = WyvrnWireCommand::parse(r#"v1;load;{"gameID":{"name":"Marvel Rivals","PID":22856}}"#).unwrap();
+        assert_eq!(
+            load,
+            WyvrnWireCommand::Load {
+                game_name: "Marvel Rivals".to_string(),
+                pid: Some(22856),
+            }
+        );
+        // Bare unload without PID stays rejected against a live PID-owned session.
+        let mut k = Kernel::new();
+        k.declare(SurfaceInfo::grid("kb", "BlackWidow", SurfaceKind::Keyboard, 6, 22));
+        let mut entry = GameCatalogEntry { name: "Marvel Rivals".to_string(), ..Default::default() };
+        entry.insert_chroma("Idle_Kb", solid_kb(Rgb(10, 20, 30), 1, 1.0));
+        let mut cat = HapticCatalog::new();
+        cat.insert_game(entry);
+        let mut adapter = WyvrnAdapter::new(cat);
+        let t0 = Instant::now();
+        adapter.handle_wire_line("v1;load;Marvel Rivals;22856", &mut k, t0);
+        adapter.handle_wire_line("v1;unload;Marvel Rivals", &mut k, t0);
+        assert_eq!(adapter.active_game(), Some("Marvel Rivals"));
+        adapter.handle_wire_line(r#"v1;unload;{"gameID":{"name":"Marvel Rivals","PID":99999}}"#, &mut k, t0);
+        assert_eq!(adapter.active_game(), Some("Marvel Rivals"));
+        adapter.handle_wire_line(r#"v1;unload;{"gameID":{"name":"Marvel Rivals","PID":22856}}"#, &mut k, t0);
+        assert_eq!(adapter.active_game(), None);
     }
 }

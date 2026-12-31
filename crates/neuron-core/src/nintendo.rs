@@ -2245,8 +2245,17 @@ impl SwitchHapticsRegistry {
     }
 
     fn sink_for(&self, device: &str) -> Option<Arc<SwitchHdRumbleSink>> {
-        let paths = Self::connected_paths();
         let norm = device.to_ascii_lowercase();
+        {
+            let guard = self
+                .sinks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.get(&norm).cloned() {
+                return Some(existing);
+            }
+        }
+        let paths = Self::connected_paths();
         let mut guard = self
             .sinks
             .lock()
@@ -2261,6 +2270,15 @@ impl SwitchHapticsRegistry {
         let sink = Arc::new(SwitchHdRumbleSink::for_device_path(key, path));
         guard.insert(norm, Arc::clone(&sink));
         Some(sink)
+    }
+
+    fn evict(&self, device: &str) {
+        let norm = device.to_ascii_lowercase();
+        let mut guard = self
+            .sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&norm);
     }
 }
 
@@ -2371,8 +2389,17 @@ impl WiimoteHapticsRegistry {
     }
 
     fn sink_for(&self, device: &str) -> Option<Arc<WiimoteHapticsSink>> {
-        let paths = Self::connected_paths();
         let norm = device.to_ascii_lowercase();
+        {
+            let guard = self
+                .sinks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.get(&norm).cloned() {
+                return Some(existing);
+            }
+        }
+        let paths = Self::connected_paths();
         let mut guard = self
             .sinks
             .lock()
@@ -2388,6 +2415,15 @@ impl WiimoteHapticsRegistry {
         guard.insert(norm, Arc::clone(&sink));
         Some(sink)
     }
+
+    fn evict(&self, device: &str) {
+        let norm = device.to_ascii_lowercase();
+        let mut guard = self
+            .sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&norm);
+    }
 }
 
 impl crate::haptics::Sink for WiimoteHapticsRegistry {
@@ -2401,7 +2437,11 @@ impl crate::haptics::Sink for WiimoteHapticsRegistry {
         let Some(sink) = self.sink_for(device) else {
             return false;
         };
-        sink.set(device, rumble)
+        let ok = sink.set(device, rumble);
+        if !ok {
+            self.evict(device);
+        }
+        ok
     }
 }
 
@@ -2418,7 +2458,11 @@ impl crate::haptics::WidebandSink for SharedSwitchHaptics {
         let Some(sink) = self.0.sink_for(device) else {
             return false;
         };
-        sink.set_wideband(device, sample)
+        let ok = sink.set_wideband(device, sample);
+        if !ok {
+            self.0.evict(device);
+        }
+        ok
     }
 
     fn wideband_devices(&self) -> Vec<String> {
@@ -2440,7 +2484,11 @@ impl crate::haptics::Sink for SharedSwitchHaptics {
         let Some(sink) = self.0.sink_for(device) else {
             return false;
         };
-        sink.set(device, rumble)
+        let ok = sink.set(device, rumble);
+        if !ok {
+            self.0.evict(device);
+        }
+        ok
     }
 }
 
