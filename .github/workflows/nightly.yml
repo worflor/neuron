@@ -18,6 +18,9 @@ on:
         type: string
         default: "1000"
 
+permissions:
+  contents: read
+
 concurrency:
   group: nightly-${{ github.ref }}
   cancel-in-progress: true
@@ -54,25 +57,27 @@ jobs:
           restore-keys: pbs-${{ runner.os }}-
 
       - name: Install cargo-deny and cargo-audit
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2
         with:
           tool: cargo-deny, cargo-audit
 
       - name: Supply-chain check (fresh advisory DB)
         run: |
-          cargo deny check
+          cargo deny --locked check
           cargo audit --deny warnings
 
       - name: Deep proptest sweep
         env:
           PROPTEST_CASES: ${{ inputs.proptest_cases || '1000' }}
         run: |
+          set -euo pipefail
+          [[ "$PROPTEST_CASES" =~ ^[1-9][0-9]*$ ]] || { echo "::error::PROPTEST_CASES must be a positive integer"; exit 1; }
           cargo test --locked -p engram
           cargo test --locked -p neuron-host --lib
-          cargo test --locked -p neuron --test core_math_invariants --test adversarial_input --test fringe_peripherals_harness
+          cargo test --locked -p neuron --test core_math_invariants --test adversarial_input --test fringe_peripherals_harness --test headless_contracts --test universal_peripheral_harness
 
       - name: Feature build checks
         run: |
           cargo check --locked -p neuron --features failpoints --all-targets
           cargo check --locked -p neuron-host --no-default-features --all-targets
-          cargo check --locked -p neuron-app --features steam
+          cargo check --locked -p neuron-app --features steam --all-targets

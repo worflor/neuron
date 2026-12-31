@@ -423,4 +423,18 @@ mod tests {
         }
         buf.assert_guard_intact();
     }
+
+    #[test]
+    fn unchecked_and_view_access_match_bounds() {
+        let mut backing = vec![0u32; 12];
+        let mut buf = PixelBuf::new(&mut backing, 4, 3);
+        unsafe {
+            buf.put_unchecked(2, 1, 0xCAFE_BABE);
+            assert_eq!(buf.get_unchecked(2, 1), 0xCAFE_BABE);
+        }
+        let view = buf.as_view();
+        assert_eq!(view.get(2, 1), Some(0xCAFE_BABE));
+        assert_eq!(view.get(-1, 0), None);
+        assert_eq!(view.get(4, 1), None);
+    }
 }

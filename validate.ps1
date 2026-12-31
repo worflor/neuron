@@ -198,7 +198,7 @@ if ($Mode -eq 'full') {
         cargo check -p neuron-host --no-default-features --all-targets @lock
     }
     Invoke-Gate 'feature: neuron-app/steam' {
-        cargo check -p neuron-app --features steam @lock
+        cargo check -p neuron-app --features steam --all-targets @lock
     }
 
     # A running neuron holds a write lock on its own exe, so the release link below fails with a

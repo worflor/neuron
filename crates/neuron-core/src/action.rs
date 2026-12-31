@@ -3177,11 +3177,41 @@ cmd = "echo hi""#,
             },
             Action::ProfileSwitch { name: "fps".into() },
             Action::ProfileCycle { dir: Direction::Up },
+            Action::MouseButton {
+                button: MouseButtonKind::Back,
+            },
+            Action::MouseButton {
+                button: MouseButtonKind::ScrollLeft,
+            },
+            Action::Media {
+                key: MediaKind::VolumeMute,
+            },
+            Action::Dial {
+                target: DialTarget::ScrollHover,
+            },
+            Action::Dial {
+                target: DialTarget::ScrollAnchored,
+            },
+            Action::LightingLayer {
+                edit: LightingLayerOp::Move { from: 0, to: 1 },
+            },
+            Action::Undo,
+            Action::Control,
             Action::Turbo {
                 action: Box::new(Action::MouseButton {
                     button: MouseButtonKind::Left,
                 }),
                 cps: 12,
+            },
+            Action::Turbo {
+                action: Box::new(Action::Sequence {
+                    steps: vec![Step {
+                        action: Box::new(Action::Key { key: "a".into() }),
+                        delay_ms: 10,
+                        hold_ms: 0,
+                    }],
+                }),
+                cps: 5,
             },
         ];
         for a in variants {

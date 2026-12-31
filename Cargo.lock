@@ -1331,8 +1331,6 @@ dependencies = [
  "num-complex",
  "proptest",
  "rayon",
- "serde",
- "serde_json",
 ]
 
 [[package]]

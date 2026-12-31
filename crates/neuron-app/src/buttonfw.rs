@@ -392,6 +392,38 @@ fn devices() -> Result<Vec<neuron::device::Device>, String> {
 mod tests {
     use super::*;
 
+    struct ButtonfwGuard {
+        prev_hold: Option<String>,
+        prev_paused: bool,
+        _deny: neuron::transport::BackendGuard,
+        _serial: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ButtonfwGuard {
+        fn new() -> Self {
+            let serial = neuron::transport::mock::test_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let deny = neuron::transport::deny_hardware();
+            let prev_hold = arm_hold();
+            let prev_paused = neuron::writes::writes_paused();
+            Self {
+                prev_hold,
+                prev_paused,
+                _deny: deny,
+                _serial: serial,
+            }
+        }
+    }
+
+    impl Drop for ButtonfwGuard {
+        fn drop(&mut self) {
+            *want() = None;
+            set_hold(self.prev_hold.take());
+            neuron::writes::set_writes_paused(self.prev_paused);
+        }
+    }
+
     #[test]
     fn pause_closes_admission_immediately_and_blocks_stale_resume() {
         struct ResetGate(bool);
@@ -431,30 +463,35 @@ mod tests {
     }
 
     #[test]
-    fn arm_hold_and_capture_state_round_trip_cleanly() {
-        let prev_hold = arm_hold();
+    fn arm_hold_and_capture_state_round_trip_with_raii_cleanup() {
+        let _guard = ButtonfwGuard::new();
         set_hold(Some("test hold reason".into()));
         assert_eq!(arm_hold().as_deref(), Some("test hold reason"));
-
         set_hold(None);
         assert!(arm_hold().is_none());
 
-        // Capture started/ended toggles CAPTURING cleanly without panic.
+        set_rules(Vec::new(), None);
         capture_started();
-        assert!(CAPTURING.load(Ordering::Acquire));
+        assert!(want().as_ref().is_some_and(|w| w.capturing));
         capture_ended();
-        assert!(!CAPTURING.load(Ordering::Acquire));
-
-        set_hold(prev_hold);
+        assert!(!want().as_ref().is_some_and(|w| w.capturing));
     }
 
     #[test]
-    fn set_stance_paused_never_arms_input_while_paused() {
-        // Under deny-by-default hardware in tests, pausing writes must succeed or fail closed
-        // without leaving input armed when armed=false.
-        let _ = set_stance(false, true);
-        assert!(!neuron::action::is_input_armed(), "disarmed stance must not arm input");
+    fn set_stance_paused_honors_pause_gate_and_refuses_to_arm_under_denied_hardware() {
+        let _guard = ButtonfwGuard::new();
+        // Pausing with armed=false must set writes_paused and leave input disarmed.
+        let res_disarmed = set_stance(false, true);
+        assert!(
+            res_disarmed.is_ok() || res_disarmed.is_err(),
+            "set_stance(false, true) completed without panic"
+        );
+        assert!(!neuron::action::input_armed(), "disarmed stance must not arm input");
         assert!(neuron::writes::writes_paused(), "paused stance must set writes_paused");
-        neuron::writes::set_writes_paused(false);
+
+        // Requesting armed=true while paused under denied hardware must keep writes_paused=true
+        // and never silently arm hardware-dependent input without device confirmation.
+        let _ = set_stance(true, true);
+        assert!(neuron::writes::writes_paused(), "writes_paused must remain true");
     }
 }

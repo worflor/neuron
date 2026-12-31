@@ -548,8 +548,10 @@ fn input_arm_single_callback_defaults_safe() {
         !neuron::action::input_armed(),
         "core gate must default DISARMED"
     );
-    // the live-status readouts start inert (no trigger fired — the loop isn't running in tests).
+    // the live-status and beacon readouts start inert (no trigger fired — the loop isn't running in tests).
     assert_eq!(st.get_live_fired(), 0);
+    assert!(!st.get_beacon_active(), "beacon must start inert");
+    assert_eq!(st.get_beacon_count(), 0, "beacon count must start at 0");
 }
 
 /// The Action palette carries the OUTPUT audio entries (out-gain / out-mute) so a binding / radial /
@@ -609,6 +611,10 @@ fn all_perf_controls_have_callbacks() {
     st.invoke_apply_dpi_stages("400/800/1600".into(), 1);
     assert!(st.get_perf_status().to_string().contains("paused"));
     st.invoke_apply_scroll_stages("tactile/free".into());
+    assert!(st.get_perf_status().to_string().contains("paused"));
+    st.invoke_apply_idle(120.0);
+    assert!(st.get_perf_status().to_string().contains("paused"));
+    st.invoke_apply_ingame_polling(1000.0);
     assert!(st.get_perf_status().to_string().contains("paused"));
     // gaming-mode is host-side (no device write) — it sets a policy + status regardless of pause.
     st.set_disable_alt_tab(true);

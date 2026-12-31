@@ -483,7 +483,7 @@ mod tests {
         let (quant, scales) = quantize(&resid, length, dim);
         let back = dequantize(&quant, &scales, length, dim);
 
-        // Quantization error is strictly bounded by the per-element pair scale / 127 (half-step = scale / 254).
+        // `scales[pair]` is already `max_abs / 127`, so the exact half-step quantization error bound is `scale * 0.5`.
         let pairs = dim / 2;
         for (idx, (&a, &b)) in resid.iter().zip(back.iter()).enumerate() {
             let pair = (idx % dim) / 2;

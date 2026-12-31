@@ -369,10 +369,19 @@ mod properties {
             prop_assert_eq!(parsed_full.length, t);
             prop_assert_eq!(parsed_full.blocks.len(), packet.blocks.len());
             prop_assert_eq!(&parsed_full.pairing, &packet.pairing);
+            let orig_decoded = decode(&packet);
+            let full_decoded = decode(&parsed_full);
+            prop_assert_eq!(orig_decoded.len(), full_decoded.len());
             for (orig, got) in packet.blocks.iter().zip(parsed_full.blocks.iter()) {
                 prop_assert_eq!(orig.mode, got.mode);
                 prop_assert_eq!(orig.start, got.start);
                 prop_assert_eq!(orig.length, got.length);
+                prop_assert_eq!(&orig.seed1, &got.seed1);
+                prop_assert_eq!(&orig.seed2, &got.seed2);
+                prop_assert_eq!(&orig.pair_rms, &got.pair_rms);
+            }
+            for (a, b) in orig_decoded.iter().zip(full_decoded.iter()) {
+                prop_assert!((a - b).abs() < 1e-4, "full wire decode drifted: {a} vs {b}");
             }
 
             let compact = to_wire_compact(&packet);
@@ -380,20 +389,48 @@ mod properties {
             let parsed_compact = from_wire_compact(&compact).expect("compact wire must parse");
             prop_assert_eq!(parsed_compact.dim, dim);
             prop_assert_eq!(parsed_compact.length, t);
+            prop_assert_eq!(parsed_compact.blocks.len(), packet.blocks.len());
             prop_assert_eq!(&parsed_compact.pairing, &packet.pairing);
+            for (orig, got) in packet.blocks.iter().zip(parsed_compact.blocks.iter()) {
+                prop_assert_eq!(orig.mode, got.mode);
+                prop_assert_eq!(orig.start, got.start);
+                prop_assert_eq!(orig.length, got.length);
+            }
             prop_assert_eq!(decode(&parsed_compact).len(), t * dim);
         }
 
         /// Arbitrary or mutated bytes fed to from_wire, from_wire_compact, and brain_io::load
         /// never panic, and any accepted decode satisfies exact structural invariants.
         #[test]
-        fn hostile_codec_bytes_never_panic_and_preserve_invariants(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
-            for pkt in [from_wire(&bytes), from_wire_compact(&bytes)].into_iter().flatten() {
-                prop_assert_eq!(decode(&pkt).len(), pkt.length * pkt.dim);
-            }
-            if let Some(brain) = brain_io::load(&bytes) {
-                prop_assert_eq!(brain.pairs * 2, brain.dim);
-                prop_assert!(brain.dream.len() <= brain.dream_capacity());
+        fn hostile_codec_bytes_never_panic_and_preserve_invariants(
+            (dim, t, w) in trajectory_strategy(),
+            flips in prop::collection::vec((any::<usize>(), 1u8..=255u8), 1..12),
+            trunc_ratio in prop::option::of(0usize..100usize),
+            raw_noise in prop::collection::vec(any::<u8>(), 0..128),
+        ) {
+            let packet = encode(&w, t, dim, None);
+            let mut brain = Brain::new(dim, 0.005);
+            brain.absorb(&packet, Some("fuzz"));
+            let valid_bufs = [to_wire(&packet), to_wire_compact(&packet), brain_io::save(&brain), raw_noise];
+            for base in valid_bufs {
+                let mut mutated = base;
+                if !mutated.is_empty() {
+                    for &(idx, mask) in &flips {
+                        let pos = idx % mutated.len();
+                        mutated[pos] ^= mask;
+                    }
+                    if let Some(pct) = trunc_ratio {
+                        let new_len = (mutated.len() * pct) / 100;
+                        mutated.truncate(new_len);
+                    }
+                }
+                for pkt in [from_wire(&mutated), from_wire_compact(&mutated)].into_iter().flatten() {
+                    prop_assert_eq!(decode(&pkt).len(), pkt.length * pkt.dim);
+                }
+                if let Some(b) = brain_io::load(&mutated) {
+                    prop_assert_eq!(b.pairs * 2, b.dim);
+                    prop_assert!(b.dream.len() <= b.dream_capacity());
+                }
             }
         }
 
@@ -484,8 +521,15 @@ mod properties {
             let pred = predict::predict_all(s1, s2, &all.k, &all.g, t - 2);
             let mut into = vec![Complex64::new(0.0, 0.0); (t - 2) * pairs];
             predict::predict_all_into(s1, s2, &all.k, &all.g, t - 2, &mut into);
-            for (a, b) in pred.iter().zip(into.iter()) {
-                prop_assert!((a - b).norm() < 1e-12 || (a.re.is_nan() && b.re.is_nan()));
+            for p in 0..pairs {
+                let scalar_pred = predict::predict_pair(s1[p], s2[p], all.k[p], all.g[p], t - 2);
+                for step in 0..(t - 2) {
+                    let a = pred[step * pairs + p];
+                    let b = into[step * pairs + p];
+                    let c = scalar_pred[step];
+                    prop_assert!((a - b).norm() < 1e-12 || (a.re.is_nan() && b.re.is_nan() && a.im.is_nan() && b.im.is_nan()));
+                    prop_assert!((a - c).norm() < 1e-10 || (a.re.is_nan() && c.re.is_nan() && a.im.is_nan() && c.im.is_nan()));
+                }
             }
         }
 
@@ -504,6 +548,13 @@ mod properties {
             let r4 = Complex64::from_polar(r4_mag, r4_ang);
             let (k1, g1) = (r1 + r2, r1 * r2);
             let (k2, g2) = (r3 + r4, r3 * r4);
+            let (k0, g0) = stability::blend_schur(k1, g1, k2, g2, 0.0).expect("t=0 blend");
+            prop_assert!((k0 - k1).norm() < 1e-9 && (g0 - g1).norm() < 1e-9, "t=0 must recover (k1,g1)");
+            let (k_end, g_end) = stability::blend_schur(k1, g1, k2, g2, 1.0).expect("t=1 blend");
+            prop_assert!((k_end - k2).norm() < 1e-9 && (g_end - g2).norm() < 1e-9, "t=1 must recover (k2,g2)");
+            let (k_id, g_id) = stability::blend_schur(k1, g1, k1, g1, blend_t).expect("identity blend");
+            prop_assert!((k_id - k1).norm() < 1e-9 && (g_id - g1).norm() < 1e-9, "self-blend must be identity");
+
             let (kb, gb) = stability::blend_schur(k1, g1, k2, g2, blend_t)
                 .expect("blend of strictly stable poles must succeed");
             let sr = stability::spectral_radius(kb, gb);

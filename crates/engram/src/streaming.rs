@@ -241,6 +241,7 @@ mod tests {
             assert_eq!(stream.buffered(), 0);
             assert!(stream.flush().is_none());
         }
+        assert!(StreamEncoder::new(4).flush().is_none(), "empty valid-dim encoder flushes None");
         let mut stream = StreamEncoder::new(2);
         stream.push(&[0.0, 1.0]);
         for invalid in [&[0.0][..], &[0.0, 1.0, 2.0], &[f32::NAN, 0.0]] {

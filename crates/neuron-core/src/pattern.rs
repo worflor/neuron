@@ -345,17 +345,19 @@ impl Params {
         self.0.is_empty()
     }
 
-    /// Read a continuous knob (or `default` if unset).
+    /// Read a continuous knob (or `default` if unset or non-finite).
     #[must_use]
     pub fn f32(&self, key: &str, default: f32) -> f32 {
-        self.0.get(key).copied().unwrap_or(default)
+        self.0.get(key).copied().filter(|v| v.is_finite()).unwrap_or(default)
     }
 
-    /// Read an enum-index knob (or `default` if unset), rounded to the nearest whole value.
+    /// Read an enum-index knob (or `default` if unset or non-finite), rounded to the nearest whole value.
     #[must_use]
     pub fn u8(&self, key: &str, default: u8) -> u8 {
         self.0
             .get(key)
+            .copied()
+            .filter(|v| v.is_finite())
             .map_or(default, |v| v.round().clamp(0.0, 255.0) as u8)
     }
 

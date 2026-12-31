@@ -355,7 +355,7 @@ mod tests {
         let decoded = decode(&packet);
         let dec_energy: f64 = decoded.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
 
-        // Energy should be within 50% (quantization loses some)
+        // Energy should be preserved within +/-10%
         let ratio = dec_energy / orig_energy;
         assert!(
             ratio > 0.90 && ratio < 1.10,

@@ -12,14 +12,17 @@
 //! 4. `import` hostile-input proptest (`import_synapse3` & `import_mapping_log` never panic).
 
 use neuron::{
-    action::Action,
+    action::{Action, MouseButtonKind},
     engine::{Engine, Rule, Trigger},
     import::{import_mapping_log, import_synapse3},
     lighting::Rgb,
     pattern::{
-        self, Field, LayerDef, LayerInstanceId, LightingSession, ProcessInputHub, SceneLayerSpec,
+        self, Field, LayerDef, LayerInstanceId, LightingSession, Params, ProcessInputHub,
+        SceneLayerSpec,
     },
+    registry::CanonicalPid,
 };
+use std::io::Write;
 use proptest::prelude::*;
 use std::time::{Duration, Instant};
 
@@ -72,6 +75,20 @@ fn universal_pattern_registry_contract() {
 
     for entry in entries {
         let key = entry.key;
+        let def = pattern::pattern_def(key)
+            .unwrap_or_else(|| panic!("registry key `{key}` missing from pattern_def()"));
+
+        // 0. Extreme / hostile Params contract (NaN, Inf, negative, 0.0, huge)
+        for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -100.0, 0.0, 1e6] {
+            let mut p = pattern::make_pattern(key).unwrap();
+            let mut params = Params::defaults_for(key);
+            for spec in (def.params)() {
+                params.set(spec.key, bad_val);
+            }
+            p.configure(&params);
+            let f = p.field(6, 22, 0.5);
+            assert_field_well_formed(key, &f, 6 * 22);
+        }
 
         // 1. Geometry contract
         for (rows, cols) in geometries {
@@ -229,7 +246,16 @@ proptest! {
             Rule::on_layer(layers[0], trigger.clone(), Action::Key { key: "a".into() }),
             Rule::on_layer(layers[1], trigger.clone(), Action::Key { key: "b".into() }),
             Rule::on_layer(plates[0], trigger.clone(), Action::Key { key: "c".into() }),
-            // GameLight rule attempting an effectful Run action must never resolve.
+            // PID-scoped rule must only fire for its matching CanonicalPid.
+            Rule::new(
+                Trigger::Input {
+                    page: 0x09,
+                    usage: 0x01,
+                    pid: Some(CanonicalPid::of(0x00A7)),
+                },
+                Action::Key { key: "z".into() },
+            ),
+            // GameLight rules attempting forbidden input/script/run actions must NEVER resolve.
             Rule::new(
                 Trigger::GameLight {
                     app: "testgame".into(),
@@ -237,6 +263,31 @@ proptest! {
                 },
                 Action::Run {
                     cmd: "calc.exe".into(),
+                },
+            ),
+            Rule::new(
+                Trigger::GameLight {
+                    app: "testgame".into(),
+                    effect: "flash".into(),
+                },
+                Action::Key { key: "x".into() },
+            ),
+            Rule::new(
+                Trigger::GameLight {
+                    app: "testgame".into(),
+                    effect: "flash".into(),
+                },
+                Action::MouseButton { button: MouseButtonKind::Left },
+            ),
+            // GameLight rule with a feedback-only action (OutputMute) IS permitted.
+            Rule::new(
+                Trigger::GameLight {
+                    app: "testgame".into(),
+                    effect: "flash".into(),
+                },
+                Action::OutputMute {
+                    device: None,
+                    mode: "toggle".into(),
                 },
             ),
         ];
@@ -268,14 +319,26 @@ proptest! {
                 );
             }
 
-            // Invariant 3: GameLight never resolves to Run/input/script
+            // Invariant 3: GameLight resolves ONLY feedback actions, never input/script/run,
+            // and never activates layers (fair-play barrier).
             let gl = Trigger::GameLight {
                 app: "testgame".into(),
                 effect: "flash".into(),
             };
+            let gl_resolved = engine.resolve(&gl);
+            prop_assert_eq!(gl_resolved.len(), 1, "only feedback Action::OutputMute may resolve for GameLight");
+            prop_assert!(matches!(gl_resolved[0].action, Action::OutputMute { .. }), "expected OutputMute");
+            prop_assert!(engine.layers_activated_by(&gl).is_empty(), "GameLight must never activate layers");
+
+            // Invariant 3b: Unmatched PID trigger must not fire the 0x00A7 PID-scoped rule.
+            let other_pid_trigger = Trigger::Input {
+                page: 0x09,
+                usage: 0x01,
+                pid: Some(CanonicalPid::of(0x0099)),
+            };
             prop_assert!(
-                engine.resolve(&gl).is_empty(),
-                "GameLight trigger must never resolve to Action::Run"
+                !engine.resolve(&other_pid_trigger).iter().any(|r| matches!(&r.action, Action::Key { key } if key == "z")),
+                "PID-scoped rule for 0x00A7 must not match 0x0099"
             );
         }
 
@@ -284,14 +347,37 @@ proptest! {
         prop_assert_eq!(rebuilt.resolve(&trigger).len(), Engine::from_rules(rules).resolve(&trigger).len());
     }
 
-    /// Hostile arbitrary byte/string fuzzing of `import_synapse3` and `import_mapping_log`
-    /// never panics (even on malformed ZIP central directories, odd UTF-16, or corrupt XML).
+    /// Hostile ZIP/XML/UTF-16 fuzzing of `import_synapse3` and `import_mapping_log`:
+    /// constructs real ZIP archives containing malformed/truncated/odd-length-UTF-16 XML
+    /// under Synapse3 member names so the parser actually enters inflation and XML decoding.
     #[test]
     fn import_parsers_never_panic_on_hostile_inputs(
-        zip_bytes in prop::collection::vec(any::<u8>(), 0..512),
+        raw_bytes in prop::collection::vec(any::<u8>(), 0..256),
+        xml_payload in prop::collection::vec(any::<u8>(), 0..256),
+        member_name in prop_oneof![
+            Just("Profile.xml"),
+            Just("Settings.xml"),
+            Just("Devices/Mouse.xml"),
+            Just("Nested/Chroma.xml"),
+        ],
         log_text in ".*",
     ) {
-        let _ = import_synapse3(&zip_bytes);
+        // 1. Raw arbitrary bytes
+        let _ = import_synapse3(&raw_bytes);
+        // 2. Valid ZIP container wrapping hostile/corrupt/odd-UTF-16 XML payload
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            if zw.start_file(member_name, opts).is_ok() {
+                let _ = zw.write_all(&xml_payload);
+            }
+            let _ = zw.finish();
+        }
+        let archive_bytes = cursor.into_inner();
+        let _ = import_synapse3(&archive_bytes);
+        // 3. Mapping log text parser
         let _ = import_mapping_log(&log_text);
     }
 }

@@ -104,7 +104,7 @@ jobs:
             -e '^LICENSES?/' \
             -e '^LICENSE\.md$' \
             -e '^\.github/(ISSUE_TEMPLATE|CODEOWNERS|labels\.yml|social-preview\.png|LABELS\.md|pull_request_template\.md|dependabot\.yml|sync-labels\.sh)' \
-            -e '^\.github/workflows/(release|sync-labels)\.yml$' \
+            -e '^\.github/workflows/(release|sync-labels|nightly)\.yml$' \
             -e '^_shots/' \
             || true)"
 
@@ -183,15 +183,15 @@ jobs:
 
       # Run clippy on the cheap 1x linux runner on quick PRs too (full mode already runs it).
       - name: clippy
-        if: inputs.depth != 'full'
+        if: github.event_name != 'workflow_dispatch' || inputs.depth != 'full'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # Prebuilt supply-chain tools so `validate.ps1 -Mode lint` enforces deny.toml & RustSec
-      # instead of silently skipping them.
-      - name: Install cargo-deny and cargo-audit
-        uses: taiki-e/install-action@v2
+      # Prebuilt cargo-deny so `validate.ps1 -Mode lint` enforces deny.toml (licenses, bans,
+      # vulnerability advisories). Stricter `cargo audit --deny warnings` runs in nightly.yml.
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2
         with:
-          tool: cargo-deny, cargo-audit
+          tool: cargo-deny
 
       # After the suite so a formatting advisory never masks a test failure.
       - name: lint

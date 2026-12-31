@@ -902,34 +902,44 @@ mod tests {
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(32))]
 
-            /// Any valid UTF-8 message split into arbitrary RFC 6455 fragments and written
-            /// in arbitrary TCP chunk sizes reassembles into the exact original text.
+            /// Any valid UTF-8 message (including 2-, 3-, and 4-byte codepoints split mid-character
+            /// across RFC 6455 fragments and TCP chunks, with optional interleaved Ping frames)
+            /// reassembles into the exact original text.
             #[test]
             fn fragmented_and_chopped_text_frames_reassemble_exactly(
-                msg in "[a-zA-Z0-9_{}:, ]{1,256}",
+                msg in "[a-zA-Z0-9_{}:, é中🚀]{1,96}",
                 frag_count in 1usize..=6,
-                chunk_size in 1usize..=17,
+                chunk_size in 1usize..=13,
+                interleave_ping in any::<bool>(),
             ) {
                 let (mut ws, mut srv) = ws_pair();
                 let bytes = msg.as_bytes();
                 let mut wire = Vec::new();
                 let step = (bytes.len() / frag_count).max(1);
-                let mut chunks: Vec<&[u8]> = bytes.chunks(step).collect();
-                if chunks.is_empty() {
-                    chunks.push(&[]);
-                }
+                let chunks: Vec<&[u8]> = bytes.chunks(step).collect();
                 for (i, part) in chunks.iter().enumerate() {
                     let fin = i + 1 == chunks.len();
                     let opcode = if i == 0 { 0x1 } else { 0x0 };
                     wire.extend_from_slice(&server_frame(fin, opcode, part));
+                    if interleave_ping && !fin {
+                        wire.extend_from_slice(&server_frame(true, 0x9, b"hb"));
+                    }
                 }
                 let writer = std::thread::spawn(move || {
                     for piece in wire.chunks(chunk_size) {
                         let _ = srv.write_all(piece);
                     }
                     let _ = srv.shutdown(Shutdown::Write);
+                    // Keep the peer socket open and drain echoed Pong frames until client drops.
+                    let mut drain = [0u8; 64];
+                    while let Ok(n) = std::io::Read::read(&mut srv, &mut drain) {
+                        if n == 0 {
+                            break;
+                        }
+                    }
                 });
                 let got = ws.poll(IDLE);
+                drop(ws);
                 let _ = writer.join();
                 match got {
                     Ok(WsIn::Text(t)) => prop_assert_eq!(t, msg),
@@ -937,13 +947,22 @@ mod tests {
                 }
             }
 
-            /// Arbitrary hostile bytes followed by EOF never panic WsStream::poll.
+            /// Valid-header-corrupted-payload frames (RSV=0, MASK=0, valid/invalid opcodes,
+            /// truncated 126/127 extended lengths, invalid UTF-8) never panic WsStream::poll.
             #[test]
-            fn hostile_ws_bytes_never_panic(raw in prop::collection::vec(any::<u8>(), 0..256)) {
+            fn hostile_ws_bytes_never_panic(
+                fin in any::<bool>(),
+                opcode in prop_oneof![Just(0x0u8), Just(0x1), Just(0x2), Just(0x8), Just(0x9), Just(0xA), Just(0x3)],
+                len_byte in prop_oneof![0u8..=125, Just(126), Just(127)],
+                tail in prop::collection::vec(any::<u8>(), 0..96),
+            ) {
+                let mut raw = Vec::with_capacity(2 + tail.len());
+                raw.push((if fin { 0x80 } else { 0x00 }) | (opcode & 0x0F));
+                raw.push(len_byte);
+                raw.extend_from_slice(&tail);
                 let (mut ws, mut srv) = ws_pair();
                 let _ = srv.write_all(&raw);
                 let _ = srv.shutdown(Shutdown::Write);
-                // Drain at most 8 frames/errors to ensure bounded termination without panic.
                 for _ in 0..8 {
                     match ws.poll(Duration::from_millis(50)) {
                         Ok(WsIn::Closed | WsIn::Idle) | Err(_) => break,
