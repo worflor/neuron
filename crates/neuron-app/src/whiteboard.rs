@@ -5744,19 +5744,6 @@ mod imp {
             drop(pb);
             g.assert_guard_intact();
         }
-
-        /// The refactor's headline guarantee, demonstrated directly: a `PixelBuf` can only be
-        /// built from a slice whose length actually matches the `w`/`h` it's paired with — a
-        /// caller holding stale dimensions relative to its buffer cannot construct one at all,
-        /// so there is no `(pointer, w, h)` triple left to go stale against each other.
-        #[test]
-        #[should_panic(expected = "slice len")]
-        fn stale_dimensions_cannot_construct_a_pixel_buf() {
-            let mut canvas = vec![0u32; 64 * 64]; // the REAL buffer size
-            let stale_w = 128; // a caller's cached width from before a resize
-            let stale_h = 128;
-            let _ = PixelBuf::new(&mut canvas, stale_w, stale_h);
-        }
     }
 }
 

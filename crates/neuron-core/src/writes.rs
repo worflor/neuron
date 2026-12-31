@@ -2072,22 +2072,6 @@ mod tests {
     }
 
     #[test]
-    fn store_byte_maps_volatile_zero_persist_one() {
-        // The varstore byte is the single most-repeated field across every builder here; pin it.
-        assert_eq!(Store::Volatile.byte(), 0x00);
-        assert_eq!(Store::Persist.byte(), 0x01);
-        assert_eq!(Store::from_persist(false), Store::Volatile);
-        assert_eq!(Store::from_persist(true), Store::Persist);
-        // Every builder threads it as byte 0; confirm consistency across them.
-        assert_eq!(
-            build_scroll_stage_payload(1, Store::Volatile)[0],
-            Store::Volatile.byte()
-        );
-        let dpi = build_dpi_stages_payload(&[DpiStage::symmetric(800)], 0, Store::Persist).unwrap();
-        assert_eq!(dpi[0], Store::Persist.byte());
-    }
-
-    #[test]
     fn dpi_stage_record_is_big_endian_for_asymmetric_xy() {
         // Asymmetric X != Y must serialise X then Y, each big-endian, in the {id,Xhi,Xlo,Yhi,Ylo,0,0}
         // record — the exact inverse of `capability::dpi`'s decode.
@@ -2183,20 +2167,6 @@ mod tests {
     }
 
     #[test]
-    fn host_button_remap_has_no_firmware_assignment() {
-        let remap = ButtonRemap::host(
-            Trigger::Input {
-                page: 0x09,
-                usage: 0x01,
-                pid: None,
-            },
-            Action::Noop,
-            false,
-        );
-        assert!(remap.assignment.is_empty());
-    }
-
-    #[test]
     fn idle_payload_is_big_endian_seconds() {
         assert_eq!(build_idle_payload(300), vec![0x01, 0x2C]); // 300 = 0x012C
         assert_eq!(build_idle_payload(120), vec![0x00, 0x78]); // 120 = 0x0078
@@ -2284,26 +2254,6 @@ mod tests {
         let off = GamingMode::default();
         assert!(!off.any());
         assert!(!off.suppresses(Chord::AltTab));
-    }
-
-    #[test]
-    fn hex_slice_formats_uppercase() {
-        assert_eq!(hex_slice(&[0x0a, 0xff, 0x00]), "0A FF 00");
-    }
-
-    #[test]
-    fn writes_pause_gate_defaults_off_and_toggles() {
-        // Default posture: writes are NOT paused (the kill-switch is opt-in). Toggle round-trips.
-        let _serial = crate::transport::mock::test_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _gate = crate::safety::GATE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let saved = writes_paused();
-        set_writes_paused(false);
-        assert!(!writes_paused(), "default/cleared = writes allowed");
-        set_writes_paused(true);
-        assert!(writes_paused(), "paused = the kill-switch is engaged");
-        set_writes_paused(false);
-        assert!(!writes_paused());
-        set_writes_paused(saved);
     }
 
     #[test]

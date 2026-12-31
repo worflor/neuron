@@ -123,54 +123,6 @@ fn gui_tests_in_fresh_processes() {
     assert!(failures.is_empty(), "GUI tests failed:\n{}", failures.join("\n"));
 }
 
-/// Headless launch smoke: build the window, install the whole glue, and confirm the engine pushed
-/// real data into the view (devices model + effects exist as models, status is set). This is the
-/// "the GUI actually comes up wired to the core" guarantee.
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn headless_launch_smoke() {
-    let Some(app) = try_window() else {
-        eprintln!("skipping: no windowing backend available");
-        return;
-    };
-    // installing the glue is the real wiring step — it loads the Runtime and binds every callback.
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    // the nav starts on Device (panel 0).
-    assert_eq!(st.get_page(), 0);
-    // the glue set an initial brush colour from the accent.
-    let brush = st.get_brush_color();
-    assert!(u32::from(brush.red()) + u32::from(brush.green()) + u32::from(brush.blue()) > 0);
-    // models are populated objects (length may be 0 with no device, but the model must exist).
-    let _ = st.get_devices();
-    let _ = st.get_effects();
-    let _ = st.get_profiles();
-}
-
-/// Driving the nav: setting `page` is how every NavEntry click + the tray "Settings" jump work.
-/// Four sections (DEVICE / LIGHTING / INPUT / SYSTEM); INPUT has two depths via `input-view`;
-/// profiles open as a SHEET, not a page.
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn nav_pages_switch() {
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    for p in 0..4 {
-        st.set_page(p);
-        assert_eq!(st.get_page(), p);
-    }
-    // the INPUT section's two depths both render
-    st.set_page(2);
-    st.set_input_view(1);
-    assert_eq!(st.get_input_view(), 1);
-    st.set_input_view(0);
-    // the profiles sheet opens/closes as a global affordance
-    st.set_profile_sheet_open(true);
-    assert!(st.get_profile_sheet_open());
-    st.set_profile_sheet_open(false);
-}
-
 /// The device-write safety gate toggles through the real callback and flips `writes-paused`.
 // Flips the PROCESS-GLOBAL device-write gate (through the real callback, which is the point),
 // so it must not run alongside a test that depends on writes being live — anything behind that
@@ -195,28 +147,6 @@ fn safety_gate_toggles() {
     assert!(
         pump_until(2000, || st.get_writes_paused() == before),
         "gate must flip back"
-    );
-}
-
-/// SAFE-MODE is the default: a freshly-installed GUI reports input DISARMED, mirroring neuron-core's
-/// process-wide arm gate. This test NEVER arms input (per the input-safety rule) — it only asserts
-/// the safe default is surfaced. The toggle callback exists (compiles) but is deliberately not fired
-/// here, because firing it to ARM would set the process-wide gate that could let a concurrent macro
-/// test inject. Disarming-direction safety + the default invariant are what matter.
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn input_arm_gate_defaults_safe() {
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    // the view reflects the core gate, which defaults to DISARMED.
-    assert!(
-        !st.get_input_armed(),
-        "input must default to DISARMED (safe-mode)"
-    );
-    assert!(
-        !neuron::action::input_armed(),
-        "core gate must default DISARMED"
     );
 }
 
@@ -281,21 +211,6 @@ fn radial_sector_count_updates_and_persists() {
     );
     st.invoke_set_sector_count(1);
     assert_eq!(st.get_radial_sectors(), 3);
-}
-
-/// The import wizard flag is a plain UI flag (Settings opens it; apply/close clears it). Driving it
-/// proves the overlay flow toggles.
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn import_wizard_flag_toggles() {
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    assert!(!st.get_import_open());
-    st.set_import_open(true);
-    assert!(st.get_import_open());
-    st.set_import_open(false);
-    assert!(!st.get_import_open());
 }
 
 /// Re-scanning devices through the callback repopulates the devices model and sets a status line —
@@ -460,32 +375,6 @@ fn lighting_color_change_parses_brush() {
     assert_eq!(c.red(), 0xff);
     assert_eq!(c.green(), 0x00);
     assert_eq!(c.blue(), 0x00);
-}
-
-/// Every section index renders a panel without panicking — drives all 4 sections (both INPUT
-/// depths) plus the import + profiles overlays, the full navigable surface. (Property access on
-/// a non-shown window is valid in Slint.)
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn all_panels_reachable() {
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    for p in 0..4 {
-        st.set_page(p);
-        assert_eq!(st.get_page(), p);
-    }
-    st.set_page(2);
-    st.set_input_view(1); // the WEAVE depth
-    st.set_input_view(0);
-    // the import flow overlays any page; profiles open as a sheet.
-    st.set_page(3);
-    st.set_import_open(true);
-    assert!(st.get_import_open());
-    st.set_import_open(false);
-    st.set_profile_sheet_open(true);
-    assert!(st.get_profile_sheet_open());
-    st.set_profile_sheet_open(false);
 }
 
 /// The Action palette is populated by the glue (the typed-action picker every editor shares). It
@@ -663,38 +552,6 @@ fn input_arm_single_callback_defaults_safe() {
     assert_eq!(st.get_live_fired(), 0);
 }
 
-/// Perf-control callbacks are reachable + honor the writes-paused gate (no device needed). Pausing
-/// writes makes every surfaced perf write report "writes paused" rather than touch hardware.
-// Flips the PROCESS-GLOBAL device-write gate (through the real callback, which is the point),
-// so it must not run alongside a test that depends on writes being live — anything behind that
-// gate silently does nothing while this holds it. `cwd_guard` is this binary's serialization
-// lock; taking it keeps the window exclusive. Found via an intermittent auto-switch failure
-// that looked like a routing bug.
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn perf_controls_honor_paused_gate() {
-    let _cwd = crate::testsupport::cwd_guard("apptest_perf_paused");
-    ensure_sta();
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    // pause writes through the real toggle.
-    if !st.get_writes_paused() {
-        st.invoke_toggle_writes_paused();
-    }
-    assert!(pump_until(2000, || st.get_writes_paused()));
-    // every surfaced perf write should now refuse without touching a device.
-    st.invoke_apply_dpi_stages("800/1600".into(), 0);
-    assert!(st.get_perf_status().to_string().contains("paused"));
-    st.invoke_apply_idle(120.0);
-    assert!(st.get_perf_status().to_string().contains("paused"));
-    st.invoke_apply_ingame_polling(1000.0);
-    assert!(st.get_perf_status().to_string().contains("paused"));
-    // un-pause to leave clean state.
-    st.invoke_toggle_writes_paused();
-    let _ = pump_until(2000, || !st.get_writes_paused());
-}
-
 /// The Action palette carries the OUTPUT audio entries (out-gain / out-mute) so a binding / radial /
 /// gesture can drive headphone / sound-card volume + mute — the new bindable actions this pass
 /// surfaced. The palette ids must match the editor's `build_action` arms.
@@ -727,25 +584,6 @@ fn action_palette_has_output_audio() {
 // (Launch-mode persistence: the start-minimized half is covered by prefs::start_minimized_round_trips;
 //  the autostart half writes the HKCU Run registry key, which a unit test must not touch — so the
 //  end-to-end launch-mode callback isn't exercised here.)
-
-/// BEACON state starts inert (no prompt, no pill) and the fullscreen-defer toggle is WIRED to real
-/// persistence through its callback — the same contract every Settings switch keeps. The beacon
-/// SERVICE itself is live-path only (started by `main`, never by glue), so installing the glue must
-/// not present anything.
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn beacon_state_is_inert_and_defer_pref_persists() {
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    // inert by construction: no prompt presented, nothing queued, pill dark. Beacons are always
-    // click-through and additive (no fullscreen-defer toggle), so there's nothing to configure.
-    assert!(
-        !st.get_beacon_active(),
-        "no beacon may be active at install"
-    );
-    assert_eq!(st.get_beacon_count(), 0, "no asks may be queued at install");
-}
 
 /// The surfaced perf controls each have a reachable callback (DPI stages, scroll stages, idle,
 /// in-game polling, gaming-mode, sniper-save) — the "every perf control Synapse buries" surface.

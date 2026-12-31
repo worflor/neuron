@@ -488,7 +488,7 @@ fn invoke_store_stress_e2e() {
 /// rid nobody is waiting on) as "surface to the macro log", and surfaces the FULL traceback (not just
 /// its first banner line). So an async-invoked child's crash now reaches the log like any other fire.
 #[test]
-fn bug_invoke_wait_false_child_output_is_dropped() {
+fn invoke_wait_false_preserves_child_output() {
     let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let pid = std::process::id();
     let tmp = std::env::temp_dir().join(format!("neuron_invbug_{pid}"));

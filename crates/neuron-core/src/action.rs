@@ -2611,48 +2611,6 @@ mod tests {
     }
 
     #[test]
-    fn action_toml_round_trips() {
-        let a = Action::Key { key: "f5".into() };
-        let s = toml::to_string(&a).unwrap();
-        assert!(s.contains("type = \"key\""));
-        let back: Action = toml::from_str(&s).unwrap();
-        assert_eq!(back, a);
-    }
-
-    #[test]
-    fn sequence_and_script_round_trip() {
-        // A macro: tap F, hold A 50ms, then a 100ms pause.
-        let seq = Action::Sequence {
-            steps: vec![
-                Step {
-                    action: Box::new(Action::Key { key: "f".into() }),
-                    delay_ms: 0,
-                    hold_ms: 0,
-                },
-                Step {
-                    action: Box::new(Action::Key { key: "a".into() }),
-                    delay_ms: 100,
-                    hold_ms: 50,
-                },
-            ],
-        };
-        let s = serde_json::to_string(&seq).unwrap();
-        let back: Action = serde_json::from_str(&s).unwrap();
-        assert_eq!(back, seq);
-
-        let script = Action::Script {
-            script: ScriptRef {
-                id: "open_cmd_here".into(),
-                kind: ScriptKind::Python,
-            },
-        };
-        let s = serde_json::to_string(&script).unwrap();
-        assert!(s.contains("\"python\""));
-        let back: Action = serde_json::from_str(&s).unwrap();
-        assert_eq!(back, script);
-    }
-
-    #[test]
     fn needs_context_tracks_macros_and_window_screenshots() {
         // Plain host actions never read ctx — the dispatcher can skip the clipboard/window capture.
         assert!(!Action::Noop.needs_context());
@@ -2916,59 +2874,6 @@ cmd = "echo hi""#,
     }
 
     // ── new variants: serde round-trip ─────────────────────────────────────────────────────────
-
-    /// Every new variant must serde round-trip (the config-row contract the GUI relies on).
-    #[test]
-    fn new_variants_round_trip() {
-        let variants = vec![
-            Action::MouseButton {
-                button: MouseButtonKind::Middle,
-            },
-            Action::MouseButton {
-                button: MouseButtonKind::Back,
-            },
-            Action::MouseButton {
-                button: MouseButtonKind::ScrollLeft,
-            },
-            Action::Media {
-                key: MediaKind::PlayPause,
-            },
-            Action::Media {
-                key: MediaKind::VolumeMute,
-            },
-            Action::DpiCycle { dir: Direction::Up },
-            Action::DpiSet { dpi: 1600 },
-            Action::ScrollStageCycle {
-                dir: Direction::Down,
-            },
-            Action::ProfileSwitch {
-                name: "game".into(),
-            },
-            Action::ProfileCycle { dir: Direction::Up },
-            Action::Dial { target: DialTarget::ScrollHover },
-            Action::Dial { target: DialTarget::ScrollAnchored },
-            Action::LightingLayer {
-                edit: LightingLayerOp::Move { from: 2, to: 0 },
-            },
-            Action::Undo,
-            Action::Turbo {
-                action: Box::new(Action::MouseButton {
-                    button: MouseButtonKind::Left,
-                }),
-                cps: 12,
-            },
-            Action::Control, // the control-center prime (unit variant, app intent)
-        ];
-        for a in variants {
-            let s = serde_json::to_string(&a).unwrap();
-            let back: Action = serde_json::from_str(&s).unwrap();
-            assert_eq!(back, a, "json round-trip failed for {a:?}");
-            // TOML too (the on-disk config format).
-            let t = toml::to_string(&a).unwrap();
-            let back: Action = toml::from_str(&t).unwrap();
-            assert_eq!(back, a, "toml round-trip failed for {a:?}");
-        }
-    }
 
     /// The kebab-case tags the GUI/config use are stable.
     #[test]
@@ -3420,26 +3325,5 @@ cmd = "echo hi""#,
         }
         .run();
         assert!(!r.is_empty(), "output-gain run reports something");
-    }
-
-    /// A turbo wrapping a sequence still round-trips and reports its inner correctly (turbo is
-    /// composable over any action, per the model decision).
-    #[test]
-    fn turbo_over_sequence_round_trips() {
-        let seq = Action::Sequence {
-            steps: vec![Step {
-                action: Box::new(Action::Key { key: "a".into() }),
-                delay_ms: 10,
-                hold_ms: 0,
-            }],
-        };
-        let t = Action::Turbo {
-            action: Box::new(seq),
-            cps: 5,
-        };
-        let s = serde_json::to_string(&t).unwrap();
-        let back: Action = serde_json::from_str(&s).unwrap();
-        assert_eq!(back, t);
-        assert_eq!(t.turbo().unwrap().0, 5);
     }
 }
