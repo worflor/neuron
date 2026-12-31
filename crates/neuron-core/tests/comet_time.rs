@@ -11,7 +11,7 @@ use neuron::lighting::Rgb;
 use neuron::pattern::{
     compose_comet_cell, decay_trail_field, default_control_to_matrix, Cell, Comet, ControlId,
     EmitContext, FrameContext, KeyId, LayerDef, LayerGeometry, LayerInstanceId, LightingSession,
-    MatrixInputSnapshot, MatrixPress, Params, Pattern, ProcessInputHub, ReconcileStep,
+    MatrixInputSnapshot, Params, Pattern, ProcessInputHub, ReconcileStep,
     SceneLayerSpec, StepClock, LOGICAL_TICK_DT,
 };
 use neuron::spectrum::{self, Spectrum};
@@ -53,14 +53,21 @@ fn spectrum_at_time_precision_invariance() {
     let col = spec.at_time(t_huge, 0.5);
     assert_ne!(col, Rgb::BLACK);
 
-    // Verify Flow motion evaluates smoothly in f64 space
+    // Verify Flow motion evaluates smoothly in f64 space even at large uptime (no f32 phase collapse).
     let mut flow_spec = Spectrum::gradient(vec![Rgb::new(0xFF, 0, 0), Rgb::new(0, 0, 0xFF)]);
     flow_spec.seq[0].palette.motion = neuron::spectrum::Motion::Flow { speed: 1.0, chaos: 0.5 };
 
-    let c1 = flow_spec.at_time(Duration::from_secs(10_000), 0.3);
-    let c2 = flow_spec.at_time(Duration::from_secs(10_000) + Duration::from_millis(16), 0.3);
+    let base = Duration::from_secs(10_000);
+    let c1 = flow_spec.at_time(base, 0.3);
+    let c2 = flow_spec.at_time(base + Duration::from_millis(16), 0.3);
+    let c_later = flow_spec.at_time(base + Duration::from_secs(2), 0.3);
     assert_ne!(c1, Rgb::BLACK);
-    assert_ne!(c2, Rgb::BLACK);
+    // 16ms delta must be continuous (small channel jump), while 2s delta must still advance.
+    let step_delta = (c1.r as i16 - c2.r as i16).abs()
+        .max((c1.g as i16 - c2.g as i16).abs())
+        .max((c1.b as i16 - c2.b as i16).abs());
+    assert!(step_delta <= 40, "16ms step at t=10_000s should be smooth, got delta={step_delta} ({c1:?} -> {c2:?})");
+    assert_ne!(c1, c_later, "flow motion must not freeze at t=10_000s");
 }
 
 #[test]
@@ -158,25 +165,6 @@ fn matrix_input_snapshot_preserves_control_identity() {
     assert_eq!(snapshot.pressed.len(), 2);
     assert_eq!(snapshot.pressed[0].control, enter);
     assert_eq!(snapshot.pressed[1].control, backspace);
-}
-
-#[test]
-fn wildlife_rhythm_preserves_sub_200ms_timing() {
-    let press1 = MatrixPress {
-        control: ControlId::Key(KeyId(0x41)),
-        row: 3,
-        col: 5,
-        at: Duration::from_millis(100),
-    };
-    let press2 = MatrixPress {
-        control: ControlId::Key(KeyId(0x42)),
-        row: 3,
-        col: 6,
-        at: Duration::from_millis(250), // 150 ms apart (< 200 ms)
-    };
-
-    let delta_s = (press2.at - press1.at).as_secs_f64();
-    assert!(delta_s < 0.20, "rhythm interval preserved: {delta_s}s < 0.20s");
 }
 
 #[test]
@@ -430,9 +418,20 @@ fn session_layer_paused_vs_occluded_advancement() {
 
     let hub = ProcessInputHub::new();
     let _ = session.advance_tick(&hub, Instant::now());
-    // Layer was disabled, cached field is empty
+    // A disabled layer preserves its buffer shape but emits zero intensity (never advances/paints).
     let snap = session.latest_sim_snapshot().unwrap();
     assert_eq!(snap.layer_fields[0].1.len(), 6 * 22);
+    match snap.layer_fields[0].1.as_ref() {
+        neuron::pattern::Field::Scalar(cells) => {
+            assert!(cells.iter().all(|c| c.intensity == 0.0), "disabled layer must emit zero intensity");
+        }
+        neuron::pattern::Field::Color(cells) => {
+            assert!(cells.iter().all(|c| *c == Rgb::BLACK), "disabled layer must emit black");
+        }
+        neuron::pattern::Field::Emissive(cells) => {
+            assert!(cells.iter().all(|c| *c == [0.0; 3]), "disabled layer must emit zero emissive");
+        }
+    }
 }
 
 #[test]
@@ -527,26 +526,40 @@ fn resolved_frame_identifies_presentation_elapsed() {
 
 #[test]
 fn comet_classic_baseline_byte_identical() {
-    let mut comet = Comet::default();
     let geom = LayerGeometry {
         bounds: neuron::pattern::Bounds::board(6, 22),
         region: Vec::new(),
         board_dims: (6, 22),
     };
     let input = MatrixInputSnapshot::empty();
-    let ctx = FrameContext {
-        session_epoch: 0,
-        tick: 1,
-        elapsed: Duration::from_millis(16),
-        dt: LOGICAL_TICK_DT,
-        discontinuity: false,
-        input: &input,
+    let run = || {
+        let mut comet = Comet::default();
+        for tick in 1..=10u64 {
+            let ctx = FrameContext {
+                session_epoch: 0,
+                tick,
+                elapsed: Duration::from_millis(16 * tick),
+                dt: LOGICAL_TICK_DT,
+                discontinuity: false,
+                input: &input,
+            };
+            comet.advance(&ctx, &geom);
+        }
+        comet.emit(&EmitContext { elapsed: Duration::from_millis(160) }, &geom)
     };
-    comet.advance(&ctx, &geom);
-
-    let emit_ctx = EmitContext { elapsed: ctx.elapsed };
-    let field = comet.emit(&emit_ctx, &geom);
-    assert_eq!(field.len(), 6 * 22);
+    let a = run();
+    let b = run();
+    assert_eq!(a.len(), 6 * 22);
+    match (&a, &b) {
+        (neuron::pattern::Field::Scalar(sa), neuron::pattern::Field::Scalar(sb)) => {
+            assert!(sa.iter().all(|c| c.intensity.is_finite() && (0.0..=1.0).contains(&c.intensity)));
+            for (i, (ca, cb)) in sa.iter().zip(sb.iter()).enumerate() {
+                assert_eq!(ca.intensity.to_bits(), cb.intensity.to_bits(), "cell {i} intensity diverged");
+                assert_eq!(ca.u.to_bits(), cb.u.to_bits(), "cell {i} position diverged");
+            }
+        }
+        _ => panic!("expected Scalar fields from Comet"),
+    }
 }
 
 #[test]

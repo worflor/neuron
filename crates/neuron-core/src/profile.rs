@@ -2563,8 +2563,8 @@ persist = false
         assert!(r.gaming_mode.disable_alt_f4);
         assert!(r.gaming_mode.suppresses(writes::Chord::AltTab));
         assert!(!r.gaming_mode.suppresses(writes::Chord::Win));
-        // Nothing was applied (no device), but the report is coherent.
-        assert!(r.applied.is_empty() || !r.applied.is_empty()); // device-presence agnostic
+        // A profile with only host-side gaming-mode flags emits no hardware writes.
+        assert!(r.applied.is_empty(), "gaming-mode-only profile should emit no hardware writes");
         assert!(r.summary().contains("gaming-mode"));
     }
 

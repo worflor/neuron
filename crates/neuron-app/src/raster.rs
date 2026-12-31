@@ -315,7 +315,8 @@ mod tests {
         // This IS the "stale dimensions unrepresentable" property: a slice can only become a
         // RasterBuf paired with the w/h that actually describe its length.
         let mut good = vec![0u32; 6];
-        let _ = PixelBuf::new(&mut good, 3, 2); // fine, must not panic
+        let buf = PixelBuf::new(&mut good, 3, 2);
+        assert_eq!((buf.w, buf.h), (3, 2));
     }
 
     #[test]

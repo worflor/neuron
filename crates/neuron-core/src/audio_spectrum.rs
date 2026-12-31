@@ -1338,9 +1338,9 @@ mod tests {
                 let mut st = Loudness::new();
                 let sig = analyze(&ring, rate, dt, &mut st); // must not panic
                 for lvl in sig.levels {
-                    prop_assert!(lvl.is_nan() || (0.0..=1.0).contains(&lvl), "level out of bounds: {lvl}");
+                    prop_assert!(lvl.is_finite() && (0.0..=1.0).contains(&lvl), "level out of bounds or non-finite: {lvl}");
                 }
-                prop_assert!(sig.tone.is_nan() || (0.0..=1.0).contains(&sig.tone), "tone out of bounds: {}", sig.tone);
+                prop_assert!(sig.tone.is_finite() && (0.0..=1.0).contains(&sig.tone), "tone out of bounds or non-finite: {}", sig.tone);
             }
         }
     }

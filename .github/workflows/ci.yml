@@ -181,7 +181,19 @@ jobs:
         shell: pwsh
         run: ./validate.ps1 -Mode ${{ inputs.depth == 'full' && 'full' || 'quick' }}
 
-      # After the suite so a formatting advisory never masks a test failure. Cannot fail the job.
+      # Run clippy on the cheap 1x linux runner on quick PRs too (full mode already runs it).
+      - name: clippy
+        if: inputs.depth != 'full'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Prebuilt supply-chain tools so `validate.ps1 -Mode lint` enforces deny.toml & RustSec
+      # instead of silently skipping them.
+      - name: Install cargo-deny and cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny, cargo-audit
+
+      # After the suite so a formatting advisory never masks a test failure.
       - name: lint
         shell: pwsh
         run: ./validate.ps1 -Mode lint

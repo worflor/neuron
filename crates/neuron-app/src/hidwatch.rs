@@ -2533,10 +2533,14 @@ mod tests {
 
     #[test]
     fn decode_ignores_short_or_foreign_reports() {
-        // the existing guards must still hold — a non-0x05 lead byte or a too-short buffer is a no-op
-        // (no panic), so the new arm can't destabilize the DPI/scroll/charge decoding.
-        decode(&[0x05, 0x0e], NAGA_PID, &test_path(), None, None, None, ""); // too short (< 6) — guarded
-        decode(&[0x02, 0x0e, 0x03, 0, 0, 0], NAGA_PID, &test_path(), None, None, None, ""); // neither 04 nor 05 lead — guarded
+        let path = test_path();
+        let unit = neuron::transport::path_instance(&path.as_os_str().to_string_lossy());
+        let key = (NAGA_PID, unit);
+        let before_wake = wake_stamps().lock().unwrap().get(&key).copied();
+        decode(&[0x05, 0x0e], NAGA_PID, &path, None, None, None, ""); // too short (< 6) — guarded
+        decode(&[0x02, 0x0e, 0x03, 0, 0, 0], NAGA_PID, &path, None, None, None, ""); // neither 04 nor 05 lead — guarded
+        let after_wake = wake_stamps().lock().unwrap().get(&key).copied();
+        assert_eq!(before_wake, after_wake, "short or foreign reports must not mutate wake state");
     }
 
     #[test]

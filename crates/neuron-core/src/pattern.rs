@@ -6874,55 +6874,7 @@ mod tests {
     }
 
     #[test]
-    fn thermal_hold_source_step_invariance_and_ceiling() {
-        // (1) Zero heat added when T >= T_source
-        let sens = 1.0f32;
-        let t_source = 0.32 * sens;
-        let hot_temp = 0.85f32;
-        let diff_hot = (t_source - hot_temp).max(0.0);
-        assert_eq!(diff_hot, 0.0, "hold source contributes zero heat when T >= T_source");
-
-        // (2) Hold-source step invariance: exponential approach produces equivalent results across
-        // 6 Hz vs 60 Hz over the same elapsed duration (e.g. 1 step at 6 Hz vs 10 steps at 60 Hz)
-        let total_time = 0.1666667f32; // ~1/6th of a second
-        let t_start = 0.10f32;
-
-        // 1 big step (6 Hz)
-        let a_big = 1.0 - (-4.0 * total_time).exp();
-        let t_6hz = t_start + (t_source - t_start).max(0.0) * a_big;
-
-        // 10 small steps (60 Hz)
-        let mut t_60hz = t_start;
-        let dt_small = total_time / 10.0;
-        let a_small = 1.0 - (-4.0 * dt_small).exp();
-        for _ in 0..10 {
-            t_60hz += (t_source - t_60hz).max(0.0) * a_small;
-        }
-
-        assert!(
-            (t_6hz - t_60hz).abs() < 1e-5,
-            "hold source integration is mathematically step-size invariant ({t_6hz} vs {t_60hz})"
-        );
-    }
-
-    #[test]
     fn sparkle_starlight_properties_and_lifetimes() {
-        // (1) Duration Invariant: doubling speed exactly halves base duration
-        let spd1 = 1.0f32;
-        let spd2 = 2.0f32;
-        let fade = 1.0f32;
-        let dur1 = 1.8 / (spd1 * fade.sqrt());
-        let dur2 = 1.8 / (spd2 * fade.sqrt());
-        assert_eq!(dur1, dur2 * 2.0, "doubling speed exactly halves base duration");
-
-        // (2) Accrual Invariant: doubling speed exactly doubles births accrued over equal wall time
-        let n = 132f32;
-        let dt = 1.0f32;
-        let dens = 1.0f32;
-        let births1 = dt * n * 0.08 * spd1 * dens;
-        let births2 = dt * n * 0.08 * spd2 * dens;
-        assert_eq!(births2, births1 * 2.0, "doubling speed exactly doubles accrued births");
-
         // (3) Range bounds: intensity strictly remains in [0.0, 1.0]
         let mut s = Sparkle::default();
         s.configure(&Params::defaults_for("sparkle"));
@@ -6950,27 +6902,6 @@ mod tests {
         let avg2 = sim_active_avg(2.0);
         let diff = (avg1 - avg2).abs() / avg1.max(1.0);
         assert!(diff < 0.15, "long-run star population is stable across speed sweep (avg1: {avg1}, avg2: {avg2}, diff: {diff})");
-    }
-
-    #[test]
-    fn fire_weather_advection_kernel_and_invariance() {
-        // (1) Weights sum to 1.0 identically for any lateral bias beta in [-0.45, 0.45]
-        for beta_int in -45..=45 {
-            let beta = beta_int as f32 / 100.0;
-            let w_below = 0.50f32;
-            let w_bl = 0.25 + 0.50 * beta;
-            let w_br = 0.25 - 0.50 * beta;
-            let sum = w_below + w_bl + w_br;
-            assert!((sum - 1.0).abs() < 1e-6, "kernel weights must sum to 1.0 for beta {beta}");
-        }
-
-        // (2) When beta = 0.0, the stencil reproduces baseline Heat propagation identically
-        let below = 0.8f32;
-        let bl = 0.6f32;
-        let br = 0.4f32;
-        let base_avg = (below * 2.0 + bl + br) / 4.0;
-        let beta_zero_avg = below * 0.50 + bl * 0.25 + br * 0.25;
-        assert!((base_avg - beta_zero_avg).abs() < 1e-6, "zero wind matches baseline Heat identically");
     }
 
     #[test]

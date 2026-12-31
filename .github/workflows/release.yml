@@ -141,6 +141,14 @@ jobs:
         shell: pwsh
         run: ./validate.ps1 -Mode full
 
+      # Resident footprint gate against the exact release binary just built: enforces idle
+      # private memory, handle, thread, and child-process ceilings before packaging.
+      - name: Resident footprint budget lane
+        shell: pwsh
+        env:
+          NEURON_BUDGET_EXE: target\release\neuron-app.exe
+        run: cargo test -p neuron-testkit --test budget_lane --locked -- --ignored --nocapture
+
       # The same package script used for local smoke builds creates both assets.
       - name: Package installer and portable ZIP
         shell: pwsh

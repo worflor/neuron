@@ -190,11 +190,15 @@ if ($Mode -eq 'full') {
     # wire capture confirms the opcode. Only the flags nothing else compiles are listed;
     # idle-power-write, mock-transport and neuron-host/bridge are already pulled in by
     # neuron-app and neuron-cli.
-    $gatedWrites = @('hyperscroll-write', 'ingame-poll-write', 'snap-tap-write', 'failpoints')
-    foreach ($f in $gatedWrites) {
-        Invoke-Gate "feature: neuron/$f" {
-            cargo check -p neuron --features $f --all-targets @lock
-        }
+    # Check real non-default feature combinations (legacy *-write flags are empty no-ops).
+    Invoke-Gate 'feature: neuron/failpoints' {
+        cargo check -p neuron --features failpoints --all-targets @lock
+    }
+    Invoke-Gate 'feature: neuron-host (no default features)' {
+        cargo check -p neuron-host --no-default-features --all-targets @lock
+    }
+    Invoke-Gate 'feature: neuron-app/steam' {
+        cargo check -p neuron-app --features steam @lock
     }
 
     # A running neuron holds a write lock on its own exe, so the release link below fails with a

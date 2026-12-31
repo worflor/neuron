@@ -535,12 +535,9 @@ mod tests {
         let hello = r#"{"op":0,"d":{"rpcVersion":1,"authentication":{"challenge":"TO+ZS6d1UZKS8xhXV9YCS1MyJb3XkS+FzY8ceKcTFwc=","salt":"lM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI="}}}"#;
         let step = c.on_message(hello);
         let sent = step.send.first().expect("Identify");
-        let expect = obs_auth(
-            "supersecretpassword",
-            "lM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI=",
-            "TO+ZS6d1UZKS8xhXV9YCS1MyJb3XkS+FzY8ceKcTFwc=",
-        );
-        assert!(sent.contains(&expect), "the computed auth string must be in Identify");
+        // Pin independent OBS WebSocket v5 vector so a broken obs_auth cannot pass tautologically.
+        const EXPECT: &str = "EFwRYUwprp0UpkggnQnakGsFYz6VjCG+jxu0CNqtgDg=";
+        assert!(sent.contains(EXPECT), "the OBS v5 auth string must be in Identify");
     }
 
     #[test]
