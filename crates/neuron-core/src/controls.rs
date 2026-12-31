@@ -2144,7 +2144,7 @@ impl Runtime {
         &self,
         trigger: &Trigger,
     ) -> Option<(Option<String>, crate::action::MomentaryMode)> {
-        for rule in self.engine.resolve(trigger) {
+        for rule in self.engine.resolve_for_dispatch(trigger) {
             if let crate::action::Action::MomentaryMic { device, mode } = &rule.action {
                 return Some((device.clone(), *mode));
             }
@@ -2158,7 +2158,7 @@ impl Runtime {
     /// palette's "default" and drops to [`SNIPER_DEFAULT_DPI`]. Mirrors [`momentary_mic_for`].
     #[must_use]
     pub fn sniper_dpi_for(&self, trigger: &Trigger) -> Option<u16> {
-        for rule in self.engine.resolve(trigger) {
+        for rule in self.engine.resolve_for_dispatch(trigger) {
             if let crate::action::Action::Sniper { dpi } = &rule.action {
                 return Some(if *dpi == 0 { SNIPER_DEFAULT_DPI } else { *dpi });
             }
@@ -2173,7 +2173,7 @@ impl Runtime {
     /// held action the stateless [`crate::action::Action`] layer (which can only tap) cannot.
     #[must_use]
     pub fn key_remap_for(&self, trigger: &Trigger) -> Option<String> {
-        for rule in self.engine.resolve(trigger) {
+        for rule in self.engine.resolve_for_dispatch(trigger) {
             if let crate::action::Action::Key { key } = &rule.action {
                 return Some(key.clone());
             }
