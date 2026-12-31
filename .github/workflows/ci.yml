@@ -39,6 +39,9 @@ on:
         options: [quick, full]
         default: quick
 
+permissions:
+  contents: read
+
 # A new push to the same branch supersedes the old run - don't burn minutes on stale commits.
 concurrency:
   group: ci-${{ github.ref }}
@@ -166,7 +169,7 @@ jobs:
       - name: Linux GUI build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libfontconfig1-dev libasound2-dev libudev-dev
+          sudo apt-get install -y libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libfontconfig1-dev libasound2-dev libudev-dev xvfb
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3, pinned to the same commit as release.yml
         with:
           cache-on-failure: true
@@ -178,8 +181,10 @@ jobs:
           restore-keys: pbs-${{ runner.os }}-
 
       - name: validate
-        shell: pwsh
-        run: ./validate.ps1 -Mode ${{ inputs.depth == 'full' && 'full' || 'quick' }}
+        shell: bash
+        env:
+          NEURON_REQUIRE_GUI: "1"
+        run: xvfb-run -a pwsh -File ./validate.ps1 -Mode ${{ inputs.depth == 'full' && 'full' || 'quick' }}
 
       # Run clippy on the cheap 1x linux runner on quick PRs too (full mode already runs it).
       - name: clippy

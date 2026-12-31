@@ -74,6 +74,7 @@ jobs:
           [[ "$PROPTEST_CASES" =~ ^[1-9][0-9]*$ ]] || { echo "::error::PROPTEST_CASES must be a positive integer"; exit 1; }
           cargo test --locked -p engram
           cargo test --locked -p neuron-host --lib
+          cargo test --locked -p neuron --lib
           cargo test --locked -p neuron --test core_math_invariants --test adversarial_input --test fringe_peripherals_harness --test headless_contracts --test universal_peripheral_harness
 
       - name: Feature build checks
@@ -81,3 +82,22 @@ jobs:
           cargo check --locked -p neuron --features failpoints --all-targets
           cargo check --locked -p neuron-host --no-default-features --all-targets
           cargo check --locked -p neuron-app --features steam --all-targets
+
+  nightly-miri:
+    name: nightly miri (pure-rust soundness)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: nightly
+          components: miri
+      - name: Miri check on engram and pure-std neuron-host
+        env:
+          RAYON_NUM_THREADS: "1"
+          MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check"
+        run: |
+          cargo +nightly miri test --locked -p engram --lib
+          cargo +nightly miri test --locked -p neuron-host --lib --no-default-features
