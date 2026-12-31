@@ -356,7 +356,7 @@ fn schedule_static_dpi_flash(
         return false;
     }
     let unit_owned = unit.to_string();
-    let _ = crate::worker::spawn_detached("neuron-dpi-flash", move || {
+    crate::worker::spawn_detached("neuron-dpi-flash", move || {
         let Ok(infos) = transport::enumerate() else { return };
         let reg = neuron::registry::shared();
         let active_units = active_local_units()
@@ -406,8 +406,7 @@ fn schedule_static_dpi_flash(
             }
         }
         flash_static_targets(candidates, gens, rgb, dur);
-    });
-    true
+    })
 }
 
 #[cfg(not(test))]
@@ -1313,7 +1312,19 @@ impl AppRuntime {
     }
 
     /// The def of the selected device, if known/connected.
+    /// Fast-paths directly from the in-memory registry by `(pid, dialect)` so UI-thread queries
+    /// (`grid_dims`, `grid_kind`, `light_fps_default`, `refresh_effects`) never block on a
+    /// synchronous OS HID enumeration (`transport::enumerate()`).
     pub fn selected_def(&self) -> Option<DeviceDef> {
+        if self.selected_pid == 0 {
+            return None;
+        }
+        if let Some(def) = self.registry.devices.iter().find(|d| {
+            d.product_ids().any(|p| p == self.selected_pid)
+                && (self.selected_dialect.is_empty() || d.dialect == self.selected_dialect)
+        }) {
+            return Some(def.clone());
+        }
         let infos = transport::enumerate().ok()?;
         self.registry.resolve_control(
             &infos,

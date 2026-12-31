@@ -2154,7 +2154,7 @@ export component SplitToggle inherits Rectangle {
                 : (root.enabled && sta.pressed) ? Theme.well-hi
                 : (root.enabled && sta.has-hover) ? Theme.well
                 : transparent;
-            animate background { duration: sta.has-hover ? Theme.hover-in : Theme.hover-out; }
+            animate background { duration: seg.on ? Theme.quick : (sta.has-hover ? Theme.hover-in : Theme.quick); }
             // the split — a hairline at the seam (every half but the first)
             if i > 0 : Rectangle { x: 0; width: Theme.hair; background: Theme.line; }
             txt := Text {

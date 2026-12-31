@@ -312,7 +312,21 @@ pub fn crash_dump_count() -> usize {
             return count;
         }
     }
-    let count = std::fs::File::open(&path).map_or(0, |f| count_dumps(std::io::BufReader::new(f)));
+    // Incremental scan when the log only grew (append-only in normal operation): avoids
+    // linearly re-scanning up to 8 MiB on the UI thread every time a dump lands.
+    let count = match *seen {
+        Some((prev_len, _, prev_count)) if key.0 > prev_len => {
+            use std::io::{Seek, SeekFrom};
+            std::fs::File::open(&path).map_or(prev_count, |mut f| {
+                if f.seek(SeekFrom::Start(prev_len)).is_ok() {
+                    prev_count + count_dumps(std::io::BufReader::new(f))
+                } else {
+                    count_dumps(std::io::BufReader::new(f))
+                }
+            })
+        }
+        _ => std::fs::File::open(&path).map_or(0, |f| count_dumps(std::io::BufReader::new(f))),
+    };
     *seen = Some((key.0, key.1, count));
     count
 }

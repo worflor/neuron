@@ -1122,7 +1122,7 @@ fn main() {
                         let upd_phase = st.get_update_phase();
                         let upd_ver = st.get_update_version();
                         let upd_step = (st.get_update_progress().clamp(0.0, 1.0) * 10.0).floor() as u8;
-                        let dirty = poll_tray.needs_sync(acted, |cur| {
+                        let dirty = poll_tray.needs_sync(false, |cur| {
                             use slint::Model;
                             if cur.active != s.rt.active_profile
                                 || cur.effect != effect_idx

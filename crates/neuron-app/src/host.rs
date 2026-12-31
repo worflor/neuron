@@ -140,6 +140,8 @@ struct HostState {
 /// handles into the kernel.
 static HOST: Mutex<Option<HostState>> = Mutex::new(None);
 static HOST_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WYVRN_READY: AtomicBool = AtomicBool::new(false);
+static REMOTE_SURFACES_PRESENT: AtomicBool = AtomicBool::new(false);
 static EXITING: AtomicBool = AtomicBool::new(false);
 static HOST_STATUS_CACHE: std::sync::OnceLock<Mutex<Option<Status>>> = std::sync::OnceLock::new();
 
@@ -391,7 +393,7 @@ pub fn request_status_refresh(on_done: Option<Box<dyn FnOnce(Status) + Send>>) {
 /// Offload a haptics test pulse (`knob::demo` / `haptics::set_wideband`) to `neuron-host-ops`.
 pub fn request_test_haptics_pulse(target: Option<String>, on_done: Box<dyn FnOnce(String) + Send>) {
     enqueue_host_op(|q| {
-        q.haptics_tests.push((target, on_done));
+        push_bounded_haptics_test(q, target, on_done);
     });
 }
 
@@ -921,6 +923,8 @@ pub fn set_enabled(on: bool) -> String {
             }
             let retired = g.take();
             HOST_ACTIVE.store(false, Ordering::Release);
+            WYVRN_READY.store(false, Ordering::Release);
+            REMOTE_SURFACES_PRESENT.store(false, Ordering::Release);
             drop(g);
             drop(retired);
             let _ = status();
@@ -999,6 +1003,7 @@ fn game_device_scope(bridge: &Bridge) -> Vec<GameDeviceScope> {
 static SHM_LIFECYCLE: Mutex<()> = Mutex::new(());
 
 fn retire_native_chroma(s: &mut HostState) -> Option<ChromaShm> {
+    WYVRN_READY.store(false, Ordering::Release);
     let shm = s.chroma_shm.take()?;
     s.handle.release_owner(shm.src);
     #[cfg(windows)]
@@ -1035,6 +1040,10 @@ pub fn apply_protocol_prefs() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut retired_clients: Vec<OrgbClientConn> = Vec::new();
     let mut retired_shm = None;
+    let mut retired_chroma = None;
+    let mut retired_orgb = None;
+    let mut retired_obs = None;
+    let mut retired_obs_follow = None;
     let mut g = guard();
     let Some(s) = g.as_mut() else { return };
     refresh_paint_policies(&s.chroma_policy, &s.openrgb_policy, &s.bridge);
@@ -1065,6 +1074,7 @@ pub fn apply_protocol_prefs() {
                 for (owner, _) in chroma.sessions() {
                     s.handle.release_owner(owner);
                 }
+                retired_chroma = Some(chroma);
             }
             s.chroma_http_error = None;
         }
@@ -1080,6 +1090,7 @@ pub fn apply_protocol_prefs() {
         (true, false) => {
             let mut h = s.handle.clone();
             let (shm, err) = spawn_chroma_shm(&s.bridge, &mut h, Arc::clone(&s.chroma_policy), true);
+            WYVRN_READY.store(wyvrn_ring_ready(shm.as_ref()), Ordering::Release);
             s.chroma_shm = shm;
             s.chroma_native_error = err;
             s.chroma_native_retry_at = Instant::now() + Duration::from_secs(5);
@@ -1107,7 +1118,7 @@ pub fn apply_protocol_prefs() {
             )
             .ok();
         }
-        (false, true) => s.orgb = None,
+        (false, true) => retired_orgb = s.orgb.take(),
         _ => {}
     }
     let orgb_just_bound = !was_orgb && s.orgb.is_some();
@@ -1133,13 +1144,17 @@ pub fn apply_protocol_prefs() {
     match (crate::prefs::host_obs(), s.obs.is_some()) {
         (true, false) => connect_obs(s),
         (false, true) => {
-            s.obs = None; // Drop joins the OBS thread
-            s.obs_follow = None; // Drop joins the follower (tally released, mirror reset)
+            retired_obs = s.obs.take();
+            retired_obs_follow = s.obs_follow.take();
             neuron::obs_hook::clear_sink();
         }
         _ => {}
     }
     drop(g);
+    drop(retired_chroma);
+    drop(retired_orgb);
+    drop(retired_obs);
+    drop(retired_obs_follow);
     drop(retired_shm);
     if !retired_clients.is_empty() {
         let _ = crate::worker::spawn_detached("neuron-orgb-retire", move || drop(retired_clients));
@@ -1203,14 +1218,21 @@ fn prune_remote_base_layers(s: &mut HostState) {
 /// password field changes, so a corrected secret takes effect without toggling
 /// OBS off and on). No-op unless OBS is currently on.
 pub fn reconnect_obs() {
-    let mut g = guard();
-    let Some(s) = g.as_mut() else { return };
-    if s.obs.is_some() {
-        s.obs = None; // drop the old connection (joins its thread)
-        s.obs_follow = None; // and its follower (tally released, mirror reset)
-        neuron::obs_hook::clear_sink();
-        connect_obs(s);
-    }
+    let (retired_obs, retired_follow) = {
+        let mut g = guard();
+        let Some(s) = g.as_mut() else { return };
+        if s.obs.is_some() {
+            let old_obs = s.obs.take();
+            let old_follow = s.obs_follow.take();
+            neuron::obs_hook::clear_sink();
+            connect_obs(s);
+            (old_obs, old_follow)
+        } else {
+            (None, None)
+        }
+    };
+    drop(retired_obs);
+    drop(retired_follow);
 }
 
 /// Bring up the OBS connection, install the act-verb forwarder (so any macro's
@@ -2505,7 +2527,9 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
     if crate::prefs::host_obs() {
         connect_obs(&mut state);
     }
+    let wyvrn_ok = wyvrn_ring_ready(state.chroma_shm.as_ref());
     *g = Some(state);
+    WYVRN_READY.store(wyvrn_ok, Ordering::Release);
     HOST_ACTIVE.store(true, Ordering::Release);
     true
 }
@@ -2639,8 +2663,9 @@ fn wyvrn_ring_ready(_chroma_shm: Option<&ChromaShm>) -> bool {
 }
 
 /// True when the native Chroma broker exposes the 15th WYVRN event-ring section.
+/// Lock-free atomic read (called at 15 fps by Chroma Lab UI).
 pub fn wyvrn_ready() -> bool {
-    guard().as_ref().is_some_and(|s| wyvrn_ring_ready(s.chroma_shm.as_ref()))
+    WYVRN_READY.load(Ordering::Acquire)
 }
 
 #[cfg(not(windows))]
@@ -3329,12 +3354,7 @@ pub fn owns_surface(pid: u16, unit: &str) -> bool {
 }
 
 pub fn has_remote_surfaces() -> bool {
-    let mut g = guard();
-    let Some(s) = g.as_mut() else { return false };
-    s.handle
-        .surfaces()
-        .iter()
-        .any(|i| i.key.starts_with(REMOTE_SURFACE_PREFIX) && i.leds > 0)
+    active() && REMOTE_SURFACES_PRESENT.load(Ordering::Acquire)
 }
 
 /// True when the OpenRGB client adapter already owns at least one surface or is currently active
@@ -3685,6 +3705,8 @@ pub fn heartbeat() {
     let shm_lifecycle = SHM_LIFECYCLE.try_lock().ok();
     #[cfg(not(windows))]
     let _ = &shm_lifecycle;
+    #[allow(unused_mut)]
+    let mut retired_shm: Option<ChromaShm> = None;
     let mut g = guard();
     let Some(s) = g.as_mut() else { return };
     let now = Instant::now();
@@ -3699,16 +3721,19 @@ pub fn heartbeat() {
     {
         s.chroma_native_retry_at = now + Duration::from_secs(5);
         if neuron_host::adapters::chroma_shm::server::seeded_sections_present() {
-            drop(retire_native_chroma(s));
+            retired_shm = retire_native_chroma(s);
             let mut h = s.handle.clone();
             let (shm, err) = spawn_chroma_shm(
                 &s.bridge, &mut h, Arc::clone(&s.chroma_policy), false,
             );
+            WYVRN_READY.store(wyvrn_ring_ready(shm.as_ref()), Ordering::Release);
             s.chroma_shm = shm;
             s.chroma_native_error = err;
         }
     }
     let infos = s.handle.surfaces();
+    let has_remote = infos.iter().any(|i| i.key.starts_with(REMOTE_SURFACE_PREFIX) && i.leds > 0);
+    REMOTE_SURFACES_PRESENT.store(has_remote, Ordering::Release);
     let _ = sync_remote_base_scenes(s, &infos, false, now);
     if neuron::writes::writes_paused() {
         return;
@@ -3767,6 +3792,8 @@ pub fn heartbeat() {
     // once no game remains. This is what keeps the SESSION-band game layer inside the arbiter's
     // "session-shaped ⇒ Heartbeat" invariant rather than pinned-forever.
     refresh_chroma_shm(s, now);
+    drop(g);
+    drop(retired_shm);
 }
 
 #[derive(Clone)]

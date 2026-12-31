@@ -1529,7 +1529,7 @@ fn batch_push_at_unit(pid: u16, unit: &str, ev: Push, now: Instant) {
     let (my_gen, wait) = my_gen;
     PENDING_FLUSHES.fetch_add(1, Ordering::SeqCst);
     let unit = unit.to_owned();
-    crate::worker::spawn_detached("neuron-hidwatch-batch", move || {
+    if !crate::worker::spawn_detached("neuron-hidwatch-batch", move || {
         // decrement on EVERY exit path (bow-out, missing pid, panic) — a leaked count would wedge
         // the tests' quiescence wait forever.
         struct FlushDone;
@@ -1553,7 +1553,9 @@ fn batch_push_at_unit(pid: u16, unit: &str, ev: Push, now: Instant) {
             std::mem::replace(&mut st.batch, Batch::EMPTY)
         };
         flush_batch(pid, &unit, batch);
-    });
+    }) {
+        PENDING_FLUSHES.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Decide a settled batch. The SYNC TEST: ≥2 distinct card-worthy kinds whose first reports landed

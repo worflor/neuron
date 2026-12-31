@@ -2662,6 +2662,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
         });
     });
     bind(app, &shared, |app, sh| {
+        static FAN_RPM_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_set_fan_rpm(move |rpm| {
@@ -2669,11 +2670,21 @@ pub fn install(app: &AppWindow) -> SharedRt {
             let st = app.global::<State>();
             let target_rpm = (rpm.round() as i32).clamp(500, 3200) as u16;
             let target = sh.borrow().rt.target();
+            let target_check = target.clone();
+            let gen = FAN_RPM_GEN
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                .wrapping_add(1);
             let w2 = w.clone();
             if let Err(e) = runtime::submit_device_io(
                 move || runtime::apply_fan_rpm_target(&target, target_rpm),
                 move |res| {
+                    if FAN_RPM_GEN.load(std::sync::atomic::Ordering::Acquire) != gen {
+                        return;
+                    }
                     if let Some(app) = w2.upgrade() {
+                        if !with_shared_ret(|sh| target_check.is_selected_in(&sh.borrow().rt)).unwrap_or(false) {
+                            return;
+                        }
                         let st = app.global::<State>();
                         let (msg, applied) = res.unwrap_or_else(|e| (e.into(), None));
                         if let Some(v) = applied {
@@ -5802,6 +5813,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 match neuron::macros::macro_host::delete_macro(&id) {
                     Ok(()) => {
                         refresh_beacon_macros(&app);
+                        refresh_macro_catalog(&app);
                         st.set_status_line(format!("deleted macro {id}").into());
                     }
                     Err(e) => {
@@ -8407,18 +8419,26 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
     // SNAP TAP (MECHANICAL ADVANTAGES) — verified via 0x02/0xA7 read-back and updated straight
     // from hardware truth so toggling on and back off both reflect the real board state.
     bind(app, shared, |app, sh| {
+        static SNAP_TAP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_set_snap_tap(move |enable| {
+            let gen = SNAP_TAP_GEN
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                .wrapping_add(1);
             submit_perf_io(
                 &w,
                 &sh,
                 move |t| runtime::apply_snap_tap_target(&t, enable),
-                |app, sh, _t, (verified, msg)| {
-                    if let Some(v) = verified {
-                        app.global::<State>().set_snap_tap_enabled(v);
+                move |app, sh, t, (verified, msg)| {
+                    if SNAP_TAP_GEN.load(std::sync::atomic::Ordering::Acquire) == gen
+                        && t.is_selected_in(&sh.borrow().rt)
+                    {
+                        if let Some(v) = verified {
+                            app.global::<State>().set_snap_tap_enabled(v);
+                        }
+                        refresh_snap_tap(app, sh);
                     }
-                    refresh_snap_tap(app, sh);
                     msg
                 },
             );
@@ -9840,14 +9860,6 @@ static MACRO_CATALOG_BUILDING: std::sync::atomic::AtomicBool =
 /// sidecar (blocks up to `FIRE_BUDGET`), so it runs OFF the UI thread and posts the finished model back.
 pub(crate) fn refresh_macro_catalog(app: &AppWindow) {
     use std::sync::atomic::Ordering;
-    refresh_clipboard_macro_choices(&app.global::<State>());
-    let macros = neuron::macros::macro_host::scan_macro_dir();
-    if macros.is_empty() {
-        let st = app.global::<State>();
-        st.set_macro_catalog(ModelRc::new(VecModel::<MacroCard>::default()));
-        st.set_macro_catalog_building(false);
-        return;
-    }
     // one rebuild at a time — a request while a worker is running is dropped (it reads fresh disk).
     if MACRO_CATALOG_BUILDING.swap(true, Ordering::SeqCst) {
         return;
@@ -9867,6 +9879,8 @@ pub(crate) fn refresh_macro_catalog(app: &AppWindow) {
             });
         },
         move || {
+        let macros = neuron::macros::macro_host::scan_macro_dir();
+        let names: Vec<String> = macros.iter().map(|(id, _)| id.clone()).collect();
         let rows: Vec<MacroCard> = macros
             .into_iter()
             .map(|(id, src)| {
@@ -9895,6 +9909,11 @@ pub(crate) fn refresh_macro_catalog(app: &AppWindow) {
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(app) = back.upgrade() {
                 let st = app.global::<State>();
+                let index = st.get_clipboard_macro_index().clamp(0, names.len().saturating_sub(1) as i32);
+                st.set_clipboard_macro_index(index);
+                st.set_clipboard_macros(ModelRc::new(VecModel::from(
+                    names.into_iter().map(SharedString::from).collect::<Vec<_>>(),
+                )));
                 st.set_macro_catalog(ModelRc::new(VecModel::from(rows)));
             }
         });
@@ -12515,6 +12534,7 @@ fn apply_light_frames(app: &AppWindow, frames: Vec<crate::light_render::Complete
     let mut acknowledged: Option<std::time::Instant> = None;
     LIGHT_PREVIEW.with(|p| {
         let mut p = p.borrow_mut();
+        let mut inserted_saved = false;
         for frame in frames {
             if !p.desired.active || frame.target != p.desired.target { continue; }
             if let crate::light_render::SurfaceId::ParamOption(ref key, opt_idx) = frame.id {
@@ -12524,7 +12544,7 @@ fn apply_light_frames(app: &AppWindow, frames: Vec<crate::light_render::Complete
                     continue;
                 }
                 acknowledged = Some(acknowledged.map_or(frame.requested, |old| old.max(frame.requested)));
-                if p.last_rgb.get(&frame.id).is_some_and(|rgb| **rgb == *frame.rgb) { continue; }
+                if p.last_rgb.get(&frame.id).is_some_and(|rgb| std::sync::Arc::ptr_eq(rgb, &frame.rgb) || **rgb == *frame.rgb) { continue; }
                 let params = st.get_light_params();
                 let mut shown = false;
                 if let (Some(row), Some(buffer)) = (
@@ -12546,30 +12566,31 @@ fn apply_light_frames(app: &AppWindow, frames: Vec<crate::light_render::Complete
             }
             if frame.dims != p.desired.dims { continue; }
             let hero = frame.id == crate::light_render::SurfaceId::Hero;
-            if hero {
+            let tile_pos = if hero {
                 if live_owner || !p.desired.hero || st.get_light_brush_on() || frame.content_rev != p.desired.content_rev
                     || stacksense::previewing() { continue; }
+                None
             } else {
                 let Some(tile) = p.desired.tiles.iter().find(|t| t.id == frame.id) else { continue; };
                 // The tile is re-resolved by id above and demand is checked now, so a frame rendered under an
                 // older layout generation (every scroll bumps it) still lands on the right row.
                 if frame.content_rev != p.desired.content_rev || !p.desired.demand[tile.shelf].warm(tile.row) && !p.desired.demand[tile.shelf].visible(tile.row) { continue; }
-            }
+                Some((tile.shelf, tile.row))
+            };
             acknowledged = Some(acknowledged.map_or(frame.requested, |old| old.max(frame.requested)));
-            if p.last_rgb.get(&frame.id).is_some_and(|rgb| **rgb == *frame.rgb) { continue; }
+            if p.last_rgb.get(&frame.id).is_some_and(|rgb| std::sync::Arc::ptr_eq(rgb, &frame.rgb) || **rgb == *frame.rgb) { continue; }
             if hero {
                 update_grid_model(&st, frame.rgb.iter().map(|c| grid_display(c.r, c.g, c.b)).collect());
-            } else {
-                let Some(tile) = p.desired.tiles.iter().find(|t| t.id == frame.id) else { continue; };
-                let model = match tile.shelf {
+            } else if let Some((shelf, row)) = tile_pos {
+                let model = match shelf {
                     0 => st.get_light_swatches(), 1 => st.get_light_input_swatches(),
                     2 => st.get_light_data_swatches(), _ => st.get_light_user_swatches(),
                 };
-                let row = tile.row;
                 if let (Some(model), Some(buffer)) = (model.as_any().downcast_ref::<VecModel<Image>>(), frame.swatch) {
                     if row < model.row_count() {
                         if matches!(frame.id, crate::light_render::SurfaceId::Saved(_)) {
                             p.saved_images.insert(frame.id.clone(), (buffer.as_slice().len() * 3, std::time::Instant::now()));
+                            inserted_saved = true;
                         }
                         model.set_row_data(row, Image::from_rgb8(buffer));
                     }
@@ -12577,7 +12598,9 @@ fn apply_light_frames(app: &AppWindow, frames: Vec<crate::light_render::Complete
             }
             p.last_rgb.insert(frame.id, frame.rgb);
         }
-        evict_saved_images(&st, &mut p);
+        if inserted_saved {
+            evict_saved_images(&st, &mut p);
+        }
     });
     acknowledged
 }
