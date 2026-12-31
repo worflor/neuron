@@ -4310,6 +4310,7 @@ fn settings_connections_3lamps_and_broker_btn_fits_at_min_width() {
     st.set_host_wyvrn_detail("WYVRN requires Razer's RzChromatic64.dll >= 2.0.2.0 (installed: 1.0.0.30) · no WYVRN catalog yet".into());
     st.set_host_wyvrn_runtime_needs_update(true);
     st.set_host_wyvrn_can_fetch_catalog(true);
+    st.set_host_wyvrn_fetch_label("update catalog".into());
     st.set_host_wyvrn_fetch_status("downloading 0.0.1.105 (42.3 / 76.3 MB, 55%)…".into());
     st.set_host_haptics_line("wideband: Kraken V4 Pro (gated: NEURON_SENSA_WRITE=1)".into());
     st.set_page(3);

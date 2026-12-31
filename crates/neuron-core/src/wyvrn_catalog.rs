@@ -98,18 +98,55 @@ pub fn catalog_zip_url(manifest_url: &str, manifest: &CatalogManifest) -> Result
     Ok(format!("{}/{}", &base[..slash], manifest.file.trim()))
 }
 
-/// Return the currently verified cached catalog directory under `root`, if present.
+/// Return the active verified cached catalog version token under `root`, if present.
 #[must_use]
-pub fn active_catalog_dir(root: &Path) -> Option<PathBuf> {
+pub fn active_catalog_version(root: &Path) -> Option<String> {
     let raw = fs::read_to_string(root.join(ACTIVE_POINTER_FILE)).ok()?;
     let version = raw.trim();
     if !is_valid_version(version) {
         return None;
     }
     let dir = root.join(version);
-    let receipt = root_has_verified_receipt(&dir)?;
-    let _ = receipt;
-    Some(dir)
+    root_has_verified_receipt(&dir)?;
+    Some(version.to_string())
+}
+
+/// Return the currently verified cached catalog directory under `root`, if present.
+#[must_use]
+pub fn active_catalog_dir(root: &Path) -> Option<PathBuf> {
+    Some(root.join(active_catalog_version(root)?))
+}
+
+fn cleanup_stale_temps(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s.starts_with(".download-") || s.starts_with(".staging-") || s.starts_with(".old-") {
+            let p = entry.path();
+            if p.is_dir() {
+                let _ = fs::remove_dir_all(&p);
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+fn prune_old_versions(root: &Path, keep_version: &str) {
+    let Ok(entries) = fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s == keep_version || s.starts_with('.') {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink())
+            && is_valid_version(&s)
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 fn root_has_verified_receipt(dir: &Path) -> Option<String> {
@@ -264,12 +301,18 @@ pub fn verify_and_extract_zip(
                 bail!("catalog entry exceeds {MAX_FILE_BYTES} bytes: {}", entry.name());
             }
             let dest = staging.join(&rel);
+            if !dest.starts_with(&staging) {
+                bail!("catalog entry escaped staging directory: {}", entry.name());
+            }
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).context("create catalog subdirectory")?;
             }
             let mut out = File::create(&dest).context("create extracted catalog file")?;
             let mut written_entry = 0u64;
             loop {
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("catalog fetch cancelled");
+                }
                 let n = entry.read(&mut buf)?;
                 if n == 0 {
                     break;
@@ -284,6 +327,12 @@ pub fn verify_and_extract_zip(
                 }
                 out.write_all(&buf[..n])?;
             }
+        }
+        let has_game_dir = fs::read_dir(&staging)?.flatten().any(|e| {
+            e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink())
+        });
+        if !has_game_dir {
+            bail!("catalog archive contained no game directories");
         }
         crate::salvage::atomic_write(&staging.join(RECEIPT_FILE), expected.as_bytes())?;
         Ok(())
@@ -312,6 +361,7 @@ pub fn verify_and_extract_zip(
         let _ = fs::remove_dir_all(&backup);
     }
     crate::salvage::atomic_write(&root.join(ACTIVE_POINTER_FILE), version.as_bytes())?;
+    prune_old_versions(root, version);
     Ok(final_dir)
 }
 
@@ -376,7 +426,9 @@ pub fn fetch_catalog_into(
     let target = root.join(&manifest.version);
     if root_has_verified_receipt(&target).as_deref() == Some(expected_sha.as_str()) {
         fs::create_dir_all(root).context("create catalog cache root")?;
+        cleanup_stale_temps(root);
         crate::salvage::atomic_write(&root.join(ACTIVE_POINTER_FILE), manifest.version.as_bytes())?;
+        prune_old_versions(root, &manifest.version);
         return Ok(FetchedCatalog {
             version: manifest.version,
             dir: target,
@@ -386,6 +438,7 @@ pub fn fetch_catalog_into(
 
     let zip_url = catalog_zip_url(manifest_url, &manifest)?;
     fs::create_dir_all(root).context("create catalog cache root")?;
+    cleanup_stale_temps(root);
     let part = root.join(format!(".download-{}.zip.part", std::process::id()));
     let _ = fs::remove_file(&part);
 
@@ -448,6 +501,11 @@ pub fn fetch_catalog_into(
     }
     out.sync_all().context("flush temporary catalog download")?;
     drop(out);
+    if let Some(len) = total.filter(|&l| l > 0) {
+        if done != len {
+            bail!("catalog download truncated ({done} of {len} bytes)");
+        }
+    }
 
     progress(&format!("verifying & extracting {}…", manifest.version));
     let dir = verify_and_extract_zip(&part, &expected_sha, &manifest.version, root, cancel)?;
@@ -549,9 +607,25 @@ mod tests {
         let good_root = tmp.join("good-cache");
         let dir = verify_and_extract_zip(&zip_path, &sha, "0.0.1.105", &good_root, &cancel).unwrap();
         assert_eq!(active_catalog_dir(&good_root), Some(dir.clone()));
+        assert_eq!(active_catalog_version(&good_root).as_deref(), Some("0.0.1.105"));
         assert!(dir.join("Marvel Rivals").join("WYVRN.config").is_file());
         assert!(dir.join("Marvel Rivals").join("test.haps").is_file());
         assert_eq!(root_has_verified_receipt(&dir).as_deref(), Some(sha.as_str()));
+
+        // Empty (0-game) valid ZIP must be rejected without clobbering active cache.
+        let (empty_bytes, empty_sha) = make_zip(&[("hapticFolders/README.txt", b"hi")]);
+        let empty_zip = tmp.join("empty.zip");
+        fs::write(&empty_zip, &empty_bytes).unwrap();
+        assert!(verify_and_extract_zip(&empty_zip, &empty_sha, "0.0.1.106", &good_root, &cancel).is_err());
+        assert_eq!(active_catalog_version(&good_root).as_deref(), Some("0.0.1.105"));
+
+        // Installing a newer version prunes the superseded version directory and stale temp files.
+        fs::write(good_root.join(".download-stale.zip.part"), b"partial").unwrap();
+        cleanup_stale_temps(&good_root);
+        assert!(!good_root.join(".download-stale.zip.part").exists());
+        let dir_new = verify_and_extract_zip(&zip_path, &sha, "0.0.1.107", &good_root, &cancel).unwrap();
+        assert_eq!(active_catalog_dir(&good_root), Some(dir_new));
+        assert!(!dir.exists(), "superseded catalog version should be pruned");
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -1250,7 +1250,7 @@ export component SettingsPanel inherits VerticalLayout {
                             clicked => { State.open-razer-runtime(); }
                         }
                         if State.host-wyvrn-can-fetch-catalog : Button {
-                            text: "fetch catalog";
+                            text: State.host-wyvrn-fetch-label;
                             busy: State.host-wyvrn-fetch-busy;
                             clicked => { State.fetch-wyvrn-catalog(); }
                         }

@@ -2965,6 +2965,23 @@ impl WyvrnAdapter {
         self.catalog = catalog;
     }
 
+    /// Hot-reload the backing [`HapticCatalog`], re-loading any currently active game so
+    /// newly fetched or overlaid configs take effect without restarting the game.
+    pub fn reload_catalog(
+        &mut self,
+        catalog: HapticCatalog,
+        host: &mut dyn HostApi,
+        now: Instant,
+    ) {
+        self.catalog = catalog;
+        if let Some(name) = self.active_game.clone() {
+            let pid = self.active_pid;
+            let origin = *self.origin.get_or_insert(now);
+            let now_secs = now.saturating_duration_since(origin).as_secs_f64();
+            self.load_game(&name, pid, host, now, now_secs);
+        }
+    }
+
     /// Wire an optional cancellation flag (e.g. `WyvrnPump`'s `stop_flag`) so lazy game loads
     /// abort immediately during host shutdown instead of blocking teardown.
     pub fn set_cancel_flag(&mut self, cancel: Arc<std::sync::atomic::AtomicBool>) {
@@ -4149,6 +4166,9 @@ pub fn probe_rzchromatic_pe(bytes: &[u8]) -> RzChromaticStatus {
     let Some(opt_size) = pe_u16(bytes, pe.saturating_add(20)).map(usize::from) else {
         return RzChromaticStatus::Unreadable("truncated optional header size".into());
     };
+    if opt_size < 112 {
+        return RzChromaticStatus::Unreadable("optional header too small".into());
+    }
     let opt = pe.saturating_add(24);
     let Some(magic) = pe_u16(bytes, opt) else {
         return RzChromaticStatus::Unreadable("truncated optional header".into());
@@ -5328,5 +5348,38 @@ mod tests {
 
         assert!(matches!(probe_rzchromatic_pe(b"not-a-pe"), RzChromaticStatus::Unreadable(_)));
         assert!(matches!(probe_rzchromatic_pe(&ready[..10]), RzChromaticStatus::Unreadable(_)));
+    }
+
+    #[test]
+    fn reload_catalog_reloads_active_game_from_new_catalog() {
+        let mut k = Kernel::new();
+        k.declare(SurfaceInfo::grid("kb", "BlackWidow", SurfaceKind::Keyboard, 6, 22));
+        let t0 = Instant::now();
+        let mut adapter = WyvrnAdapter::new(HapticCatalog::new());
+        adapter.handle_wire_line("v1;load;DemoGame;4242", &mut k, t0);
+        assert_eq!(adapter.active_game(), Some("DemoGame"));
+        assert!(!adapter.has_lighting_claims(), "empty catalog cannot paint");
+
+        let cfg_json = r#"{
+          "ExternalCommands": [
+            {
+              "External_Command_ID": "Start",
+              "Chroma_Events": [{ "Chroma_Effect": "Idle_Keyboard", "Category": "Idle", "Loop": "infinity" }]
+            }
+          ]
+        }"#;
+        let mut entry = GameCatalogEntry {
+            name: "DemoGame".to_string(),
+            config: WyvrnConfig::parse_json(cfg_json).unwrap(),
+            ..Default::default()
+        };
+        entry.insert_chroma("Idle_Keyboard", solid_kb(Rgb(255, 0, 0), 1, 0.033));
+        let mut loaded_cat = HapticCatalog::new();
+        loaded_cat.insert_game(entry);
+
+        adapter.reload_catalog(loaded_cat, &mut k, t0);
+        assert_eq!(adapter.active_game(), Some("DemoGame"));
+        assert_eq!(adapter.active_pid(), Some(4242));
+        assert!(adapter.has_lighting_claims(), "reloaded catalog must activate Start/Idle immediately");
     }
 }

@@ -146,6 +146,7 @@ pub fn begin_shutdown() {
 }
 
 pub fn stop_writers_for_shutdown() -> Result<(), String> {
+    WYVRN_FETCH_CANCEL.store(true, Ordering::Release);
     let pausers: Vec<_> = guard().as_ref().into_iter().flat_map(|state| {
         state.bridge.surfaces.iter().filter_map(|surface| state.bridge.pauser(&surface.key))
     }).collect();
@@ -1174,6 +1175,7 @@ struct ChromaShm {
 static WYVRN_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(windows)]
 static WYVRN_CATALOG_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WYVRN_FETCH_CANCEL: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
 struct WyvrnFetchState {
@@ -1399,15 +1401,15 @@ fn load_wyvrn_catalog(
 ) -> (neuron_host::adapters::wyvrn::HapticCatalog, bool, String) {
     use neuron_host::adapters::wyvrn::HapticCatalog;
     let mut catalog = HapticCatalog::new();
-    let mut sources: Vec<&'static str> = Vec::new();
+    let mut sources: Vec<String> = Vec::new();
     for dir in HapticCatalog::default_windows_dirs() {
         if stop_flag.load(Ordering::Acquire) {
             return (catalog, false, String::new());
         }
         if let Ok(loaded) = HapticCatalog::index_from_dir_cancellable(&dir, Some(stop_flag)) {
             if loaded.available_game_count() > 0 {
-                if !sources.contains(&"local") {
-                    sources.push("local");
+                if !sources.iter().any(|s| s == "local") {
+                    sources.push("local".into());
                 }
                 catalog.merge_overlay(loaded);
             }
@@ -1415,12 +1417,13 @@ fn load_wyvrn_catalog(
     }
     if !stop_flag.load(Ordering::Acquire) {
         if let Some(root) = neuron::wyvrn_catalog::cache_root() {
-            if let Some(cached_dir) = neuron::wyvrn_catalog::active_catalog_dir(&root) {
+            if let Some(ver) = neuron::wyvrn_catalog::active_catalog_version(&root) {
+                let cached_dir = root.join(&ver);
                 if let Ok(loaded) =
                     HapticCatalog::index_from_dir_cancellable(&cached_dir, Some(stop_flag))
                 {
                     if loaded.available_game_count() > 0 {
-                        sources.push("cached");
+                        sources.push(format!("cached {ver}"));
                         catalog.merge_overlay(loaded);
                     }
                 }
@@ -1436,7 +1439,7 @@ fn load_wyvrn_catalog(
                 HapticCatalog::index_from_dir_cancellable(&user_wyvrn, Some(stop_flag))
             {
                 if overlay.available_game_count() > 0 {
-                    sources.push("overlay");
+                    sources.push("overlay".into());
                     catalog.merge_overlay(overlay);
                 }
             }
@@ -1471,6 +1474,84 @@ fn any_sensa_gated(wb_devs: &[String]) -> bool {
         && wb_devs.iter().any(|d| neuron::sensa::requires_sensa_gate(d))
 }
 
+/// Partition registered haptic paths so wideband controllers (e.g. Switch Pro) receive
+/// body-targeted wideband frames once instead of `Head`-only frames plus ERM clobbering.
+#[cfg(any(windows, test))]
+struct WyvrnHapticPlan {
+    head_wb: Vec<String>,
+    body_wb: Vec<String>,
+    erm_pads: Vec<String>,
+}
+
+#[cfg(any(windows, test))]
+fn plan_wyvrn_haptics(wb_devs: &[String], pads: &[String]) -> WyvrnHapticPlan {
+    let mut head_wb = Vec::new();
+    let mut body_wb = Vec::new();
+    for dev in wb_devs {
+        if pads.iter().any(|p| p.eq_ignore_ascii_case(dev)) {
+            body_wb.push(dev.clone());
+        } else {
+            head_wb.push(dev.clone());
+        }
+    }
+    let erm_pads = pads
+        .iter()
+        .filter(|pad| !wb_devs.iter().any(|w| w.eq_ignore_ascii_case(pad)))
+        .cloned()
+        .collect();
+    WyvrnHapticPlan { head_wb, body_wb, erm_pads }
+}
+
+#[cfg(windows)]
+fn drive_wideband_group(
+    devs: &[String],
+    frame: neuron_host::adapters::wyvrn_haps::HapticFrame,
+    gamut: &mut neuron::haptics::HapticGamutState,
+    active: &mut std::collections::HashSet<String>,
+    now_secs: f64,
+) {
+    if devs.is_empty() {
+        if !active.is_empty() {
+            gamut.reset();
+            for dev in active.drain() {
+                let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+            }
+        }
+        return;
+    }
+    let intent = neuron::haptics::TactileIntent {
+        amp_left: frame.left.amplitude,
+        amp_right: frame.right.amplitude,
+        freq_left_hz: frame.left.frequency_hz,
+        freq_right_hz: frame.right.frequency_hz,
+        transient_l: frame.left.transient,
+        transient_r: frame.right.transient,
+        texture_l: frame.left.texture,
+        texture_r: frame.right.texture,
+        stiffness_l: frame.left.stiffness,
+        stiffness_r: frame.right.stiffness,
+    };
+    let gain = haptics_intensity();
+    let mut mapped = gamut.map(intent, active_wideband_profile(), now_secs);
+    mapped.wideband.amplitude = (mapped.wideband.amplitude * gain).clamp(0.0, 1.0);
+    mapped.wideband.transient = (mapped.wideband.transient * gain).clamp(0.0, 1.0);
+    let silent = mapped.wideband.amplitude <= 0.005 && mapped.wideband.transient <= 0.005;
+    if !silent || !active.is_empty() {
+        if silent {
+            gamut.reset();
+            for dev in active.drain() {
+                let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+            }
+        } else {
+            for dev in devs {
+                if neuron::haptics::set_wideband(dev, mapped.wideband) {
+                    active.insert(dev.clone());
+                }
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 impl WyvrnPump {
     fn start(
@@ -1501,13 +1582,16 @@ impl WyvrnPump {
             adapter.set_cancel_flag(Arc::clone(&stop_flag));
             let mut reader = EventRingReader::new();
             let mut pad_gamut = neuron::haptics::HapticGamutState::default();
-            let mut wb_gamut = neuron::haptics::HapticGamutState::default();
+            let mut head_wb_gamut = neuron::haptics::HapticGamutState::default();
+            let mut body_wb_gamut = neuron::haptics::HapticGamutState::default();
             let pump_origin = Instant::now();
-            let mut active_wb: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut active_head_wb: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut active_body_wb: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut active_pads: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut liveness_ticks: u32 = 0;
             let mut wb_devs = neuron::haptics::wideband_devices();
             let mut pads = neuron::haptics::devices();
+            let mut haptic_plan = plan_wyvrn_haptics(&wb_devs, &pads);
             {
                 let mut st = wyvrn_status.lock().unwrap_or_else(PoisonError::into_inner);
                 st.catalog_games = catalog_games;
@@ -1548,9 +1632,18 @@ impl WyvrnPump {
                 if liveness_ticks.is_multiple_of(30) {
                     wb_devs = neuron::haptics::wideband_devices();
                     pads = neuron::haptics::devices();
-                    // Best-effort zero any previously active device that disappeared on refresh.
-                    active_wb.retain(|dev| {
-                        if wb_devs.iter().any(|d| d == dev) {
+                    haptic_plan = plan_wyvrn_haptics(&wb_devs, &pads);
+                    // Best-effort zero any previously active device that disappeared or switched lane.
+                    active_head_wb.retain(|dev| {
+                        if haptic_plan.head_wb.iter().any(|d| d == dev) {
+                            true
+                        } else {
+                            let _ = neuron::haptics::set_wideband(dev, neuron::haptics::WidebandHaptic::OFF);
+                            false
+                        }
+                    });
+                    active_body_wb.retain(|dev| {
+                        if haptic_plan.body_wb.iter().any(|d| d == dev) {
                             true
                         } else {
                             let _ = neuron::haptics::set_wideband(dev, neuron::haptics::WidebandHaptic::OFF);
@@ -1558,7 +1651,7 @@ impl WyvrnPump {
                         }
                     });
                     active_pads.retain(|pad| {
-                        if pads.iter().any(|p| p == pad) {
+                        if haptic_plan.erm_pads.iter().any(|p| p == pad) {
                             true
                         } else {
                             let _ = neuron::haptics::set(pad, neuron::haptics::Rumble::OFF);
@@ -1567,7 +1660,9 @@ impl WyvrnPump {
                     });
                 }
                 if liveness_ticks.is_multiple_of(30)
-                    || ((!active_wb.is_empty() || !active_pads.is_empty())
+                    || ((!active_head_wb.is_empty()
+                        || !active_body_wb.is_empty()
+                        || !active_pads.is_empty())
                         && liveness_ticks.is_multiple_of(5))
                 {
                     if let Some(pid) = adapter.active_pid() {
@@ -1584,9 +1679,15 @@ impl WyvrnPump {
                     adapter.tick(&mut host, now);
                     wyvrn_active.store(adapter.has_lighting_claims(), Ordering::Release);
                     if neuron::writes::writes_paused() {
-                        if !active_wb.is_empty() {
-                            wb_gamut.reset();
-                            for dev in active_wb.drain() {
+                        if !active_head_wb.is_empty() {
+                            head_wb_gamut.reset();
+                            for dev in active_head_wb.drain() {
+                                let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+                            }
+                        }
+                        if !active_body_wb.is_empty() {
+                            body_wb_gamut.reset();
+                            for dev in active_body_wb.drain() {
                                 let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
                             }
                         }
@@ -1597,97 +1698,89 @@ impl WyvrnPump {
                             }
                         }
                     } else {
-                    if !wb_devs.is_empty() {
-                        let head = adapter.sample_haptics(HapticTarget::Head, now);
-                        let intent = neuron::haptics::TactileIntent {
-                            amp_left: head.left.amplitude,
-                            amp_right: head.right.amplitude,
-                            freq_left_hz: head.left.frequency_hz,
-                            freq_right_hz: head.right.frequency_hz,
-                            transient_l: head.left.transient,
-                            transient_r: head.right.transient,
-                            texture_l: head.left.texture,
-                            texture_r: head.right.texture,
-                            stiffness_l: head.left.stiffness,
-                            stiffness_r: head.right.stiffness,
+                        let head = if haptic_plan.head_wb.is_empty() {
+                            neuron_host::adapters::wyvrn_haps::HapticFrame::default()
+                        } else {
+                            adapter.sample_haptics(HapticTarget::Head, now)
                         };
-                        let gain = haptics_intensity();
-                        let mut mapped = wb_gamut.map(intent, active_wideband_profile(), now_secs);
-                        mapped.wideband.amplitude = (mapped.wideband.amplitude * gain).clamp(0.0, 1.0);
-                        mapped.wideband.transient = (mapped.wideband.transient * gain).clamp(0.0, 1.0);
-                        let silent = mapped.wideband.amplitude <= 0.005 && mapped.wideband.transient <= 0.005;
-                        if !silent || !active_wb.is_empty() {
-                            if silent {
-                                wb_gamut.reset();
-                                for dev in active_wb.drain() {
-                                    let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
-                                }
-                            } else {
-                                for dev in &wb_devs {
-                                    let _ = neuron::haptics::set_wideband(dev, mapped.wideband);
-                                    active_wb.insert(dev.clone());
-                                }
-                            }
-                        }
-                    } else if !active_wb.is_empty() {
-                        wb_gamut.reset();
-                        for dev in active_wb.drain() {
-                            let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
-                        }
-                    }
+                        drive_wideband_group(
+                            &haptic_plan.head_wb,
+                            head,
+                            &mut head_wb_gamut,
+                            &mut active_head_wb,
+                            now_secs,
+                        );
+                        let body = if !haptic_plan.body_wb.is_empty() || !haptic_plan.erm_pads.is_empty() {
+                            adapter.sample_body_haptics(now)
+                        } else {
+                            neuron_host::adapters::wyvrn_haps::HapticFrame::default()
+                        };
+                        drive_wideband_group(
+                            &haptic_plan.body_wb,
+                            body,
+                            &mut body_wb_gamut,
+                            &mut active_body_wb,
+                            now_secs,
+                        );
 
-                    if !pads.is_empty() {
-                        let body = adapter.sample_body_haptics(now);
-                        let intent = neuron::haptics::TactileIntent {
-                            amp_left: body.left.amplitude,
-                            amp_right: body.right.amplitude,
-                            freq_left_hz: body.left.frequency_hz,
-                            freq_right_hz: body.right.frequency_hz,
-                            transient_l: body.left.transient,
-                            transient_r: body.right.transient,
-                            texture_l: body.left.texture,
-                            texture_r: body.right.texture,
-                            stiffness_l: body.left.stiffness,
-                            stiffness_r: body.right.stiffness,
-                        };
-                        let mapped = pad_gamut.map(intent, neuron::haptics::TactileProfile::QuadTriggerGamepad, now_secs);
-                        let gain = haptics_intensity();
-                        let scaled = neuron::haptics::Rumble {
-                            low: (mapped.rumble.low * gain).clamp(0.0, 1.0),
-                            high: (mapped.rumble.high * gain).clamp(0.0, 1.0),
-                            left_trigger: (mapped.rumble.left_trigger * gain).clamp(0.0, 1.0),
-                            right_trigger: (mapped.rumble.right_trigger * gain).clamp(0.0, 1.0),
-                        };
-                        let silent = scaled.low <= 0.005
-                            && scaled.high <= 0.005
-                            && scaled.left_trigger <= 0.005
-                            && scaled.right_trigger <= 0.005;
-                        if !silent || !active_pads.is_empty() {
-                            if silent {
-                                pad_gamut.reset();
-                                for pad in active_pads.drain() {
-                                    let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
-                                }
-                            } else {
-                                for pad in &pads {
-                                    let _ = neuron::haptics::set(pad, scaled);
-                                    active_pads.insert(pad.clone());
+                        if !haptic_plan.erm_pads.is_empty() {
+                            let intent = neuron::haptics::TactileIntent {
+                                amp_left: body.left.amplitude,
+                                amp_right: body.right.amplitude,
+                                freq_left_hz: body.left.frequency_hz,
+                                freq_right_hz: body.right.frequency_hz,
+                                transient_l: body.left.transient,
+                                transient_r: body.right.transient,
+                                texture_l: body.left.texture,
+                                texture_r: body.right.texture,
+                                stiffness_l: body.left.stiffness,
+                                stiffness_r: body.right.stiffness,
+                            };
+                            let mapped = pad_gamut.map(intent, neuron::haptics::TactileProfile::QuadTriggerGamepad, now_secs);
+                            let gain = haptics_intensity();
+                            let scaled = neuron::haptics::Rumble {
+                                low: (mapped.rumble.low * gain).clamp(0.0, 1.0),
+                                high: (mapped.rumble.high * gain).clamp(0.0, 1.0),
+                                left_trigger: (mapped.rumble.left_trigger * gain).clamp(0.0, 1.0),
+                                right_trigger: (mapped.rumble.right_trigger * gain).clamp(0.0, 1.0),
+                            };
+                            let silent = scaled.low <= 0.005
+                                && scaled.high <= 0.005
+                                && scaled.left_trigger <= 0.005
+                                && scaled.right_trigger <= 0.005;
+                            if !silent || !active_pads.is_empty() {
+                                if silent {
+                                    pad_gamut.reset();
+                                    for pad in active_pads.drain() {
+                                        let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
+                                    }
+                                } else {
+                                    for pad in &haptic_plan.erm_pads {
+                                        if neuron::haptics::set(pad, scaled) {
+                                            active_pads.insert(pad.clone());
+                                        }
+                                    }
                                 }
                             }
+                        } else if !active_pads.is_empty() {
+                            pad_gamut.reset();
+                            for pad in active_pads.drain() {
+                                let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
+                            }
                         }
-                    } else if !active_pads.is_empty() {
-                        pad_gamut.reset();
-                        for pad in active_pads.drain() {
-                            let _ = neuron::haptics::set(&pad, neuron::haptics::Rumble::OFF);
-                        }
-                    }
                     }
                 } else {
                     wyvrn_active.store(false, Ordering::Release);
                     // Game unloaded or crashed — reset gamut state and zero all previously driven motors.
-                    if !active_wb.is_empty() {
-                        wb_gamut.reset();
-                        for dev in active_wb.drain() {
+                    if !active_head_wb.is_empty() {
+                        head_wb_gamut.reset();
+                        for dev in active_head_wb.drain() {
+                            let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+                        }
+                    }
+                    if !active_body_wb.is_empty() {
+                        body_wb_gamut.reset();
+                        for dev in active_body_wb.drain() {
                             let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
                         }
                     }
@@ -1706,10 +1799,12 @@ impl WyvrnPump {
                         if !stop_flag.load(Ordering::Acquire) {
                             overlay_present = ov;
                             catalog_source = src;
-                            adapter.set_catalog(fresh);
+                            adapter.reload_catalog(fresh, &mut host, now);
                             (runtime_ok, runtime_label, runtime_detail) = probe_system_rzchromatic();
                         }
-                    } else if !runtime_ok && liveness_ticks.is_multiple_of(300) {
+                    } else if (!runtime_ok && liveness_ticks.is_multiple_of(90))
+                        || (runtime_ok && liveness_ticks.is_multiple_of(900))
+                    {
                         (runtime_ok, runtime_label, runtime_detail) = probe_system_rzchromatic();
                     }
                     let mut st = wyvrn_status.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1724,7 +1819,9 @@ impl WyvrnPump {
                     st.runtime_detail.clone_from(&runtime_detail);
                     st.event_count = adapter.event_count();
                     st.last_event = adapter.last_event().unwrap_or_default().to_string();
-                    st.haptic_active = !active_wb.is_empty() || !active_pads.is_empty();
+                    st.haptic_active = !active_head_wb.is_empty()
+                        || !active_body_wb.is_empty()
+                        || !active_pads.is_empty();
                     st.wideband_sinks = wb_devs.iter().map(|d| friendly_haptic_label(d, "Wideband haptics")).collect();
                     st.gamepad_sinks = pads.iter().map(|d| friendly_haptic_label(d, "Gamepad")).collect();
                     st.sensa_write_gated = any_sensa_gated(&wb_devs);
@@ -1746,7 +1843,10 @@ impl WyvrnPump {
             }
             adapter.unload_game(&mut host);
             if WYVRN_EPOCH.load(Ordering::Acquire) == my_epoch {
-                for dev in active_wb.drain() {
+                for dev in active_head_wb.drain() {
+                    let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
+                }
+                for dev in active_body_wb.drain() {
                     let _ = neuron::haptics::set_wideband(&dev, neuron::haptics::WidebandHaptic::OFF);
                 }
                 for pad in active_pads.drain() {
@@ -2411,7 +2511,7 @@ pub fn fetch_wyvrn_catalog() {
                 st.status = "cannot resolve local app data directory".into();
                 return;
             };
-            let cancel = AtomicBool::new(false);
+            WYVRN_FETCH_CANCEL.store(false, Ordering::Release);
             let mut progress = |msg: &str| {
                 let mut st = WYVRN_CATALOG_FETCH.lock().unwrap_or_else(PoisonError::into_inner);
                 st.status = msg.to_string();
@@ -2419,16 +2519,31 @@ pub fn fetch_wyvrn_catalog() {
             let res = neuron::wyvrn_catalog::fetch_catalog_into(
                 neuron::wyvrn_catalog::MANIFEST_URL,
                 &root,
-                &cancel,
+                &WYVRN_FETCH_CANCEL,
                 &mut progress,
             );
             match res {
                 Ok(fetched) => {
-                    WYVRN_CATALOG_EPOCH.fetch_add(1, Ordering::AcqRel);
-                    let verb = if fetched.from_cache { "cached" } else { "installed" };
+                    let expected_tag = format!("cached {}", fetched.version);
+                    let already_loaded = fetched.from_cache
+                        && guard()
+                            .as_ref()
+                            .and_then(|s| s.chroma_shm.as_ref())
+                            .is_some_and(|shm| {
+                                let wst = shm.wyvrn_status.lock().unwrap_or_else(PoisonError::into_inner);
+                                wst.catalog_games > 0
+                                    && wst.catalog_source.split(" + ").any(|part| part == expected_tag)
+                            });
+                    if !already_loaded {
+                        WYVRN_CATALOG_EPOCH.fetch_add(1, Ordering::AcqRel);
+                    }
                     let mut st = WYVRN_CATALOG_FETCH.lock().unwrap_or_else(PoisonError::into_inner);
                     st.busy = false;
-                    st.status = format!("catalog {} {verb}", fetched.version);
+                    st.status = if fetched.from_cache {
+                        format!("catalog {} is up to date", fetched.version)
+                    } else {
+                        format!("catalog {} installed", fetched.version)
+                    };
                 }
                 Err(err) => {
                     let mut st = WYVRN_CATALOG_FETCH.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3989,6 +4104,22 @@ mod tests {
             ),
             "explicit remote scene must survive subsequent local board mirror updates"
         );
+    }
+
+    #[test]
+    fn wyvrn_haptic_plan_separates_headset_wideband_controller_wideband_and_erm() {
+        let wb = vec![
+            r"\\?\hid#vid_1532&pid_0568#kraken".to_string(),
+            r"\\?\hid#vid_057e&pid_2009#switch".to_string(),
+        ];
+        let pads = vec![
+            r"\\?\hid#vid_057e&pid_2009#switch".to_string(),
+            r"\\?\hid#vid_24c6&pid_543a#powera".to_string(),
+        ];
+        let plan = plan_wyvrn_haptics(&wb, &pads);
+        assert_eq!(plan.head_wb, vec![r"\\?\hid#vid_1532&pid_0568#kraken"]);
+        assert_eq!(plan.body_wb, vec![r"\\?\hid#vid_057e&pid_2009#switch"]);
+        assert_eq!(plan.erm_pads, vec![r"\\?\hid#vid_24c6&pid_543a#powera"]);
     }
 
     #[cfg(windows)]

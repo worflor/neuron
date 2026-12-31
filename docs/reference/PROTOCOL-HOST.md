@@ -64,10 +64,16 @@ For the per-game `WYVRN.config` / `.chroma` / `.haps` catalog, Neuron checks in 
 
 1. Local vendor `Interhaptics\HapticFolders` directories (if installed).
 2. An opt-in cached download at `%LOCALAPPDATA%\neuron\wyvrn-catalog\<version>`,
-   fetched only when the user clicks **fetch catalog** in `SYSTEM → CONNECTIONS`
-   (HTTPS-only `https://apps.razer.com/hapticfolders/manifest.json`, SHA-256 verified
-   before extraction, path-traversal/symlink/size-capped).
+   fetched or updated only when the user clicks **fetch catalog** / **update catalog**
+   in `SYSTEM → CONNECTIONS` (HTTPS-only
+   `https://apps.razer.com/hapticfolders/manifest.json`, SHA-256 verified before
+   extraction, path-traversal/symlink/size-capped, stale-temp and superseded-version
+   pruning, hot-reloading any active game without restarting it).
 3. User overlays in `%APPDATA%\neuron\wyvrn`, which always take precedence.
+
+Wideband controllers that register on both haptic surfaces (such as Switch Pro HD
+Rumble) receive body-targeted wideband frames once instead of `Head` frames followed
+by ERM rumble clobbering.
 
 The broker and startup task are machine-wide. One Windows user owns their installation;
 the installer, updater, and uninstaller refuse to replace or remove another user's copy.

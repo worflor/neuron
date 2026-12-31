@@ -13803,9 +13803,15 @@ pub fn refresh_host_status(app: &AppWindow) {
             && !s.wyvrn.runtime_ok
             && !s.wyvrn.runtime_label.is_empty(),
     );
-    st.set_host_wyvrn_can_fetch_catalog(
-        chroma_on && s.active && s.wyvrn_ready && !broker_upgrade && s.wyvrn.catalog_games == 0,
-    );
+    let has_cached_catalog = s.wyvrn.catalog_source.contains("cached");
+    let show_catalog_btn =
+        chroma_on && s.active && s.wyvrn_ready && !broker_upgrade && (s.wyvrn.catalog_games == 0 || has_cached_catalog);
+    st.set_host_wyvrn_can_fetch_catalog(show_catalog_btn);
+    st.set_host_wyvrn_fetch_label(if s.wyvrn.catalog_games == 0 {
+        "fetch catalog".into()
+    } else {
+        "update catalog".into()
+    });
     st.set_host_wyvrn_fetch_busy(s.wyvrn.catalog_fetch_busy);
     st.set_host_wyvrn_fetch_status(s.wyvrn.catalog_fetch_status.as_str().into());
 
