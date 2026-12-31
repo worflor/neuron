@@ -139,10 +139,269 @@ struct HostState {
 /// poll); writer threads never touch this — they hold their own channel
 /// handles into the kernel.
 static HOST: Mutex<Option<HostState>> = Mutex::new(None);
+static HOST_ACTIVE: AtomicBool = AtomicBool::new(false);
 static EXITING: AtomicBool = AtomicBool::new(false);
+static HOST_STATUS_CACHE: std::sync::OnceLock<Mutex<Option<Status>>> = std::sync::OnceLock::new();
+
+struct HostOpQueue {
+    apply_prefs: bool,
+    reconnect_orgb_client: bool,
+    reconnect_obs: bool,
+    retry_chroma_broker: bool,
+    heartbeat: bool,
+    refresh_status: bool,
+    haptics_tests: Vec<(Option<String>, Box<dyn FnOnce(String) + Send>)>,
+    status_callbacks: Vec<Box<dyn FnOnce(Status) + Send>>,
+    worker_started: bool,
+    shutting_down: bool,
+}
+
+impl HostOpQueue {
+    fn new() -> Self {
+        Self {
+            apply_prefs: false,
+            reconnect_orgb_client: false,
+            reconnect_obs: false,
+            retry_chroma_broker: false,
+            heartbeat: false,
+            refresh_status: false,
+            haptics_tests: Vec::new(),
+            status_callbacks: Vec::new(),
+            worker_started: false,
+            shutting_down: false,
+        }
+    }
+
+    fn has_work(&self) -> bool {
+        self.apply_prefs
+            || self.reconnect_orgb_client
+            || self.reconnect_obs
+            || self.retry_chroma_broker
+            || self.heartbeat
+            || self.refresh_status
+            || !self.haptics_tests.is_empty()
+            || !self.status_callbacks.is_empty()
+    }
+}
+
+static HOST_OPS: std::sync::OnceLock<Mutex<HostOpQueue>> = std::sync::OnceLock::new();
+static HOST_OPS_CV: std::sync::OnceLock<std::sync::Condvar> = std::sync::OnceLock::new();
+
+fn host_ops() -> &'static Mutex<HostOpQueue> {
+    HOST_OPS.get_or_init(|| Mutex::new(HostOpQueue::new()))
+}
+
+fn host_ops_cv() -> &'static std::sync::Condvar {
+    HOST_OPS_CV.get_or_init(std::sync::Condvar::new)
+}
+
+fn cache_status(st: &Status) {
+    *HOST_STATUS_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(st.clone());
+}
+
+const MAX_QUEUED_STATUS_CALLBACKS: usize = 4;
+const MAX_QUEUED_HAPTICS_TESTS: usize = 4;
+
+fn push_bounded_status_cb(q: &mut HostOpQueue, cb: Box<dyn FnOnce(Status) + Send>) {
+    if q.status_callbacks.len() >= MAX_QUEUED_STATUS_CALLBACKS {
+        let _ = q.status_callbacks.remove(0);
+    }
+    q.status_callbacks.push(cb);
+}
+
+fn push_bounded_haptics_test(
+    q: &mut HostOpQueue,
+    target: Option<String>,
+    cb: Box<dyn FnOnce(String) + Send>,
+) {
+    if q.haptics_tests.len() >= MAX_QUEUED_HAPTICS_TESTS {
+        let _ = q.haptics_tests.remove(0);
+    }
+    q.haptics_tests.push((target, cb));
+}
+
+fn enqueue_host_op(f: impl FnOnce(&mut HostOpQueue)) {
+    if EXITING.load(Ordering::Acquire) {
+        return;
+    }
+    let mut should_spawn = false;
+    {
+        let mut q = host_ops().lock().unwrap_or_else(PoisonError::into_inner);
+        if q.shutting_down {
+            return;
+        }
+        f(&mut q);
+        if !q.worker_started {
+            q.worker_started = true;
+            should_spawn = true;
+        }
+        host_ops_cv().notify_all();
+    }
+    if should_spawn && !crate::worker::spawn_detached("neuron-host-ops", host_ops_worker_loop) {
+        let mut q = host_ops().lock().unwrap_or_else(PoisonError::into_inner);
+        q.worker_started = false;
+        host_ops_cv().notify_all();
+    }
+}
+
+fn host_ops_worker_loop() {
+    let lock = host_ops();
+    let cv = host_ops_cv();
+    loop {
+        let (apply_prefs, reconnect_orgb, reconnect_obs_op, retry_broker, do_heartbeat, do_refresh, haptics, callbacks) = {
+            let mut q = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while !q.shutting_down && !q.has_work() {
+                q = cv.wait(q).unwrap_or_else(PoisonError::into_inner);
+            }
+            if q.shutting_down {
+                return;
+            }
+            let apply = std::mem::take(&mut q.apply_prefs);
+            let orgb = std::mem::take(&mut q.reconnect_orgb_client);
+            let obs = std::mem::take(&mut q.reconnect_obs);
+            let broker = std::mem::take(&mut q.retry_chroma_broker);
+            let hb = std::mem::take(&mut q.heartbeat);
+            let rf = std::mem::take(&mut q.refresh_status);
+            let haps = std::mem::take(&mut q.haptics_tests);
+            let cbs = std::mem::take(&mut q.status_callbacks);
+            (apply, orgb, obs, broker, hb, rf, haps, cbs)
+        };
+
+        let mut touched_host = false;
+        if apply_prefs && !EXITING.load(Ordering::Acquire) {
+            apply_protocol_prefs();
+            touched_host = true;
+        }
+        if reconnect_orgb && !EXITING.load(Ordering::Acquire) {
+            reconnect_openrgb_client();
+            touched_host = true;
+        }
+        if reconnect_obs_op && !EXITING.load(Ordering::Acquire) {
+            reconnect_obs();
+            touched_host = true;
+        }
+        if retry_broker && !EXITING.load(Ordering::Acquire) {
+            retry_chroma_broker_setup();
+            touched_host = true;
+        }
+        if do_heartbeat && !EXITING.load(Ordering::Acquire) {
+            heartbeat();
+        }
+        for (target, cb) in haptics {
+            if EXITING.load(Ordering::Acquire) {
+                return;
+            }
+            let msg = test_haptics_pulse_for(target.as_deref());
+            cb(msg);
+        }
+        if EXITING.load(Ordering::Acquire) {
+            return;
+        }
+        if touched_host || do_refresh || !callbacks.is_empty() || (do_heartbeat && active()) {
+            let st = status();
+            for cb in callbacks {
+                cb(st.clone());
+            }
+        }
+    }
+}
+
+/// Non-blocking UI-thread host status snapshot. Never acquires `HOST` or `SHM_LIFECYCLE`;
+/// returns the latest cached status computed off-thread (seeding an async refresh on first call).
+pub fn status_cached() -> Status {
+    if let Some(st) = HOST_STATUS_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    {
+        return st;
+    }
+    request_status_refresh(None);
+    Status {
+        active: active(),
+        ..Status::default()
+    }
+}
+
+/// Coalesced off-thread `apply_protocol_prefs()`. Safe to call from UI toggle/slider callbacks.
+pub fn request_apply_protocol_prefs(on_done: Option<Box<dyn FnOnce(Status) + Send>>) {
+    enqueue_host_op(|q| {
+        q.apply_prefs = true;
+        if let Some(cb) = on_done {
+            push_bounded_status_cb(q, cb);
+        }
+    });
+}
+
+/// Coalesced off-thread `reconnect_openrgb_client()`. Safe to call from UI callbacks.
+pub fn request_reconnect_openrgb_client(on_done: Option<Box<dyn FnOnce(Status) + Send>>) {
+    enqueue_host_op(|q| {
+        q.reconnect_orgb_client = true;
+        if let Some(cb) = on_done {
+            push_bounded_status_cb(q, cb);
+        }
+    });
+}
+
+/// Coalesced off-thread `reconnect_obs()`. Safe to call from UI callbacks.
+pub fn request_reconnect_obs(on_done: Option<Box<dyn FnOnce(Status) + Send>>) {
+    enqueue_host_op(|q| {
+        q.reconnect_obs = true;
+        if let Some(cb) = on_done {
+            push_bounded_status_cb(q, cb);
+        }
+    });
+}
+
+/// Coalesced off-thread `retry_chroma_broker_setup()`. Safe to call from UI callbacks.
+pub fn request_retry_chroma_broker_setup(on_done: Option<Box<dyn FnOnce(Status) + Send>>) {
+    enqueue_host_op(|q| {
+        q.retry_chroma_broker = true;
+        if let Some(cb) = on_done {
+            push_bounded_status_cb(q, cb);
+        }
+    });
+}
+
+/// Coalesced off-thread 1 Hz heartbeat (base-layer recovery, remote scene sync, SHM refresh).
+/// Never acquires `HOST` or `SHM_LIFECYCLE` on the UI thread.
+pub fn request_heartbeat() {
+    if !active() {
+        return;
+    }
+    enqueue_host_op(|q| {
+        q.heartbeat = true;
+    });
+}
+
+/// Coalesced off-thread status probe that updates `HOST_STATUS_CACHE` and invokes `on_done`.
+pub fn request_status_refresh(on_done: Option<Box<dyn FnOnce(Status) + Send>>) {
+    enqueue_host_op(|q| {
+        q.refresh_status = true;
+        if let Some(cb) = on_done {
+            push_bounded_status_cb(q, cb);
+        }
+    });
+}
+
+/// Offload a haptics test pulse (`knob::demo` / `haptics::set_wideband`) to `neuron-host-ops`.
+pub fn request_test_haptics_pulse(target: Option<String>, on_done: Box<dyn FnOnce(String) + Send>) {
+    enqueue_host_op(|q| {
+        q.haptics_tests.push((target, on_done));
+    });
+}
 
 pub fn begin_shutdown() {
     EXITING.store(true, Ordering::Release);
+    if let Some(lock) = HOST_OPS.get() {
+        let mut q = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        q.shutting_down = true;
+        host_ops_cv().notify_all();
+    }
 }
 
 pub fn stop_writers_for_shutdown() -> Result<(), String> {
@@ -661,8 +920,10 @@ pub fn set_enabled(on: bool) -> String {
                 }
             }
             let retired = g.take();
+            HOST_ACTIVE.store(false, Ordering::Release);
             drop(g);
             drop(retired);
+            let _ = status();
             "connections closed".into()
         }
     }
@@ -2245,6 +2506,7 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
         connect_obs(&mut state);
     }
     *g = Some(state);
+    HOST_ACTIVE.store(true, Ordering::Release);
     true
 }
 
@@ -2871,13 +3133,14 @@ pub fn status() -> Status {
     out.chroma_shm_sections = sections;
     out.chroma_setup_status = setup_status;
     out.chroma_setup_busy = setup_busy;
+    cache_status(&out);
     out
 }
 
 /// Is the host live (i.e. should the app route lighting through it rather
-/// than stream on its own anim thread)?
+/// than stream on its own anim thread)? Lock-free atomic read.
 pub fn active() -> bool {
-    guard().is_some()
+    HOST_ACTIVE.load(Ordering::Acquire)
 }
 
 /// Resolve which surface keys an operation addressed at `(pid, unit)` touches.
@@ -4142,5 +4405,42 @@ mod tests {
         let ui = probe_system_rzchromatic();
         eprintln!("path={path:?}\npe={pe:?}\nsig={sig:?}\nui={ui:?}");
         assert!(path.is_file(), "expected System32\\RzChromatic64.dll on this test machine");
+    }
+
+    /// Neuron on Caffeine responsiveness invariant: even when both `SHM_LIFECYCLE` and `HOST` are
+    /// held locked across a slow teardown/bring-up, UI-thread queries (`active`, `status_cached`)
+    /// and coalesced requests (`request_heartbeat`, `request_apply_protocol_prefs`,
+    /// `request_status_refresh`) must return immediately without blocking.
+    #[test]
+    fn ui_host_queries_and_requests_never_block_under_mutex_contention() {
+        let _shm = SHM_LIFECYCLE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _host = guard();
+
+        let start = Instant::now();
+        for _ in 0..50 {
+            let _ = active();
+            let _ = status_cached();
+            request_heartbeat();
+            request_apply_protocol_prefs(None);
+            request_reconnect_openrgb_client(None);
+            request_reconnect_obs(None);
+            request_status_refresh(Some(Box::new(|_| {})));
+        }
+        let queued_cbs = host_ops()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .status_callbacks
+            .len();
+        assert!(
+            queued_cbs <= MAX_QUEUED_STATUS_CALLBACKS,
+            "status_callbacks grew unboundedly: {queued_cbs}"
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "50x UI host calls under full HOST+SHM_LIFECYCLE contention took {elapsed:?} — blocked!"
+        );
     }
 }

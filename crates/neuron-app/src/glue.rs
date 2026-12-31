@@ -963,7 +963,7 @@ fn ping_slot(k: neuron::confirm::Kind) -> (u8, u8) {
 /// domain row. Rows update IN PLACE once a model exists (hover survives a toggle); a model is only
 /// rebuilt when its kind count changes (a new build with a new kind).
 fn refresh_ping_kinds(app: &AppWindow) {
-    let prefs = crate::prefs::Prefs::load();
+    let prefs = crate::prefs::Prefs::load_cached();
     let mut kinds = neuron::confirm::Kind::ALL;
     kinds.sort_by_key(|k| ping_slot(*k));
     let mut domains: [Vec<PingKind>; 3] = Default::default();
@@ -2203,17 +2203,64 @@ pub fn install(app: &AppWindow) -> SharedRt {
     });
     // audio endpoint volume/mute for the SELECTED mic/output — acts on that endpoint by id, not the
     // system default (so picking "Razer Seiren" and dragging only moves the Seiren).
+    enum AudioCtlCmd {
+        SetVolume { gen: u64, id: String, vol: f32 },
+        ToggleMute { id: String, is_mic_kind: bool, back: slint::Weak<AppWindow> },
+    }
+    static AUDIO_CTL_SVC: crate::worker::Service<AudioCtlCmd> = crate::worker::Service::new();
+    static AUDIO_VOL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn audio_ctl_tx() -> Option<std::sync::mpsc::Sender<AudioCtlCmd>> {
+        crate::worker::service_sender(&AUDIO_CTL_SVC, "neuron-audio-ctl", |rx| {
+            crate::worker::drain(rx, "neuron-audio-ctl", |cmd| match cmd {
+                AudioCtlCmd::SetVolume { gen, id, vol } => {
+                    if AUDIO_VOL_GEN.load(std::sync::atomic::Ordering::Acquire) != gen {
+                        return;
+                    }
+                    if let Some(ctl) = neuron::audio::VolumeCtl::open(&id) {
+                        ctl.set_volume(vol);
+                    }
+                }
+                AudioCtlCmd::ToggleMute { id, is_mic_kind, back } => {
+                    let Some(ctl) = neuron::audio::VolumeCtl::open(&id) else { return };
+                    let is_default_mic = is_mic_kind
+                        && neuron::audio::resolve_capture(None).is_some_and(|e| e.id == id);
+                    let muted = ctl.toggle_mute();
+                    if is_default_mic {
+                        neuron::mic_state::note_self_mute_write();
+                        publish_mic_state(muted);
+                    }
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = back.upgrade() {
+                            let st = app.global::<State>();
+                            if selected_audio_id(&st).as_deref() == Some(id.as_str()) {
+                                st.set_device_muted(muted);
+                                patch_selected_audio_detail(&st);
+                            }
+                            st.set_status_line(
+                                if muted { "endpoint muted" } else { "endpoint unmuted" }.into(),
+                            );
+                        }
+                    });
+                }
+            });
+        })
+    }
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
         app.global::<State>().on_set_device_volume(move |v| {
             if let Some(app) = w.upgrade() {
                 let st = app.global::<State>();
                 if let Some(id) = selected_audio_id(&st) {
-                    if let Some(ctl) = neuron::audio::VolumeCtl::open(&id) {
-                        ctl.set_volume((v / 100.0).clamp(0.0, 1.0));
-                        st.set_device_volume(v);
-                        patch_selected_audio_detail(&st);
-                    }
+                    st.set_device_volume(v);
+                    patch_selected_audio_detail(&st);
+                    let gen = AUDIO_VOL_GEN
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                        .wrapping_add(1);
+                    if let Some(tx) = audio_ctl_tx() { let _ = tx.send(AudioCtlCmd::SetVolume {
+                        gen,
+                        id,
+                        vol: (v / 100.0).clamp(0.0, 1.0),
+                    }); }
                 }
             }
         });
@@ -2224,32 +2271,13 @@ pub fn install(app: &AppWindow) -> SharedRt {
             if let Some(app) = w.upgrade() {
                 let st = app.global::<State>();
                 if let Some(id) = selected_audio_id(&st) {
-                    if let Some(ctl) = neuron::audio::VolumeCtl::open(&id) {
-                        // Is this the DEFAULT capture endpoint — the one the mic-tap detector samples
-                        // and the pill represents? A toggle on a non-default mic row or an OUTPUT
-                        // endpoint touches neither.
-                        let is_default_mic = st.get_selected_device_kind() == "mic"
-                            && neuron::audio::resolve_capture(None).is_some_and(|e| e.id == id);
-                        let muted = ctl.toggle_mute(); // a toggle always changes state
-                        if is_default_mic {
-                            // Open the self-write window (a toggle IS a real transition) so the
-                            // detector doesn't fire MicTap for our own write; the ~1s window opens
-                            // well inside the ~400ms cache lag, so no race. Then push the pill so the
-                            // UI reflects it instantly rather than waiting for the poll.
-                            neuron::mic_state::note_self_mute_write();
-                            publish_mic_state(muted);
-                        }
-                        st.set_device_muted(muted);
-                        patch_selected_audio_detail(&st);
-                        st.set_status_line(
-                            if muted {
-                                "endpoint muted".to_string()
-                            } else {
-                                "endpoint unmuted".to_string()
-                            }
-                            .into(),
-                        );
-                    }
+                    let is_mic_kind = st.get_selected_device_kind() == "mic";
+                    st.set_status_line("toggling mute…".into());
+                    if let Some(tx) = audio_ctl_tx() { let _ = tx.send(AudioCtlCmd::ToggleMute {
+                        id,
+                        is_mic_kind,
+                        back: app.as_weak(),
+                    }); }
                 }
             }
         });
@@ -4232,9 +4260,15 @@ pub fn install(app: &AppWindow) -> SharedRt {
         let w = app.as_weak();
         app.global::<State>().on_feel_pad(move || {
             let Some(app) = w.upgrade() else { return };
-            let st = app.global::<State>();
-            let msg = crate::host::test_haptics_pulse();
-            st.set_status_line(msg.into());
+            app.global::<State>().set_status_line("sending haptics pulse…".into());
+            let back = app.as_weak();
+            crate::host::request_test_haptics_pulse(None, Box::new(move |msg| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = back.upgrade() {
+                        app.global::<State>().set_status_line(msg.into());
+                    }
+                });
+            }));
         });
     });
     // A DEVICE BADGE edit: set (or return to automatic) a device's emblem and name; every surface
@@ -5920,53 +5954,151 @@ pub fn install(app: &AppWindow) -> SharedRt {
     });
 
     // ── Settings ─────────────────────────────────────────────────────────
+    // Serialized hardware safety-stance worker (`neuron-stance`): `buttonfw::set_stance` enumerates
+    // HID devices and performs synchronous feature-report restores under `OPERATIONS`, which can take
+    // 20ms–5s+. Keep Desired vs. Applied strictly separated: show pending feedback immediately on
+    // the UI thread, and only flip the authoritative safety toggles once the worker confirms.
+    enum StanceCmd {
+        WritesPaused { gen: u64, paused: bool, stopped_anim: bool, back: slint::Weak<AppWindow> },
+        InputArmed { gen: u64, armed: bool, back: slint::Weak<AppWindow> },
+    }
+    struct InFlightGuard(&'static std::sync::atomic::AtomicUsize);
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+    static STANCE_SVC: crate::worker::Service<StanceCmd> = crate::worker::Service::new();
+    static STANCE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static PAUSED_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static ARMED_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static STANCE_DESIRED_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static STANCE_DESIRED_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    fn stance_tx() -> Option<std::sync::mpsc::Sender<StanceCmd>> {
+        crate::worker::service_sender(&STANCE_SVC, "neuron-stance", |rx| {
+            crate::worker::drain(rx, "neuron-stance", |cmd| match cmd {
+                StanceCmd::WritesPaused { gen, paused, stopped_anim, back } => {
+                    let _guard = InFlightGuard(&PAUSED_IN_FLIGHT);
+                    let transition_error =
+                        crate::buttonfw::set_stance(neuron::action::input_armed(), paused).err();
+                    let armed = neuron::action::input_armed();
+                    let actual_paused = neuron::writes::writes_paused();
+                    neuron::macros::macro_host().set_armed(armed);
+                    drop(_guard);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = back.upgrade() {
+                            let st = app.global::<State>();
+                            st.set_writes_paused(actual_paused);
+                            st.set_input_armed(armed);
+                            let latest = STANCE_GEN.load(std::sync::atomic::Ordering::Acquire) == gen;
+                            if stopped_anim && latest {
+                                st.set_applied_effect(-1);
+                                st.set_compositing(false);
+                            }
+                            if !actual_paused && latest {
+                                with_shared(|sh| {
+                                    reapply_all_boards(&app, sh);
+                                });
+                            }
+                            if latest {
+                                st.set_status_line(
+                                    if let Some(e) = transition_error {
+                                        format!("button stock restore failed: {e}")
+                                    } else if stopped_anim {
+                                        "writes PAUSED — animation stopped".to_string()
+                                    } else {
+                                        format!("writes {}", if actual_paused { "PAUSED" } else { "armed" })
+                                    }
+                                    .into(),
+                                );
+                            }
+                        }
+                    });
+                }
+                StanceCmd::InputArmed { gen, armed: want_armed, back } => {
+                    let _guard = InFlightGuard(&ARMED_IN_FLIGHT);
+                    let restore_error =
+                        crate::buttonfw::set_stance(want_armed, neuron::writes::writes_paused()).err();
+                    let armed = neuron::action::input_armed();
+                    neuron::macros::macro_host().set_armed(armed);
+                    if armed {
+                        crate::worker::spawn_detached("neuron-macro-warm", || {
+                            let _ = neuron::macros::macro_host().ensure_warm();
+                        });
+                    }
+                    drop(_guard);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = back.upgrade() {
+                            let st = app.global::<State>();
+                            st.set_input_armed(armed);
+                            if STANCE_GEN.load(std::sync::atomic::Ordering::Acquire) == gen {
+                                let status = if armed {
+                                    "INPUT ARMED — remaps + macros now fire real keystrokes".to_string()
+                                } else if let Some(e) = restore_error {
+                                    format!("input disarmed; button stock restore failed: {e}")
+                                } else {
+                                    "safe-mode — input disarmed (simulate only)".to_string()
+                                };
+                                st.set_status_line(status.into());
+                            }
+                        }
+                    });
+                }
+            });
+        })
+    }
+
     bind(app, &shared, |app, sh| {
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_toggle_writes_paused(move || {
             if let Some(app) = w.upgrade() {
-                let paused = !neuron::writes::writes_paused();
+                let current_paused = if PAUSED_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                    STANCE_DESIRED_PAUSED.load(std::sync::atomic::Ordering::Acquire)
+                } else {
+                    neuron::writes::writes_paused()
+                };
+                let paused = !current_paused;
+                STANCE_DESIRED_PAUSED.store(paused, std::sync::atomic::Ordering::Release);
                 let stopped_anim = {
                     let mut s = sh.borrow_mut();
-                    // the kill-switch covers the STREAMING path too: a 30fps generator writing
-                    // through "writes PAUSED" would make the gate a lie. Stop EVERY board's stream.
+                    // Stop streaming immediately on the UI thread (non-blocking atomic flag).
                     let stopped = paused && s.rt.any_animating();
                     if stopped {
                         s.rt.stop_all_animation();
                     }
                     stopped
                 };
-                // Mirror into neuron-core's process-global gate so the LIVE dispatch worker also
-                // freezes its DPI/scroll/profile device writes.
-                let transition_error = crate::buttonfw::set_stance(neuron::action::input_armed(), paused).err();
                 let st = app.global::<State>();
-                let armed = neuron::action::input_armed();
-                neuron::macros::macro_host().set_armed(armed);
-                st.set_writes_paused(paused);
-                st.set_input_armed(armed);
                 if stopped_anim {
                     st.set_applied_effect(-1);
-                    st.set_compositing(false); // streams stopped — the board is no longer live
-                }
-                // AUTO-APPLY: un-pausing RESUMES the selected board's current stack once. Pausing stopped
-                // the stream (above) and the manual apply button is gone, so this toggle is what brings
-                // lighting back. A no-op on an empty stack; `apply_current_lighting` reads the now-armed
-                // gate (which we just set). `paused` is the NEW state, so `!paused` is the pause→arm edge.
-                // Resume EVERY configured board, not just the selected one — a global pause stopped them
-                // all, so restoring only the on-screen board would leave the rest dark.
-                if !paused {
-                    reapply_all_boards(&app, &sh);
+                    st.set_compositing(false);
                 }
                 st.set_status_line(
-                    if let Some(e) = transition_error {
-                        format!("button stock restore failed: {e}")
-                    } else if stopped_anim {
-                        "writes PAUSED — animation stopped".to_string()
+                    if paused {
+                        "pausing writes — restoring stock buttons…"
                     } else {
-                        format!("writes {}", if paused { "PAUSED" } else { "armed" })
+                        "arming writes…"
                     }
                     .into(),
                 );
+                let gen = STANCE_GEN
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    .wrapping_add(1);
+                PAUSED_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if stance_tx()
+                    .and_then(|tx| tx.send(StanceCmd::WritesPaused {
+                        gen,
+                        paused,
+                        stopped_anim,
+                        back: app.as_weak(),
+                    }).ok())
+                    .is_none()
+                {
+                    PAUSED_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    st.set_status_line("safety worker unavailable".into());
+                }
             }
         });
     });
@@ -5981,50 +6113,108 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     st.set_status_line("live input needs a Linux backend".into());
                     return;
                 }
-                let armed = !neuron::action::input_armed();
-                let restore_error = crate::buttonfw::set_stance(armed, neuron::writes::writes_paused()).err();
-                let armed = neuron::action::input_armed();
-                neuron::macros::macro_host().set_armed(armed); // mirror SAFE/arm into the macro sidecar
-                if armed {
-                    crate::worker::spawn_detached("neuron-macro-warm", || {
-                        let _ = neuron::macros::macro_host().ensure_warm();
-                    });
-                }
-                st.set_input_armed(armed);
-                let status = if armed {
-                    "INPUT ARMED — remaps + macros now fire real keystrokes".to_string()
-                } else if let Some(e) = restore_error {
-                    format!("input disarmed; button stock restore failed: {e}")
+                let current_armed = if ARMED_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                    STANCE_DESIRED_ARMED.load(std::sync::atomic::Ordering::Acquire)
                 } else {
-                    "safe-mode — input disarmed (simulate only)".to_string()
+                    neuron::action::input_armed()
                 };
-                st.set_status_line(status.into());
+                let armed = !current_armed;
+                STANCE_DESIRED_ARMED.store(armed, std::sync::atomic::Ordering::Release);
+                st.set_status_line(
+                    if armed {
+                        "arming input…"
+                    } else {
+                        "disarming input — restoring stock buttons…"
+                    }
+                    .into(),
+                );
+                let gen = STANCE_GEN
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    .wrapping_add(1);
+                ARMED_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if stance_tx()
+                    .and_then(|tx| tx.send(StanceCmd::InputArmed {
+                        gen,
+                        armed,
+                        back: app.as_weak(),
+                    }).ok())
+                    .is_none()
+                {
+                    ARMED_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    st.set_status_line("safety worker unavailable".into());
+                }
             }
         });
     });
-    // LAUNCH mode — one selector over the two underlying truths (registry autostart + the
-    // start-minimized pref): 0 Manual · 1 Boot to tray · 2 Boot with window.
+    // LAUNCH mode — one selector over the two underlying truths (scheduled task + start-minimized
+    // pref): 0 Manual · 1 Boot to tray · 2 Boot with window. Offloaded off the UI thread because
+    // Windows scheduled-task registration spawns `powershell.exe` / `schtasks` (1–6s).
+    struct AutostartCmd {
+        gen: u64,
+        mode: i32,
+        back: slint::Weak<AppWindow>,
+    }
+    static AUTOSTART_SVC: crate::worker::Service<AutostartCmd> = crate::worker::Service::new();
+    static LAUNCH_MODE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn autostart_tx() -> Option<std::sync::mpsc::Sender<AutostartCmd>> {
+        crate::worker::service_sender(&AUTOSTART_SVC, "neuron-autostart", |rx| {
+            crate::worker::drain(rx, "neuron-autostart", |cmd| {
+                // Coalesce rapid selector clicks before spawning PowerShell / schtasks.
+                if LAUNCH_MODE_GEN.load(std::sync::atomic::Ordering::Acquire) != cmd.gen {
+                    return;
+                }
+                let msg = match cmd.mode {
+                    1 => {
+                        let a = crate::autostart::set(true);
+                        format!("boot to tray — {a}")
+                    }
+                    2 => {
+                        let a = crate::autostart::set(true);
+                        format!("boot with window — {a}")
+                    }
+                    _ => crate::autostart::set(false),
+                };
+                // Re-derive from the real OS truth off-thread so a failed task write snaps back.
+                let real_mode = launch_mode_now();
+                let gen = cmd.gen;
+                let back = cmd.back;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if LAUNCH_MODE_GEN.load(std::sync::atomic::Ordering::Acquire) != gen {
+                        return;
+                    }
+                    if let Some(app) = back.upgrade() {
+                        let st = app.global::<State>();
+                        st.set_launch_mode(real_mode);
+                        st.set_status_line(msg.into());
+                    }
+                });
+            });
+        })
+    }
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
         app.global::<State>().on_set_launch_mode(move |m| {
             if let Some(app) = w.upgrade() {
                 let st = app.global::<State>();
-                let msg = match m {
+                match m {
                     1 => {
-                        let a = crate::autostart::set(true);
-                        crate::prefs::set_start_minimized(true);
-                        format!("boot to tray — {a}")
+                        let _ = crate::prefs::set_start_minimized(true);
                     }
                     2 => {
-                        let a = crate::autostart::set(true);
-                        crate::prefs::set_start_minimized(false);
-                        format!("boot with window — {a}")
+                        let _ = crate::prefs::set_start_minimized(false);
                     }
-                    _ => crate::autostart::set(false),
-                };
-                // re-derive from the REAL truths so a failed registry write snaps the selector back.
-                st.set_launch_mode(launch_mode_now());
-                st.set_status_line(msg.into());
+                    _ => {}
+                }
+                st.set_launch_mode(m);
+                st.set_status_line("updating startup setting…".into());
+                let gen = LAUNCH_MODE_GEN
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    .wrapping_add(1);
+                if let Some(tx) = autostart_tx() { let _ = tx.send(AutostartCmd {
+                    gen,
+                    mode: m,
+                    back: app.as_weak(),
+                }); }
             }
         });
     });
@@ -6091,7 +6281,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 let msg = crate::prefs::set_weave_accent(hex.as_str());
                 let saved = crate::prefs::weave_accent();
                 apply_weave_accent(&saved); // retint the LIVE spellweaving material
-                render_material_cards(&app, crate::weave::seconds()); // re-render the gallery NOW so the tint shows immediately
+                schedule_material_cards(&app); // re-render the gallery off-thread so the tint shows smoothly
                 let st = app.global::<State>();
                 st.set_weave_accent_col(accent_color(&saved));
                 st.set_weave_accent(saved.into());
@@ -6211,26 +6401,47 @@ pub fn install(app: &AppWindow) -> SharedRt {
         let sh = sh.clone();
         app.global::<State>().on_set_host_enabled(move |v| {
             if let Some(app) = w.upgrade() {
-                if HOST_SWITCH_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) { return; }
+                if HOST_SWITCH_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    app.global::<State>().set_status_line("connections transition already in progress…".into());
+                    return;
+                }
                 let tokens = {
                     let mut s = sh.borrow_mut();
                     s.rt.stop_all_animation();
                     s.rt.lighting_stop_tokens()
                 };
                 crate::prefs::set_host_enabled(v);
+                app.global::<State>().set_status_line(
+                    if v { "opening connections…" } else { "closing connections…" }.into(),
+                );
                 let back = app.as_weak();
                 crate::worker::spawn_notify("neuron-host-switch", move || {
-                    crate::runtime::await_lighting_stop(&tokens).map(|()| crate::host::set_enabled(v))
+                    crate::runtime::await_lighting_stop(&tokens).map(|()| {
+                        let msg = crate::host::set_enabled(v);
+                        let st = crate::host::status();
+                        (msg, st)
+                    })
                 }, move |result| {
                     let _ = slint::invoke_from_event_loop(move || {
                         HOST_SWITCH_PENDING.store(false, std::sync::atomic::Ordering::Release);
                         if let Some(app) = back.upgrade() {
                             with_shared(|sh| {
-                                refresh_host_status(&app);
                                 let msg = match result {
-                                    Some(Ok(msg)) => { reapply_all_boards(&app, sh); msg },
-                                    Some(Err(error)) => error,
-                                    None => "lighting ownership switch failed".into(),
+                                    Some(Ok((msg, status))) => {
+                                        refresh_host_status_from(&app, &status);
+                                        if status.active == v {
+                                            reapply_all_boards(&app, sh);
+                                        }
+                                        msg
+                                    }
+                                    Some(Err(error)) => {
+                                        refresh_host_status(&app);
+                                        error
+                                    }
+                                    None => {
+                                        refresh_host_status(&app);
+                                        "lighting ownership switch failed".into()
+                                    }
                                 };
                                 app.global::<State>().set_status_line(msg.into());
                             });
@@ -6240,15 +6451,26 @@ pub fn install(app: &AppWindow) -> SharedRt {
             }
         });
     });
-    // Per-protocol gates: rebind/drop just that server while the host keeps running.
+    // Per-protocol gates: update pref + Slint state immediately, then offload server bind/drop/join
+    // to `neuron-host-ops` and reconcile live status via `invoke_from_event_loop`.
+    let make_status_cb = |back: slint::Weak<AppWindow>| -> Box<dyn FnOnce(crate::host::Status) + Send> {
+        Box::new(move |status| {
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = back.upgrade() {
+                    refresh_host_status_from(&app, &status);
+                }
+            });
+        })
+    };
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
         app.global::<State>().on_set_host_chroma(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_chroma(v);
-                crate::host::apply_protocol_prefs();
-                refresh_host_status(&app);
-                app.global::<State>().set_status_line(msg.into());
+                let st = app.global::<State>();
+                st.set_host_chroma(crate::prefs::host_chroma());
+                st.set_status_line(msg.into());
+                crate::host::request_apply_protocol_prefs(Some(make_status_cb(app.as_weak())));
             }
         });
     });
@@ -6258,9 +6480,10 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_set_host_openrgb(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_openrgb(v);
-                crate::host::apply_protocol_prefs();
-                refresh_host_status(&app);
-                app.global::<State>().set_status_line(msg.into());
+                let st = app.global::<State>();
+                st.set_host_openrgb(crate::prefs::host_openrgb());
+                st.set_status_line(msg.into());
+                crate::host::request_apply_protocol_prefs(Some(make_status_cb(app.as_weak())));
             }
         });
     });
@@ -6269,9 +6492,10 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_set_host_openrgb_client(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_openrgb_client(v);
-                crate::host::apply_protocol_prefs();
-                refresh_host_status(&app);
-                app.global::<State>().set_status_line(msg.into());
+                let st = app.global::<State>();
+                st.set_host_openrgb_client(crate::prefs::host_openrgb_client());
+                st.set_status_line(msg.into());
+                crate::host::request_apply_protocol_prefs(Some(make_status_cb(app.as_weak())));
             }
         });
     });
@@ -6280,10 +6504,10 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_set_host_openrgb_client_addr(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_openrgb_client_addr(&v);
-                crate::host::reconnect_openrgb_client();
-                refresh_host_status(&app);
-                app.global::<State>().set_host_openrgb_client_addr(crate::prefs::host_openrgb_client_addr().into());
-                app.global::<State>().set_status_line(msg.into());
+                let st = app.global::<State>();
+                st.set_host_openrgb_client_addr(crate::prefs::host_openrgb_client_addr().into());
+                st.set_status_line(msg.into());
+                crate::host::request_reconnect_openrgb_client(Some(make_status_cb(app.as_weak())));
             }
         });
     });
@@ -6292,22 +6516,21 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_set_host_obs(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_obs(v);
-                crate::host::apply_protocol_prefs();
-                refresh_host_status(&app);
-                app.global::<State>().set_status_line(msg.into());
+                let st = app.global::<State>();
+                st.set_host_obs(crate::prefs::host_obs());
+                st.set_status_line(msg.into());
+                crate::host::request_apply_protocol_prefs(Some(make_status_cb(app.as_weak())));
             }
         });
     });
-    // OBS password — save it (masked; never echoed) and reconnect with the new secret so a
-    // corrected password takes effect without toggling OBS off and on.
+    // OBS password — save it (masked; never echoed) and reconnect off-thread with the new secret.
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
         app.global::<State>().on_set_host_obs_password(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_obs_password(&v);
-                crate::host::reconnect_obs();
-                refresh_host_status(&app);
                 app.global::<State>().set_status_line(msg.into());
+                crate::host::request_reconnect_obs(Some(make_status_cb(app.as_weak())));
             }
         });
     });
@@ -6315,9 +6538,8 @@ pub fn install(app: &AppWindow) -> SharedRt {
         let w = app.as_weak();
         app.global::<State>().on_retry_chroma_broker(move || {
             if let Some(app) = w.upgrade() {
-                crate::host::retry_chroma_broker_setup();
-                refresh_host_status(&app);
                 app.global::<State>().set_status_line("requesting Chroma broker setup…".into());
+                crate::host::request_retry_chroma_broker_setup(Some(make_status_cb(app.as_weak())));
             }
         });
     });
@@ -6335,7 +6557,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_fetch_wyvrn_catalog(move || {
             if let Some(app) = w.upgrade() {
                 crate::host::fetch_wyvrn_catalog();
-                refresh_host_status(&app);
+                refresh_host_status_async(&app);
                 app.global::<State>().set_status_line("fetching Razer WYVRN catalog…".into());
             }
         });
@@ -6344,8 +6566,15 @@ pub fn install(app: &AppWindow) -> SharedRt {
         let w = app.as_weak();
         app.global::<State>().on_test_haptics_pulse(move || {
             if let Some(app) = w.upgrade() {
-                let msg = crate::host::test_haptics_pulse();
-                app.global::<State>().set_status_line(msg.into());
+                let back = app.as_weak();
+                app.global::<State>().set_status_line("sending haptics pulse…".into());
+                crate::host::request_test_haptics_pulse(None, Box::new(move |msg| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = back.upgrade() {
+                            app.global::<State>().set_status_line(msg.into());
+                        }
+                    });
+                }));
             }
         });
     });
@@ -6356,20 +6585,27 @@ pub fn install(app: &AppWindow) -> SharedRt {
             let Some(app) = w.upgrade() else { return };
             let st = app.global::<State>();
             let idx = st.get_selected_device();
-            let msg = if idx >= 0 {
-                if let Some(row) = st.get_devices().row_data(idx as usize) {
-                    if row.kind == "pad" {
-                        crate::host::test_haptics_pulse_for(Some(row.id.as_str()))
-                    } else {
-                        "no controller selected".into()
-                    }
-                } else {
-                    "no controller selected".into()
-                }
+            let target = if idx >= 0 {
+                st.get_devices()
+                    .row_data(idx as usize)
+                    .filter(|row| row.kind == "pad")
+                    .map(|row| row.id.to_string())
             } else {
-                "no controller selected".into()
+                None
             };
-            st.set_status_line(msg.into());
+            let Some(id) = target else {
+                st.set_status_line("no controller selected".into());
+                return;
+            };
+            st.set_status_line("sending controller pulse…".into());
+            let back = app.as_weak();
+            crate::host::request_test_haptics_pulse(Some(id), Box::new(move |msg| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = back.upgrade() {
+                        app.global::<State>().set_status_line(msg.into());
+                    }
+                });
+            }));
         });
     });
     bind(app, &shared, |app, _sh| {
@@ -6423,7 +6659,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     _ => "merge",
                 };
                 let msg = crate::prefs::set_host_chroma_paint_mode(mode);
-                crate::host::apply_protocol_prefs();
+                crate::host::request_apply_protocol_prefs(None);
                 let st = app.global::<State>();
                 st.set_host_chroma_mode(crate::prefs::host_chroma_paint_mode_index());
                 st.set_status_line(msg.into());
@@ -6435,7 +6671,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_set_host_chroma_strength(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_chroma_paint_strength(v.round() as u8);
-                crate::host::apply_protocol_prefs();
+                crate::host::request_apply_protocol_prefs(None);
                 let st = app.global::<State>();
                 st.set_host_chroma_strength(f32::from(crate::prefs::host_chroma_paint_strength()));
                 st.set_status_line(msg.into());
@@ -6447,7 +6683,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_set_host_chroma_fade(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_chroma_paint_fade_ms(v.round() as u32);
-                crate::host::apply_protocol_prefs();
+                crate::host::request_apply_protocol_prefs(None);
                 let st = app.global::<State>();
                 st.set_host_chroma_fade(crate::prefs::host_chroma_paint_fade_ms() as f32);
                 st.set_status_line(msg.into());
@@ -6466,7 +6702,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     _ => "merge",
                 };
                 let msg = crate::prefs::set_host_openrgb_paint_mode(mode);
-                crate::host::apply_protocol_prefs();
+                crate::host::request_apply_protocol_prefs(None);
                 let st = app.global::<State>();
                 st.set_host_openrgb_mode(crate::prefs::host_openrgb_paint_mode_index());
                 st.set_status_line(msg.into());
@@ -6478,7 +6714,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_set_host_openrgb_strength(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_openrgb_paint_strength(v.round() as u8);
-                crate::host::apply_protocol_prefs();
+                crate::host::request_apply_protocol_prefs(None);
                 let st = app.global::<State>();
                 st.set_host_openrgb_strength(f32::from(crate::prefs::host_openrgb_paint_strength()));
                 st.set_status_line(msg.into());
@@ -6490,7 +6726,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_set_host_openrgb_fade(move |v| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_openrgb_paint_fade_ms(v.round() as u32);
-                crate::host::apply_protocol_prefs();
+                crate::host::request_apply_protocol_prefs(None);
                 let st = app.global::<State>();
                 st.set_host_openrgb_fade(crate::prefs::host_openrgb_paint_fade_ms() as f32);
                 st.set_status_line(msg.into());
@@ -6503,7 +6739,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
         app.global::<State>().on_set_host_paint_device(move |id, enabled| {
             if let Some(app) = w.upgrade() {
                 let msg = crate::prefs::set_host_paint_device(&id, enabled);
-                crate::host::apply_protocol_prefs();
+                crate::host::request_apply_protocol_prefs(None);
                 refresh_host_paint_devices(&app);
                 app.global::<State>().set_status_line(msg.into());
             }
@@ -6893,72 +7129,115 @@ pub fn install(app: &AppWindow) -> SharedRt {
         });
     });
 
-    // ── HyperShift stance (feel.toml) ─────────────────────────────────────
+    // ── HyperShift stance & FEEL timing (feel.toml) ───────────────────────
+    // Project immediately on the UI thread, then persist `feel.toml` on a serialized background
+    // worker so `atomic_write` + `sync_all` never stalls the Slint event loop.
+    enum FeelIoCmd {
+        Hypershift { gen: u64, mode: neuron::feel::LayerMode, back: slint::Weak<AppWindow> },
+        Timing { gen: u64, hold_ms: u64, gap_ms: u64, coyote_ms: u64, back: slint::Weak<AppWindow> },
+    }
+    static FEEL_IO_SVC: crate::worker::Service<FeelIoCmd> = crate::worker::Service::new();
+    static FEEL_HYPER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static FEEL_TIMING_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn feel_io_tx() -> Option<std::sync::mpsc::Sender<FeelIoCmd>> {
+        crate::worker::service_sender(&FEEL_IO_SVC, "neuron-feel-io", |rx| {
+            crate::worker::drain(rx, "neuron-feel-io", |cmd| match cmd {
+                FeelIoCmd::Hypershift { gen, mode, back } => {
+                    if FEEL_HYPER_GEN.load(std::sync::atomic::Ordering::Acquire) != gen {
+                        return;
+                    }
+                    let mut cfg = neuron::feel::FeelConfig::load();
+                    cfg.hypershift = mode;
+                    match cfg.save() {
+                        Ok(()) => crate::dispatch::request_reload(),
+                        Err(e) => {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(app) = back.upgrade() {
+                                    app.global::<State>()
+                                        .set_status_line(format!("stance not saved: {e}").into());
+                                }
+                            });
+                        }
+                    }
+                }
+                FeelIoCmd::Timing { gen, hold_ms, gap_ms, coyote_ms, back } => {
+                    if FEEL_TIMING_GEN.load(std::sync::atomic::Ordering::Acquire) != gen {
+                        return;
+                    }
+                    let mut cfg = neuron::feel::FeelConfig::load();
+                    cfg.hold_ms = hold_ms;
+                    cfg.gap_ms = gap_ms;
+                    cfg.coyote_ms = coyote_ms;
+                    match cfg.save() {
+                        Ok(()) => crate::dispatch::request_reload(),
+                        Err(e) => {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(app) = back.upgrade() {
+                                    app.global::<State>()
+                                        .set_status_line(format!("feel timing not saved: {e}").into());
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+        })
+    }
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
         app.global::<State>().on_set_hypershift_mode(move |mode| {
             if let Some(app) = w.upgrade() {
                 let st = app.global::<State>();
                 let m = neuron::feel::LayerMode::parse(mode.as_str());
-                let mut cfg = neuron::feel::FeelConfig::load();
-                cfg.hypershift = m;
-                match cfg.save() {
-                    Ok(()) => {
-                        st.set_hypershift_mode(m.describe().into());
-                        // the live engine adopts the stance on its next tick.
-                        crate::dispatch::request_reload();
-                        st.set_status_line(
-                            format!(
-                                "HyperShift stance -> {} ({})",
-                                m.describe(),
-                                match m {
-                                    neuron::feel::LayerMode::Hold => "live while held",
-                                    neuron::feel::LayerMode::Latch => "tap on, tap off",
-                                    neuron::feel::LayerMode::Smart =>
-                                        "tap latches, hold is momentary",
-                                    neuron::feel::LayerMode::OneShot => "next press only",
-                                }
-                            )
-                            .into(),
-                        );
-                    }
-                    Err(e) => st.set_status_line(format!("stance not saved: {e}").into()),
+                st.set_hypershift_mode(m.describe().into());
+                st.set_status_line(
+                    format!(
+                        "HyperShift stance -> {} ({})",
+                        m.describe(),
+                        match m {
+                            neuron::feel::LayerMode::Hold => "live while held",
+                            neuron::feel::LayerMode::Latch => "tap on, tap off",
+                            neuron::feel::LayerMode::Smart => "tap latches, hold is momentary",
+                            neuron::feel::LayerMode::OneShot => "next press only",
+                        }
+                    )
+                    .into(),
+                );
+                let gen = FEEL_HYPER_GEN
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    .wrapping_add(1);
+                if let Some(tx) = feel_io_tx() {
+                    let _ = tx.send(FeelIoCmd::Hypershift { gen, mode: m, back: app.as_weak() });
                 }
             }
         });
     });
-
-    // ── FEEL timing windows (feel.toml) ───────────────────────────────────
-    // Mirrors the stance picker exactly: load FeelConfig → set the three ms fields → save →
-    // request_reload so the live engine adopts the new windows on its next tick. The three GUI
-    // props are re-pinned to the persisted values so the sliders never drift from disk. (The only
-    // clamp here is a 0 floor; the upper bound is enforced by the sliders' `maximum` in bindings.slint.)
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
         app.global::<State>()
             .on_set_feel_timing(move |hold_ms, gap_ms, coyote_ms| {
                 if let Some(app) = w.upgrade() {
                     let st = app.global::<State>();
-                    let mut cfg = neuron::feel::FeelConfig::load();
-                    cfg.hold_ms = hold_ms.max(0) as u64;
-                    cfg.gap_ms = gap_ms.max(0) as u64;
-                    cfg.coyote_ms = coyote_ms.max(0) as u64;
-                    match cfg.save() {
-                        Ok(()) => {
-                            st.set_feel_hold_ms(cfg.hold_ms as i32);
-                            st.set_feel_gap_ms(cfg.gap_ms as i32);
-                            st.set_feel_coyote_ms(cfg.coyote_ms as i32);
-                            // the live engine adopts the new timing on its next tick.
-                            crate::dispatch::request_reload();
-                            st.set_status_line(
-                                format!(
-                                    "feel timing -> hold {}ms · gap {}ms · coyote {}ms",
-                                    cfg.hold_ms, cfg.gap_ms, cfg.coyote_ms
-                                )
-                                .into(),
-                            );
-                        }
-                        Err(e) => st.set_status_line(format!("feel timing not saved: {e}").into()),
+                    let h = hold_ms.max(0) as u64;
+                    let g = gap_ms.max(0) as u64;
+                    let c = coyote_ms.max(0) as u64;
+                    st.set_feel_hold_ms(h as i32);
+                    st.set_feel_gap_ms(g as i32);
+                    st.set_feel_coyote_ms(c as i32);
+                    st.set_status_line(
+                        format!("feel timing -> hold {h}ms · gap {g}ms · coyote {c}ms").into(),
+                    );
+                    let gen = FEEL_TIMING_GEN
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                        .wrapping_add(1);
+                    if let Some(tx) = feel_io_tx() {
+                        let _ = tx.send(FeelIoCmd::Timing {
+                            gen,
+                            hold_ms: h,
+                            gap_ms: g,
+                            coyote_ms: c,
+                            back: app.as_weak(),
+                        });
                     }
                 }
             });
@@ -11515,7 +11794,6 @@ pub fn refresh_layers(app: &AppWindow, sh: &SharedRt) {
     // …and push the edit to the physical board — debounced, gated on LIGHTING_READY + !writes_paused, and
     // skipped when a load/profile path suppressed it (those stream explicitly). fps doesn't route here.
     if edited { schedule_lighting_apply(app, sh); } else { sh.borrow_mut().light_transition = neuron::pattern::TransitionHint::Edit; }
-    request_light_render(app, sh);
 }
 
 // ── THE UNIFIED LIGHTING SURFACE — tiles + auto-rendered knobs over the layer stack ───────────
@@ -12570,16 +12848,26 @@ fn refresh_light_unified(app: &AppWindow, sh: &SharedRt) {
 fn clear_spectrum_surface(app: &AppWindow) {
     SPECTRUM_PROJECTION.with(|cache| *cache.borrow_mut() = None);
     let st = app.global::<State>();
-    st.set_light_stops(ModelRc::new(VecModel::from(Vec::<SpectrumStop>::new())));
-    st.set_light_seq(ModelRc::new(VecModel::from(Vec::<SpectrumFrame>::new())));
+    if st.get_light_stops().row_count() > 0 {
+        st.set_light_stops(ModelRc::new(VecModel::from(Vec::<SpectrumStop>::new())));
+    }
+    if st.get_light_seq().row_count() > 0 {
+        st.set_light_seq(ModelRc::new(VecModel::from(Vec::<SpectrumFrame>::new())));
+    }
     st.set_light_active_frame(0);
     st.set_light_motion("hold".into());
     st.set_light_interp("rgb".into());
-    st.set_light_name_chars(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+    if st.get_light_name_chars().row_count() > 0 {
+        st.set_light_name_chars(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+    }
     // the ramp and header chars too: a stale gradient would paint the next header in the PREVIOUS
     // effect's colours once this layer's name falls back to plain ink
-    st.set_light_name_ramp(ModelRc::new(VecModel::from(Vec::<slint::Color>::new())));
-    st.set_light_effect_chars(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+    if st.get_light_name_ramp().row_count() > 0 {
+        st.set_light_name_ramp(ModelRc::new(VecModel::from(Vec::<slint::Color>::new())));
+    }
+    if st.get_light_effect_chars().row_count() > 0 {
+        st.set_light_effect_chars(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+    }
 }
 
 thread_local! {
@@ -13518,8 +13806,12 @@ fn fmt_uptime(ms: u64) -> String {
 /// per-protocol lines (a bind that failed — real Synapse holding the socket, a second
 /// instance — reads as busy, never green), and the bridged-device count underneath.
 fn refresh_host_paint_devices(app: &AppWindow) {
+    let status = crate::host::status_cached();
+    refresh_host_paint_devices_with(app, &status);
+}
+
+fn refresh_host_paint_devices_with(app: &AppWindow, status: &crate::host::Status) {
     let st = app.global::<State>();
-    let status = crate::host::status();
     let out: Vec<ChromaDeviceRow> = if status.active {
         status
             .game_devices
@@ -13546,8 +13838,26 @@ fn refresh_host_paint_devices(app: &AppWindow) {
 }
 
 pub fn refresh_host_status(app: &AppWindow) {
+    let s = crate::host::status_cached();
+    refresh_host_status_from(app, &s);
+}
+
+/// Project cached host status immediately and kick a coalesced off-thread probe on
+/// `neuron-host-ops` so the 1 Hz System-page tick never acquires `HOST` on the UI thread.
+pub fn refresh_host_status_async(app: &AppWindow) {
+    refresh_host_status(app);
+    let back = app.as_weak();
+    crate::host::request_status_refresh(Some(Box::new(move |status| {
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = back.upgrade() {
+                refresh_host_status_from(&app, &status);
+            }
+        });
+    })));
+}
+
+fn refresh_host_status_from(app: &AppWindow, s: &crate::host::Status) {
     let st = app.global::<State>();
-    let s = crate::host::status();
     // The master toggle shows the LIVE host state, never the saved preference: a bring-up can
     // fail (election lost to another neuron instance, registry error) while the pref still
     // says "on" — the pref is INTENT (kept, so the next launch retries; both the boot path and
@@ -13564,7 +13874,7 @@ pub fn refresh_host_status(app: &AppWindow) {
     st.set_host_openrgb_strength(f32::from(crate::prefs::host_openrgb_paint_strength()));
     st.set_host_openrgb_fade(crate::prefs::host_openrgb_paint_fade_ms() as f32);
     st.set_host_base_always_wins(crate::prefs::host_base_always_wins());
-    refresh_host_paint_devices(app);
+    refresh_host_paint_devices_with(app, s);
     // NB: the password field is deliberately NOT touched here. This runs ~1s while the System
     // page is up, and "empty" is indistinguishable from "the user just cleared the field to
     // remove/replace the secret" — reseeding on empty would let the poller fight that edit and

@@ -355,55 +355,56 @@ fn schedule_static_dpi_flash(
     if !any_managed {
         return false;
     }
-    let Ok(infos) = transport::enumerate() else { return false };
-    let reg = neuron::registry::shared();
-    let active_units = active_local_units()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let mut candidates = Vec::new();
-    for info in infos {
-        let info_unit = info.instance();
-        if !all_surfaces {
-            if pid != 0 && info.pid != pid {
-                continue;
-            }
-            if !unit.is_empty() && info_unit != unit {
-                continue;
-            }
-        }
-        if crate::host::owns_surface(info.pid, &info_unit) || active_units.contains_key(&info_unit) {
-            continue;
-        }
-        let Some(def) = reg.find_for_pipe(&info).cloned() else { continue };
-        let Some(ldef) = def.lighting.clone() else { continue };
-        if !ldef.protocol.is_razer() || ldef.custom_frame.is_none() {
-            continue;
-        }
-        let Some(scene) = restorable_static_scene(info.pid) else { continue };
-        candidates.push(StaticFlashTarget {
-            info,
-            def,
-            ldef,
-            scene,
-            unit: info_unit,
-        });
-    }
-    if candidates.is_empty() {
-        return false;
-    }
-    let mut gens = Vec::with_capacity(candidates.len());
-    {
-        let mut map = static_cue_gens()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for candidate in &candidates {
-            let gen = NEXT_STATIC_DPI_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-            map.insert(candidate.unit.clone(), gen);
-            gens.push(gen);
-        }
-    }
+    let unit_owned = unit.to_string();
     let _ = crate::worker::spawn_detached("neuron-dpi-flash", move || {
+        let Ok(infos) = transport::enumerate() else { return };
+        let reg = neuron::registry::shared();
+        let active_units = active_local_units()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut candidates = Vec::new();
+        for info in infos {
+            let info_unit = info.instance();
+            if !all_surfaces {
+                if pid != 0 && info.pid != pid {
+                    continue;
+                }
+                if !unit_owned.is_empty() && info_unit != unit_owned {
+                    continue;
+                }
+            }
+            if crate::host::owns_surface(info.pid, &info_unit) || active_units.contains_key(&info_unit) {
+                continue;
+            }
+            let Some(def) = reg.find_for_pipe(&info).cloned() else { continue };
+            let Some(ldef) = def.lighting.clone() else { continue };
+            if !ldef.protocol.is_razer() || ldef.custom_frame.is_none() {
+                continue;
+            }
+            let Some(scene) = restorable_static_scene(info.pid) else { continue };
+            candidates.push(StaticFlashTarget {
+                info,
+                def,
+                ldef,
+                scene,
+                unit: info_unit,
+            });
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let mut gens = Vec::with_capacity(candidates.len());
+        {
+            let mut map = static_cue_gens()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for candidate in &candidates {
+                let gen = NEXT_STATIC_DPI_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+                map.insert(candidate.unit.clone(), gen);
+                gens.push(gen);
+            }
+        }
         flash_static_targets(candidates, gens, rgb, dur);
     });
     true

@@ -1023,12 +1023,12 @@ fn main() {
                         // vanished so local lighting resumes on its own instead of freezing at its
                         // last latched frame. UNGATED by page: recovery can't wait for the user to
                         // open SYSTEM. No-op when the host is off or every base is still alive.
-                        crate::host::heartbeat();
+                        crate::host::request_heartbeat();
                         // CONNECTIONS statuses live too: the OBS connect state flips async when OBS
                         // answers, and a port can free up, so re-read the host's honest status while
                         // SYSTEM is on screen. Only when the page is up (idle cost stays zero).
                         if st.get_window_shown() && st.get_page() == 3 {
-                            crate::glue::refresh_host_status(app);
+                            crate::glue::refresh_host_status_async(app);
                         }
                     }
                     // Event poke: a host-bus signal (client connect/disconnect/paint, layer
@@ -1039,7 +1039,7 @@ fn main() {
                         && st.get_window_shown()
                         && st.get_page() == 3
                     {
-                        crate::glue::refresh_host_status(app);
+                        crate::glue::refresh_host_status_async(app);
                     }
                 }
                 // VITALS provider: while a `vitals` layer is live (previewing or streaming), feed the core
@@ -1252,6 +1252,9 @@ fn main() {
     if !restored {
         flight::trace("life", "device shutdown incomplete", 0);
         eprintln!("neuron: device shutdown incomplete");
+    }
+    if !prefs::flush_blocking(Duration::from_secs(2)) {
+        eprintln!("neuron: timed out waiting for background preferences flush");
     }
     updater::clean_exit();
     // The tray wake thread-local holds `resident`; release it while worker threads are alive.
