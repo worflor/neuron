@@ -19,7 +19,7 @@ import {
     PocketCard, ClipboardVariable, ClipboardOperationRow, BeaconMacro, RhythmBindRow, MacroBlock, MacroCard, EffectTileMeta, EffectParam,
     SpectrumStop, SpectrumFrame, GradientPreset, PairChip, AssistOffer, StopDoubt, PaletteChip,
     ChromaLabCell, ChromaLabSwatch, ChromaLabStrip, ChromaLabTemplate, ChromaLabMark, ChromaLabScene,
-    LightingLayerChoice, LightingPresetChoice, NoteRow, NoteMedia
+    LightingLayerChoice, LightingPresetChoice, NoteRow, NoteMedia, HapticDeviceRow, ParticleItem
 } from "models.slint";
 
 export global State {
@@ -1031,8 +1031,16 @@ export global State {
     in-out property <bool> host-haptics-wideband: false;
     in-out property <int> host-haptics-profile: 0;       // 0 = balanced, 1 = controlled, 2 = dynamic
     in-out property <float> host-haptics-intensity: 1.0; // 0.0..=1.0 wideband gamut scale
+    in-out property <[HapticDeviceRow]> host-haptic-devices;
     callback set-host-haptics-profile(int);
     callback set-host-haptics-intensity(float);
+    callback set-host-haptic-device(string, bool);
+    callback set-host-haptic-device-gain(string, float);
+    // ── celebratory / seasonal particle overlay (0% CPU when idle) ──
+    in-out property <[ParticleItem]> particles;
+    in-out property <bool> particles-active: false;
+    callback tick-particles(float, float, float, float);
+    callback celebrate();
     in-out property <[SurfaceOwnerRow]> host-surface-owners;
     in-out property <string> host-openrgb-status: "";
     in-out property <string> host-openrgb-client-status: "";

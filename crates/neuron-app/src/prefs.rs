@@ -296,6 +296,13 @@ pub struct Prefs {
     /// Sensa wideband tactile intensity scale, `0.0..=1.0` (default `1.0`).
     #[serde(default = "default_haptics_intensity")]
     pub haptics_intensity: f32,
+    /// Haptic device paths disabled from visitor/game vibration (empty = all participate).
+    #[serde(default)]
+    pub host_haptic_disabled_devices: Vec<String>,
+    /// Per-device haptic gain multipliers (`0.0..=1.0`), keyed by device path.
+    /// Declared near `lighting` because TOML tables must follow flat scalars.
+    #[serde(default)]
+    pub host_haptic_device_gains: BTreeMap<String, f32>,
     /// LIGHTING — the persisted applied effect/layer stack + chosen fps, keyed by device pid (4-digit
     /// hex). Lets each lit board resume its effect across a relaunch. Empty by default; ONLY the
     /// lighting page writes it. Declared LAST: it serialises as `[lighting.<pid>]` sub-tables, and TOML
@@ -516,6 +523,8 @@ impl Default for Prefs {
             host_openrgb_client_addr: default_host_openrgb_client_addr(),
             haptics_profile: 0,
             haptics_intensity: default_haptics_intensity(),
+            host_haptic_disabled_devices: Vec::new(),
+            host_haptic_device_gains: BTreeMap::new(),
             lighting: BTreeMap::new(),
         }
     }
@@ -627,6 +636,16 @@ impl Prefs {
         salvage!("host_openrgb_client_addr", host_openrgb_client_addr);
         salvage!("haptics_profile", haptics_profile);
         salvage!("haptics_intensity", haptics_intensity);
+        salvage!("host_haptic_disabled_devices", host_haptic_disabled_devices);
+        if let Some(v) = table.get("host_haptic_device_gains").and_then(toml::Value::as_table) {
+            p.host_haptic_device_gains = v
+                .iter()
+                .filter_map(|(k, val)| {
+                    let f = val.as_float().or_else(|| val.as_integer().map(|i| i as f64))? as f32;
+                    f.is_finite().then(|| (k.clone(), f.clamp(0.0, 1.0)))
+                })
+                .collect();
+        }
         // `lighting` is a per-device map — salvage it board-by-board so one corrupt record drops only
         // itself, not every other saved stack.
         if let Some(v) = table.get("lighting") {
@@ -1351,6 +1370,65 @@ fn paint_mode_index(mode: &str) -> i32 {
     }
 }
 
+/// Read the list of haptic device paths excluded from visitor vibration.
+pub fn host_haptic_disabled_devices() -> Vec<String> {
+    Prefs::with_cached(|p| p.host_haptic_disabled_devices.clone())
+}
+
+/// Whether a haptic device participates in visitor vibration (default `true`).
+#[cfg(test)]
+pub fn host_haptic_device_enabled(id: &str) -> bool {
+    Prefs::with_cached(|p| !p.host_haptic_disabled_devices.iter().any(|x| x.eq_ignore_ascii_case(id)))
+}
+
+/// Persist whether a haptic device participates in visitor vibration.
+pub fn set_host_haptic_device(id: &str, enabled: bool) -> String {
+    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut p = Prefs::load();
+    if enabled {
+        p.host_haptic_disabled_devices.retain(|x| !x.eq_ignore_ascii_case(id));
+    } else if !p.host_haptic_disabled_devices.iter().any(|x| x.eq_ignore_ascii_case(id)) {
+        p.host_haptic_disabled_devices.push(id.to_string());
+    }
+    p.host_haptic_disabled_devices.sort();
+    p.host_haptic_disabled_devices.dedup();
+    match p.save() {
+        Ok(()) => "haptics permissions saved".into(),
+        Err(e) => format!("save failed: {e}"),
+    }
+}
+
+/// Snapshot of per-device haptic gains (`0.0..=1.0`, omitted = `1.0`).
+pub fn host_haptic_device_gains() -> BTreeMap<String, f32> {
+    Prefs::with_cached(|p| p.host_haptic_device_gains.clone())
+}
+
+/// Read one device's persisted haptic gain multiplier (`0.0..=1.0`, default `1.0`).
+#[cfg(test)]
+pub fn host_haptic_device_gain(id: &str) -> f32 {
+    Prefs::with_cached(|p| {
+        p.host_haptic_device_gains
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(id))
+            .map_or(1.0, |(_, v)| if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 })
+    })
+}
+
+/// Persist one device's haptic gain multiplier (`0.0..=1.0`).
+pub fn set_host_haptic_device_gain(id: &str, gain: f32) -> String {
+    let clamped = if gain.is_finite() { gain.clamp(0.0, 1.0) } else { 1.0 };
+    let _transaction = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut p = Prefs::load();
+    p.host_haptic_device_gains.retain(|k, _| !k.eq_ignore_ascii_case(id));
+    if (clamped - 1.0).abs() > 0.001 {
+        p.host_haptic_device_gains.insert(id.to_string(), clamped);
+    }
+    match p.save() {
+        Ok(()) => format!("device haptics → {:.0}%", clamped * 100.0),
+        Err(e) => format!("save failed: {e}"),
+    }
+}
+
 // ── CHROMA (games) paint lane ──────────────────────────────────────────────
 pub fn host_chroma_paint_mode() -> String {
     Prefs::with_cached(|p| normalize_paint_mode(&p.host_chroma_paint_mode).to_string())
@@ -1940,6 +2018,23 @@ mod tests {
         assert!(!host_base_always_wins());
     }
 
+    #[test]
+    fn host_haptic_permissions_and_gains_round_trip() {
+        let _g = cwd_guard();
+        assert!(host_haptic_device_enabled("pad-1"));
+        assert!((host_haptic_device_gain("pad-1") - 1.0).abs() < 1e-5);
+        set_host_haptic_device("pad-1", false);
+        set_host_haptic_device("PAD-1", false);
+        assert!(!host_haptic_device_enabled("pad-1"));
+        assert_eq!(host_haptic_disabled_devices().len(), 1);
+        set_host_haptic_device("pad-1", true);
+        assert!(host_haptic_device_enabled("pad-1"));
+        set_host_haptic_device_gain("pad-1", 0.4);
+        assert!((host_haptic_device_gain("PAD-1") - 0.4).abs() < 1e-5);
+        set_host_haptic_device_gain("pad-1", 1.0);
+        assert!(host_haptic_device_gains().is_empty());
+    }
+
     /// Lighting state persists per-device and reloads losslessly (fps + a multi-layer stack).
     #[test]
     fn explicit_empty_scene_is_distinct_from_old_empty_and_fps_only_records() {
@@ -2127,6 +2222,8 @@ mod tests {
             host_openrgb_client_addr: "192.168.1.50:6742".into(),
             haptics_profile: 2,
             haptics_intensity: 0.45,
+            host_haptic_disabled_devices: vec!["pad-a".into()],
+            host_haptic_device_gains: BTreeMap::from([("pad-b".into(), 0.35)]),
             lighting: d.lighting.clone(),
         };
         let body = toml::to_string_pretty(&want).unwrap();

@@ -1067,4 +1067,36 @@ export component AppWindow inherits Window {
             }
         }
     }
+
+    // ── celebratory / seasonal particle overlay (non-blocking, 0% CPU when idle) ──
+    if State.particles-active : Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: transparent;
+        clip: true;
+        for p in State.particles : Rectangle {
+            x: p.x * 1px;
+            y: p.y * 1px;
+            width: p.w * 1px;
+            height: p.h * 1px;
+            border-radius: p.round ? (p.w * 0.5px) : 1px;
+            background: p.color;
+            opacity: p.opacity;
+            transform-rotation: p.angle * 1deg;
+        }
+    }
+    Timer {
+        interval: 16ms;
+        running: State.particles-active;
+        triggered => {
+            State.tick-particles(
+                0.016,
+                root.width / 1px,
+                root.height / 1px,
+                (fascia.absolute-position.y + fascia.height) / 1px,
+            );
+        }
+    }
 }

@@ -5382,4 +5382,56 @@ mod tests {
         assert_eq!(adapter.active_pid(), Some(4242));
         assert!(adapter.has_lighting_claims(), "reloaded catalog must activate Start/Idle immediately");
     }
+
+    #[test]
+    fn blend_modes_and_strength_compose_over_base_layer() {
+        let mut k = Kernel::new();
+        k.declare(SurfaceInfo::grid("kb", "BlackWidow", SurfaceKind::Keyboard, 6, 22));
+        let t0 = Instant::now();
+        let base_owner = k.next_source();
+        let _ = k.claim(
+            "kb",
+            base_owner,
+            band::BASE,
+            LeaseSpec::Pinned,
+            Content::Fill(Rgb(100, 150, 200)),
+            t0,
+        );
+
+        let cfg_json = r#"{
+          "ExternalCommands": [
+            {
+              "External_Command_ID": "Start",
+              "Chroma_Events": [{ "Chroma_Effect": "Solid_Kb", "Category": "Idle", "Loop": "infinity" }]
+            }
+          ]
+        }"#;
+        let mut entry = GameCatalogEntry {
+            name: "BlendGame".to_string(),
+            config: WyvrnConfig::parse_json(cfg_json).unwrap(),
+            ..Default::default()
+        };
+        entry.insert_chroma("Solid_Kb", solid_kb(Rgb(120, 60, 40), 1, 0.033));
+        let mut cat = HapticCatalog::new();
+        cat.insert_game(entry);
+
+        let policy = PaintPolicy::opaque();
+        let mut adapter = WyvrnAdapter::with_policy(cat, Arc::clone(&policy));
+        adapter.handle_wire_line("v1;load;BlendGame;101", &mut k, t0);
+
+        // Over (replace)
+        assert_eq!(k.resolve("kb", t0).unwrap()[0], Some(Rgb(120, 60, 40)));
+        // Add (boost)
+        policy.update(crate::arbiter::BlendMode::Add, 100, 0, None);
+        assert_eq!(k.resolve("kb", t0).unwrap()[0], Some(Rgb(220, 210, 240)));
+        // Multiply (tint)
+        policy.update(crate::arbiter::BlendMode::Multiply, 100, 0, None);
+        assert_eq!(k.resolve("kb", t0).unwrap()[0], Some(Rgb(47, 35, 31)));
+        // Screen (merge)
+        policy.update(crate::arbiter::BlendMode::Screen, 100, 0, None);
+        assert_eq!(k.resolve("kb", t0).unwrap()[0], Some(Rgb(173, 175, 209)));
+        // Strength 50% Over
+        policy.update(crate::arbiter::BlendMode::Over, 50, 0, None);
+        assert_eq!(k.resolve("kb", t0).unwrap()[0], Some(Rgb(110, 105, 120)));
+    }
 }

@@ -4240,7 +4240,7 @@ fn device_blueprint_dna_strip_fits_at_min_width() {
 #[test]
 #[ignore = "run by gui_tests_in_fresh_processes"]
 fn lighting_visitors_haptics_and_owners_fits_at_min_width() {
-    use crate::ui::SurfaceOwnerRow;
+    use crate::ui::{HapticDeviceRow, SurfaceOwnerRow};
     use slint::{ModelRc, VecModel};
     let _cwd = crate::testsupport::cwd_guard("apptest_visitors_haptics_min_width");
     std::env::set_var("SLINT_BACKEND", "winit-software");
@@ -4259,7 +4259,33 @@ fn lighting_visitors_haptics_and_owners_fits_at_min_width() {
     st.set_host_haptics_active(true);
     st.set_host_haptics_profile(1);
     st.set_host_haptics_intensity(0.75);
-    st.set_host_haptics_line("wideband: Kraken V4 Pro (gated: NEURON_SENSA_WRITE=1) · gamepad: Xbox Pad".into());
+    st.set_host_haptics_line("wideband: Kraken V4 Pro (gated: NEURON_SENSA_WRITE=1) · gamepad: Switch Pro, Wii U Pro".into());
+    st.set_host_haptic_devices(ModelRc::new(VecModel::from(vec![
+        HapticDeviceRow {
+            id: "pad:switch-pro".into(),
+            name: "Nintendo Switch Pro Controller".into(),
+            kind: "HD rumble".into(),
+            gated: false,
+            enabled: true,
+            gain: 0.85,
+        },
+        HapticDeviceRow {
+            id: "pad:wii-u-pro".into(),
+            name: "Wii U Pro Controller".into(),
+            kind: "rumble".into(),
+            gated: false,
+            enabled: false,
+            gain: 0.5,
+        },
+        HapticDeviceRow {
+            id: "wb:kraken-v4-pro".into(),
+            name: "Kraken V4 Pro".into(),
+            kind: "wideband".into(),
+            gated: true,
+            enabled: true,
+            gain: 1.0,
+        },
+    ])));
     st.set_host_surface_owners(ModelRc::new(VecModel::from(vec![
         SurfaceOwnerRow {
             surface: "Razer Huntsman V3 Pro".into(),

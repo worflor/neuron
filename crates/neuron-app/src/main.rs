@@ -52,6 +52,7 @@ mod mic;
 mod migrate;
 mod notifs;
 mod overlay;
+mod particles;
 mod prefs;
 mod lat_log;
 mod prof_log;

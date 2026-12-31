@@ -103,6 +103,147 @@ component ObsFinder inherits Rectangle {
     }
 }
 
+// THE WYVRN FINDER — an inline miniature of Razer's installer flow showing what actually matters:
+// pick the separate RAZER CHROMA APP (not Synapse 4), click the dimmed "Continue as Guest" text,
+// skip Cortex, then let Neuron own devices via RzChromatic64.dll. Built solely from Theme tokens.
+component WyvrnFinder inherits Rectangle {
+    background: Theme.bg;
+    border-radius: Theme.radius;
+    border-width: Theme.hair;
+    border-color: Theme.line;
+    clip: true;
+
+    VerticalLayout {
+        spacing: 0px;
+        // slim window title bar
+        Rectangle {
+            height: 20px;
+            background: Theme.bg-2;
+            HorizontalLayout {
+                padding-left: 8px; padding-right: 8px; spacing: 6px;
+                VerticalLayout { alignment: center; Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.accent-dim; } }
+                Mono { text: "Razer Gaming Software"; color: Theme.text-faint; font-size: Theme.fs-small; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 5px;
+                        Rectangle { width: 6px; height: 6px; border-radius: 3px; background: Theme.line; }
+                        Rectangle { width: 6px; height: 6px; border-radius: 3px; background: Theme.line; }
+                        Rectangle { width: 6px; height: 6px; border-radius: 3px; background: Theme.line; }
+                    }
+                }
+            }
+        }
+        Rectangle { height: Theme.hair; background: Theme.line; }
+        // three-stage schematic: pick Chroma App → Continue as Guest → direct game link
+        HorizontalLayout {
+            padding: 8px;
+            spacing: 8px;
+
+            // stage 1: installer sidebar (only RAZER CHROMA APP is lit)
+            Rectangle {
+                horizontal-stretch: 1;
+                background: Theme.bg-2;
+                border-radius: Theme.radius-sm;
+                border-width: Theme.hair;
+                border-color: Theme.line;
+                VerticalLayout {
+                    padding: 6px; spacing: 3px;
+                    Mono { text: "1 · INSTALLER"; color: Theme.text-faint; font-size: Theme.fs-small; overflow: elide; }
+                    Mono { text: "Synapse 4 (skip)"; color: Theme.text-faint; font-size: Theme.fs-small; overflow: elide; }
+                    Rectangle {
+                        height: 19px;
+                        border-radius: Theme.radius-sm;
+                        background: Theme.accent-glow;
+                        border-width: Theme.hair;
+                        border-color: Theme.accent-line;
+                        HorizontalLayout {
+                            padding-left: 5px; padding-right: 5px; spacing: 4px;
+                            VerticalLayout { alignment: center; Rectangle { width: 6px; height: 6px; border-radius: 3px; border-width: 1.5px; border-color: Theme.accent; background: transparent; } }
+                            Mono { text: "CHROMA APP"; color: Theme.accent; font-size: Theme.fs-small; overflow: elide; horizontal-stretch: 1; }
+                        }
+                    }
+                    Mono { text: "Axon / Cortex (no)"; color: Theme.text-faint; font-size: Theme.fs-small; overflow: elide; }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        Rectangle {
+                            border-radius: Theme.radius-sm;
+                            background: Theme.warn-glow;
+                            border-width: Theme.hair;
+                            border-color: Theme.warn-line;
+                            height: 16px;
+                            HorizontalLayout {
+                                padding-left: 5px; padding-right: 5px;
+                                Mono { text: "Synapse 3 removed"; color: Theme.warn; font-size: Theme.fs-small; overflow: elide; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout { alignment: center; horizontal-stretch: 0; Mono { text: "›"; color: Theme.text-faint; } }
+
+            // stage 2: sign-in screen dark pattern (Guest is plain dimmed text)
+            Rectangle {
+                horizontal-stretch: 1;
+                background: Theme.bg-2;
+                border-radius: Theme.radius-sm;
+                border-width: Theme.hair;
+                border-color: Theme.line;
+                VerticalLayout {
+                    padding: 6px; spacing: 4px;
+                    Mono { text: "2 · FIRST LAUNCH"; color: Theme.text-faint; font-size: Theme.fs-small; overflow: elide; }
+                    Rectangle {
+                        height: 18px;
+                        border-radius: Theme.radius-sm;
+                        background: Theme.well;
+                        border-width: Theme.hair;
+                        border-color: Theme.line;
+                        HorizontalLayout {
+                            alignment: center;
+                            Mono { text: "SIGN IN (skip)"; color: Theme.text-faint; font-size: Theme.fs-small; overflow: elide; }
+                        }
+                    }
+                    Rectangle {
+                        height: 19px;
+                        border-radius: Theme.radius-sm;
+                        background: Theme.accent-glow;
+                        border-width: Theme.hair;
+                        border-color: Theme.accent-line;
+                        HorizontalLayout {
+                            alignment: center; padding-left: 4px; padding-right: 4px;
+                            Mono { text: "Continue as Guest"; color: Theme.accent; font-size: Theme.fs-small; overflow: elide; }
+                        }
+                    }
+                    Mono { text: "blends into bg · no account"; color: Theme.text-faint; font-size: Theme.fs-small; overflow: elide; }
+                }
+            }
+
+            VerticalLayout { alignment: center; horizontal-stretch: 0; Mono { text: "›"; color: Theme.text-faint; } }
+
+            // stage 3: once System32 DLL lands, stop Razer and restart running games
+            Rectangle {
+                horizontal-stretch: 1;
+                background: Theme.bg-2;
+                border-radius: Theme.radius-sm;
+                border-width: Theme.hair;
+                border-color: Theme.line;
+                VerticalLayout {
+                    padding: 6px; spacing: 4px;
+                    Mono { text: "3 · HANDOFF"; color: Theme.text-faint; font-size: Theme.fs-small; overflow: elide; }
+                    Mono { text: "RzChromatic64.dll"; color: Theme.text-mid; font-size: Theme.fs-small; overflow: elide; }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        VerticalLayout { alignment: center; horizontal-stretch: 0; Rectangle { width: 6px; height: 6px; border-radius: 3px; background: Theme.accent; } }
+                        Mono { text: "stop Razer"; color: Theme.accent; font-size: Theme.fs-small; overflow: elide; horizontal-stretch: 1; }
+                    }
+                    Mono { text: "restart open games"; color: Theme.text-faint; font-size: Theme.fs-small; overflow: elide; }
+                }
+            }
+        }
+    }
+}
+
 // A connection LAMP — a small contact light that reads dark at rest and lights phosphor with a
 // soft halo the instant its protocol is actually up (a port bound, OBS authenticated). The one
 // place a glow is earned: a lamp that is genuinely ON. The fade-in IS the "yes, it connected"
@@ -1218,7 +1359,7 @@ export component SettingsPanel inherits VerticalLayout {
                             clicked => { State.retry-chroma-broker(); }
                         }
                     }
-                    if State.host-chroma-streams.length > 0 || State.host-chroma-live : HorizontalLayout {
+                    HorizontalLayout {
                         spacing: 12px;
                         if State.host-chroma-streams.length > 0 : MoreLink {
                             open: State.host-chroma-detail-open;
@@ -1228,6 +1369,12 @@ export component SettingsPanel inherits VerticalLayout {
                             open: false;
                             closed-text: "lab in LIGHTING ›";
                             clicked => { State.chroma-lab-open = true; State.page = 1; }
+                        }
+                        MoreLink {
+                            open: State.host-wyvrn-runtime-guide-open;
+                            closed-text: "▸ setup guide";
+                            open-text: "▾ hide guide";
+                            clicked => { State.host-wyvrn-runtime-guide-open = !State.host-wyvrn-runtime-guide-open; }
                         }
                         Rectangle { horizontal-stretch: 1; }
                     }
@@ -1249,9 +1396,10 @@ export component SettingsPanel inherits VerticalLayout {
                             text: "get Razer runtime";
                             clicked => { State.open-razer-runtime(); }
                         }
-                        if State.host-wyvrn-synapse-running : Button {
-                            text: "stop Synapse";
-                            clicked => { State.purge-synapse(); }
+                        if State.host-wyvrn-synapse-running : ConfirmButton {
+                            text: "stop Razer";
+                            confirm-text: "stop?";
+                            confirmed => { State.purge-synapse(); }
                         }
                         if State.host-wyvrn-can-fetch-catalog : Button {
                             text: State.host-wyvrn-fetch-label;
@@ -1274,19 +1422,19 @@ export component SettingsPanel inherits VerticalLayout {
                             wrap: word-wrap;
                         }
                     }
-                    if State.host-wyvrn-runtime-guide-open && State.host-wyvrn-runtime-needs-update : Rectangle {
+                    if State.host-wyvrn-runtime-guide-open : Rectangle {
                         background: Theme.well;
                         border-width: Theme.hair;
                         border-color: Theme.line;
                         border-radius: Theme.radius;
                         VerticalLayout {
                             padding: 10px;
-                            spacing: 5px;
+                            spacing: 7px;
                             HorizontalLayout {
                                 spacing: 8px;
                                 Mono {
                                     horizontal-stretch: 1;
-                                    text: "why Synapse 4 opened — Razer only ships RzChromatic64.dll >= 2.0.2.0 inside it. Neuron never bundles or runs Synapse.";
+                                    text: "Razer Chroma App (not Synapse 4) installs System32\\RzChromatic64.dll >= 2.0.2.0. Neuron never bundles or runs Razer apps.";
                                     color: Theme.text-mid;
                                     font-size: Theme.fs-small;
                                     wrap: word-wrap;
@@ -1298,14 +1446,21 @@ export component SettingsPanel inherits VerticalLayout {
                                     clicked => { State.host-wyvrn-runtime-guide-open = false; }
                                 }
                             }
+                            WyvrnFinder {}
                             Mono {
-                                text: "1 · install Synapse 4 in the browser tab — Neuron auto-checks System32\\RzChromatic64.dll every ~3 s";
+                                text: "1 · install RAZER CHROMA APP only — uninstalls Synapse 3 (migrate profiles first); say no to Cortex";
                                 color: Theme.text-faint;
                                 font-size: Theme.fs-small;
                                 wrap: word-wrap;
                             }
                             Mono {
-                                text: "2 · once detected, stop Synapse (sets services to Manual, keeps RzChromatic64.dll) so Neuron owns your devices";
+                                text: "2 · on sign-in, click the plain \"Continue as Guest\" text — Neuron checks RzChromatic64.dll every ~3 s";
+                                color: Theme.text-faint;
+                                font-size: Theme.fs-small;
+                                wrap: word-wrap;
+                            }
+                            Mono {
+                                text: "3 · click stop Razer (sets services to Manual, keeps the DLL), then restart any already-open game";
                                 color: Theme.text-faint;
                                 font-size: Theme.fs-small;
                                 wrap: word-wrap;

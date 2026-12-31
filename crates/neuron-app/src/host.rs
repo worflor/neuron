@@ -493,6 +493,17 @@ pub struct Status {
     pub openrgb_clients: Vec<ClientStatus>,
 }
 
+/// Per-device haptic participation + gain snapshot for `LIGHTING → VISITORS`.
+#[derive(Clone, Debug, Default)]
+pub struct HapticDeviceStatus {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub gated: bool,
+    pub enabled: bool,
+    pub gain: f32,
+}
+
 /// Live WYVRN game integration and Sensa HD / ERM haptics snapshot for the UI.
 #[derive(Clone, Debug, Default)]
 pub struct WyvrnStatus {
@@ -514,6 +525,7 @@ pub struct WyvrnStatus {
     pub haptic_active: bool,
     pub wideband_sinks: Vec<String>,
     pub gamepad_sinks: Vec<String>,
+    pub haptic_devices: Vec<HapticDeviceStatus>,
     /// True when a wideband haptic headset is connected but `NEURON_SENSA_WRITE=1` is off.
     pub sensa_write_gated: bool,
 }
@@ -1549,10 +1561,10 @@ fn drive_wideband_group(
         stiffness_r: frame.right.stiffness,
     };
     let gain = haptics_intensity();
-    let mut mapped = gamut.map(intent, active_wideband_profile(), now_secs);
-    mapped.wideband.amplitude = (mapped.wideband.amplitude * gain).clamp(0.0, 1.0);
-    mapped.wideband.transient = (mapped.wideband.transient * gain).clamp(0.0, 1.0);
-    let silent = mapped.wideband.amplitude <= 0.005 && mapped.wideband.transient <= 0.005;
+    let mapped = gamut.map(intent, active_wideband_profile(), now_secs);
+    let base_amp = (mapped.wideband.amplitude * gain).clamp(0.0, 1.0);
+    let base_tr = (mapped.wideband.transient * gain).clamp(0.0, 1.0);
+    let silent = base_amp <= 0.005 && base_tr <= 0.005;
     if !silent || !active.is_empty() {
         if silent {
             gamut.reset();
@@ -1561,7 +1573,21 @@ fn drive_wideband_group(
             }
         } else {
             for dev in devs {
-                if neuron::haptics::set_wideband(dev, mapped.wideband) {
+                let (enabled, dev_gain) = haptic_device_policy(dev);
+                let amp = (base_amp * dev_gain).clamp(0.0, 1.0);
+                let tr = (base_tr * dev_gain).clamp(0.0, 1.0);
+                if !enabled || (amp <= 0.005 && tr <= 0.005) {
+                    if active.remove(dev) {
+                        let _ = neuron::haptics::set_wideband(dev, neuron::haptics::WidebandHaptic::OFF);
+                    }
+                    continue;
+                }
+                let sample = neuron::haptics::WidebandHaptic {
+                    amplitude: amp,
+                    frequency_hz: mapped.wideband.frequency_hz,
+                    transient: tr,
+                };
+                if neuron::haptics::set_wideband(dev, sample) {
                     active.insert(dev.clone());
                 }
             }
@@ -1623,6 +1649,7 @@ impl WyvrnPump {
                 st.synapse_running_procs = syn_procs;
                 st.wideband_sinks = wb_devs.iter().map(|d| friendly_haptic_label(d, "Wideband haptics")).collect();
                 st.gamepad_sinks = pads.iter().map(|d| friendly_haptic_label(d, "Gamepad")).collect();
+                st.haptic_devices = collect_haptic_devices(&wb_devs, &pads);
                 st.sensa_write_gated = any_sensa_gated(&wb_devs);
             }
 
@@ -1777,7 +1804,25 @@ impl WyvrnPump {
                                     }
                                 } else {
                                     for pad in &haptic_plan.erm_pads {
-                                        if neuron::haptics::set(pad, scaled) {
+                                        let (enabled, dev_gain) = haptic_device_policy(pad);
+                                        let dev_scaled = neuron::haptics::Rumble {
+                                            low: (scaled.low * dev_gain).clamp(0.0, 1.0),
+                                            high: (scaled.high * dev_gain).clamp(0.0, 1.0),
+                                            left_trigger: (scaled.left_trigger * dev_gain).clamp(0.0, 1.0),
+                                            right_trigger: (scaled.right_trigger * dev_gain).clamp(0.0, 1.0),
+                                        };
+                                        let dev_silent = !enabled
+                                            || (dev_scaled.low <= 0.005
+                                                && dev_scaled.high <= 0.005
+                                                && dev_scaled.left_trigger <= 0.005
+                                                && dev_scaled.right_trigger <= 0.005);
+                                        if dev_silent {
+                                            if active_pads.remove(pad) {
+                                                let _ = neuron::haptics::set(pad, neuron::haptics::Rumble::OFF);
+                                            }
+                                            continue;
+                                        }
+                                        if neuron::haptics::set(pad, dev_scaled) {
                                             active_pads.insert(pad.clone());
                                         }
                                     }
@@ -1862,6 +1907,7 @@ impl WyvrnPump {
                         || !active_pads.is_empty();
                     st.wideband_sinks = wb_devs.iter().map(|d| friendly_haptic_label(d, "Wideband haptics")).collect();
                     st.gamepad_sinks = pads.iter().map(|d| friendly_haptic_label(d, "Gamepad")).collect();
+                    st.haptic_devices = collect_haptic_devices(&wb_devs, &pads);
                     st.sensa_write_gated = any_sensa_gated(&wb_devs);
                 }
                 thread::sleep(Duration::from_millis(33));
@@ -2445,6 +2491,7 @@ fn chroma_shm_roster_and_wyvrn(probe: Option<&ChromaShmProbe>) -> (Vec<String>, 
             WyvrnStatus {
                 wideband_sinks: wb.iter().map(|d| friendly_haptic_label(d, "Wideband haptics")).collect(),
                 gamepad_sinks: pads.iter().map(|d| friendly_haptic_label(d, "Gamepad")).collect(),
+                haptic_devices: collect_haptic_devices(&wb, &pads),
                 sensa_write_gated: any_sensa_gated(&wb),
                 ..WyvrnStatus::default()
             },
@@ -2609,7 +2656,10 @@ pub fn test_haptics_pulse_for(target: Option<&str>) -> String {
     if neuron::writes::writes_paused() {
         return "device writes are paused".into();
     }
-    let matches_target = |d: &String| target.is_none_or(|t| d.eq_ignore_ascii_case(t));
+    let matches_target = |d: &String| match target {
+        Some(t) => d.eq_ignore_ascii_case(t),
+        None => haptic_device_policy(d).0,
+    };
     let pads: Vec<String> = neuron::haptics::devices().into_iter().filter(matches_target).collect();
     let wb: Vec<String> = neuron::haptics::wideband_devices().into_iter().filter(matches_target).collect();
     if pads.is_empty() && wb.is_empty() {
@@ -2641,24 +2691,31 @@ pub fn test_haptics_pulse_for(target: Option<&str>) -> String {
     static WB_TEST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if !wb_direct.is_empty() {
         let gen = WB_TEST_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        let gain = haptics_intensity();
-        if gain <= 0.005 {
+        let global_gain = haptics_intensity();
+        let freq_hz = match active_wideband_profile() {
+            neuron::haptics::TactileProfile::WidebandLra { resonant_hz, .. } => f32::from(resonant_hz),
+            _ => 110.0,
+        };
+        let mut any_wb = false;
+        for dev in &wb_direct {
+            let dev_gain = global_gain * haptic_device_policy(dev).1;
+            if dev_gain <= 0.005 {
+                continue;
+            }
+            let pulse = neuron::haptics::WidebandHaptic {
+                amplitude: (0.45 * dev_gain).clamp(0.0, 1.0),
+                frequency_hz: freq_hz,
+                transient: (0.5 * dev_gain).clamp(0.0, 1.0),
+            };
+            let _ = neuron::haptics::set_wideband(dev, pulse);
+            any_wb = true;
+        }
+        if !any_wb {
             return if fired.is_empty() {
                 "wideband intensity is 0% (muted)".into()
             } else {
                 format!("pulsed {} · wideband intensity is 0% (muted)", fired.join(" + "))
             };
-        }
-        let pulse = neuron::haptics::WidebandHaptic {
-            amplitude: (0.45 * gain).clamp(0.0, 1.0),
-            frequency_hz: match active_wideband_profile() {
-                neuron::haptics::TactileProfile::WidebandLra { resonant_hz, .. } => f32::from(resonant_hz),
-                _ => 110.0,
-            },
-            transient: (0.5 * gain).clamp(0.0, 1.0),
-        };
-        for dev in &wb_direct {
-            let _ = neuron::haptics::set_wideband(dev, pulse);
         }
         let wb_clone = wb_direct.clone();
         let _ = crate::worker::spawn_detached("wideband-test-pulse-off", move || {
@@ -3720,6 +3777,100 @@ fn sync_remote_base_scenes(
 
 static HAPTICS_PROFILE_IDX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HAPTICS_INTENSITY_PERMILLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1000);
+static HAPTIC_POLICY: Mutex<Option<(HashSet<String>, HashMap<String, f32>)>> = Mutex::new(None);
+
+/// Refresh in-memory per-device haptic permissions and gains from saved prefs.
+pub fn apply_haptic_prefs() {
+    let disabled: HashSet<String> = crate::prefs::host_haptic_disabled_devices()
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let gains: HashMap<String, f32> = crate::prefs::host_haptic_device_gains()
+        .into_iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 }))
+        .collect();
+    *HAPTIC_POLICY.lock().unwrap_or_else(PoisonError::into_inner) = Some((disabled, gains));
+}
+
+/// Update one device's in-memory haptic gain immediately (while prefs save is debounced).
+pub fn set_haptic_device_gain_live(id: &str, gain: f32) {
+    let key = id.to_ascii_lowercase();
+    let clamped = if gain.is_finite() { gain.clamp(0.0, 1.0) } else { 1.0 };
+    let mut g = HAPTIC_POLICY.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_, gains) = g.get_or_insert_with(|| {
+        let d = crate::prefs::host_haptic_disabled_devices()
+            .into_iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let m = crate::prefs::host_haptic_device_gains()
+            .into_iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 }))
+            .collect();
+        (d, m)
+    });
+    if (clamped - 1.0).abs() <= 0.001 {
+        gains.remove(&key);
+    } else {
+        gains.insert(key, clamped);
+    }
+}
+
+fn haptic_device_policy(id: &str) -> (bool, f32) {
+    let key = id.to_ascii_lowercase();
+    let mut g = HAPTIC_POLICY.lock().unwrap_or_else(PoisonError::into_inner);
+    let (disabled, gains) = g.get_or_insert_with(|| {
+        let d = crate::prefs::host_haptic_disabled_devices()
+            .into_iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let m = crate::prefs::host_haptic_device_gains()
+            .into_iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 }))
+            .collect();
+        (d, m)
+    });
+    let enabled = !disabled.contains(&key);
+    let gain = gains.get(&key).copied().unwrap_or(1.0);
+    (enabled, gain)
+}
+
+fn collect_haptic_devices(wb_devs: &[String], pads: &[String]) -> Vec<HapticDeviceStatus> {
+    let mut out = Vec::new();
+    for dev in wb_devs {
+        let is_pad = pads.iter().any(|p| p.eq_ignore_ascii_case(dev));
+        let kind = if is_pad { "HD rumble" } else { "wideband" };
+        let fallback = if is_pad { "Controller" } else { "Wideband haptics" };
+        let base = u16::from_str_radix(&neuron::controls::pid_from_path(dev), 16)
+            .map_or_else(|_| fallback.to_string(), |p| neuron::badge::name(neuron::registry::CanonicalPid::of(p)));
+        let gated = neuron::sensa::requires_sensa_gate(dev) && !neuron::sensa::sensa_writes_enabled();
+        let (enabled, gain) = haptic_device_policy(dev);
+        out.push(HapticDeviceStatus {
+            id: dev.clone(),
+            name: base,
+            kind: kind.to_string(),
+            gated,
+            enabled,
+            gain,
+        });
+    }
+    for pad in pads {
+        if wb_devs.iter().any(|w| w.eq_ignore_ascii_case(pad)) {
+            continue;
+        }
+        let base = u16::from_str_radix(&neuron::controls::pid_from_path(pad), 16)
+            .map_or_else(|_| "Gamepad".to_string(), |p| neuron::badge::name(neuron::registry::CanonicalPid::of(p)));
+        let (enabled, gain) = haptic_device_policy(pad);
+        out.push(HapticDeviceStatus {
+            id: pad.clone(),
+            name: base,
+            kind: "rumble".to_string(),
+            gated: false,
+            enabled,
+            gain,
+        });
+    }
+    out
+}
 
 pub fn set_haptics_profile(idx: i32) {
     let clamped = match idx {

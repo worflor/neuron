@@ -22,8 +22,8 @@ use crate::migrate;
 use crate::runtime::{self, AppRuntime};
 use crate::ui::{
     AppRuleRow, AppWindow, BadgeView, BeaconMacro, ChromaDeviceRow, ChromaStreamRow, SurfaceOwnerRow, CheckCell, CheckLine, ClipboardOperationRow, ClipboardVariable, DeviceRow, DiagRow, EffectParam,
-    EffectRow, EffectTileMeta, GlyphChip, ImportLine, KnobRow, LightingLayerChoice, LightingPresetChoice, MacroBlock, MacroCard, MaterialCard, OrganRow,
-    PingKind, PocketCard, ProfileRow, RadialSector, RhythmBindRow, RuleRow, SpectrumFrame, GradientPreset, PairChip,
+    EffectRow, EffectTileMeta, GlyphChip, HapticDeviceRow, ImportLine, KnobRow, LightingLayerChoice, LightingPresetChoice, MacroBlock, MacroCard, MaterialCard, OrganRow,
+    ParticleItem, PingKind, PocketCard, ProfileRow, RadialSector, RhythmBindRow, RuleRow, SpectrumFrame, GradientPreset, PairChip,
     SpectrumStop, LightingStackRow,
     DeviceActions, State, Theme,
 };
@@ -6327,11 +6327,11 @@ pub fn install(app: &AppWindow) -> SharedRt {
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
         app.global::<State>().on_open_razer_runtime(move || {
-            open_external("https://www.razer.com/synapse-4");
+            open_external("https://www.razer.com/chroma");
             if let Some(app) = w.upgrade() {
                 let st = app.global::<State>();
                 st.set_host_wyvrn_runtime_guide_open(true);
-                st.set_status_line("opened Synapse 4 page — follow the inline steps once installed".into());
+                st.set_status_line("opened Razer Chroma page — pick RAZER CHROMA APP only, then Continue as Guest".into());
             }
         });
     });
@@ -6410,6 +6410,110 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     app.global::<State>().set_status_line(msg.into());
                 }
             });
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_set_host_haptic_device(move |id, enabled| {
+            let msg = crate::prefs::set_host_haptic_device(id.as_str(), enabled);
+            crate::host::apply_haptic_prefs();
+            if let Some(app) = w.upgrade() {
+                let st = app.global::<State>();
+                let model = st.get_host_haptic_devices();
+                if let Some(vec) = model.as_any().downcast_ref::<VecModel<HapticDeviceRow>>() {
+                    for i in 0..vec.row_count() {
+                        if let Some(mut row) = vec.row_data(i) {
+                            if row.id == id {
+                                row.enabled = enabled;
+                                vec.set_row_data(i, row);
+                                break;
+                            }
+                        }
+                    }
+                }
+                st.set_status_line(msg.into());
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        static HAPTIC_DEV_SAVE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let w = app.as_weak();
+        app.global::<State>().on_set_host_haptic_device_gain(move |id, val| {
+            let clamped = if val.is_finite() { val.clamp(0.0, 1.0) } else { 1.0 };
+            crate::host::set_haptic_device_gain_live(id.as_str(), clamped);
+            if let Some(app) = w.upgrade() {
+                let st = app.global::<State>();
+                let model = st.get_host_haptic_devices();
+                if let Some(vec) = model.as_any().downcast_ref::<VecModel<HapticDeviceRow>>() {
+                    for i in 0..vec.row_count() {
+                        if let Some(mut row) = vec.row_data(i) {
+                            if row.id == id {
+                                row.gain = clamped;
+                                vec.set_row_data(i, row);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let gen = HAPTIC_DEV_SAVE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel).wrapping_add(1);
+            let id_owned = id.to_string();
+            let w2 = w.clone();
+            slint::Timer::single_shot(std::time::Duration::from_millis(250), move || {
+                if HAPTIC_DEV_SAVE_GEN.load(std::sync::atomic::Ordering::Acquire) != gen {
+                    return;
+                }
+                let msg = crate::prefs::set_host_haptic_device_gain(&id_owned, clamped);
+                if let Some(app) = w2.upgrade() {
+                    app.global::<State>().set_status_line(msg.into());
+                }
+            });
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_celebrate(move || {
+            if let Some(app) = w.upgrade() {
+                trigger_confetti(&app);
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_tick_particles(move |dt, vw, vh, fascia_y| {
+            let Some(app) = w.upgrade() else { return };
+            let st = app.global::<State>();
+            let w = vw.max(320.0);
+            let top = fascia_y.max(32.0);
+            let shelves = [
+                // Top fascia ledge (split with center gap so some confetti cascades down).
+                crate::particles::Shelf { x: 0.0, y: top, w: w * 0.36, h: 4.0 },
+                crate::particles::Shelf { x: w * 0.64, y: top, w: w * 0.36, h: 4.0 },
+                // Content card / header ledges scaled to viewport width.
+                crate::particles::Shelf { x: w * 0.08, y: (top + 118.0).min(vh - 96.0), w: w * 0.30, h: 4.0 },
+                crate::particles::Shelf { x: w * 0.56, y: (top + 196.0).min(vh - 76.0), w: w * 0.34, h: 4.0 },
+                crate::particles::Shelf { x: w * 0.14, y: (top + 286.0).min(vh - 56.0), w: w * 0.28, h: 4.0 },
+            ];
+            let live = crate::particles::tick(dt, w, vh.max(200.0), &shelves);
+            if live.is_empty() {
+                st.set_particles(ModelRc::new(VecModel::default()));
+                st.set_particles_active(false);
+                return;
+            }
+            let items: Vec<ParticleItem> = live
+                .into_iter()
+                .map(|p| ParticleItem {
+                    x: p.x,
+                    y: p.y,
+                    w: p.w,
+                    h: p.h,
+                    angle: p.angle,
+                    color: slint::Color::from_rgb_u8(p.color[0], p.color[1], p.color[2]),
+                    opacity: p.opacity(),
+                    round: p.is_round(),
+                })
+                .collect();
+            st.set_particles(ModelRc::new(VecModel::from(items)));
         });
     });
     // VISITORS — how external paint (games via Chroma, tools via OpenRGB) combines with your own
@@ -7437,6 +7541,7 @@ pub fn refresh_app_prefs(app: &AppWindow) {
         let hi = crate::prefs::haptics_intensity();
         crate::host::set_haptics_profile(i32::from(hp));
         crate::host::set_haptics_intensity(hi);
+        crate::host::apply_haptic_prefs();
         st.set_host_haptics_profile(crate::host::haptics_profile_idx());
         st.set_host_haptics_intensity(crate::host::haptics_intensity());
     }
@@ -13522,6 +13627,21 @@ fn fmt_uptime(ms: u64) -> String {
 /// CONNECTIONS truth → the System card: pref gates into the toggles, PORT truth into the
 /// per-protocol lines (a bind that failed — real Synapse holding the socket, a second
 /// instance — reads as busy, never green), and the bridged-device count underneath.
+fn trigger_confetti(app: &AppWindow) {
+    let accent = app.global::<Theme>().get_accent();
+    let logical = app.window().size().to_logical(app.window().scale_factor());
+    let ox = (logical.width * 0.55).max(160.0);
+    let oy = (logical.height * 0.32).max(120.0);
+    crate::particles::burst(
+        crate::particles::ParticleKind::Confetti,
+        ox,
+        oy,
+        42,
+        [accent.red(), accent.green(), accent.blue()],
+    );
+    app.global::<State>().set_particles_active(true);
+}
+
 fn refresh_host_paint_devices(app: &AppWindow) {
     let st = app.global::<State>();
     let status = crate::host::status();
@@ -13807,8 +13927,14 @@ pub fn refresh_host_status(app: &AppWindow) {
         && !s.wyvrn.runtime_ok
         && !s.wyvrn.runtime_label.is_empty();
     st.set_host_wyvrn_runtime_needs_update(needs_runtime);
-    if !needs_runtime && st.get_host_wyvrn_runtime_guide_open() {
-        st.set_host_wyvrn_runtime_guide_open(false);
+    thread_local! {
+        static PREV_RUNTIME_OK: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+    if chroma_on && s.active && s.wyvrn_ready && !broker_upgrade && !s.wyvrn.runtime_label.is_empty() {
+        let prev = PREV_RUNTIME_OK.with(|c| c.replace(Some(s.wyvrn.runtime_ok)));
+        if prev == Some(false) && s.wyvrn.runtime_ok {
+            trigger_confetti(app);
+        }
     }
     let syn_running = chroma_on
         && s.active
@@ -13830,12 +13956,13 @@ pub fn refresh_host_status(app: &AppWindow) {
     }
     if syn_running {
         SAW_SYNAPSE_RUNNING.with(|c| c.set(true));
-    } else if SAW_SYNAPSE_RUNNING.with(|c| c.replace(false))
-        && st.get_purge_status().starts_with("requesting admin")
-    {
-        let done_msg = "Synapse stopped — services set to Manual (RzChromatic64.dll kept)";
-        st.set_purge_status(done_msg.into());
-        st.set_status_line(done_msg.into());
+    } else if SAW_SYNAPSE_RUNNING.with(|c| c.replace(false)) {
+        trigger_confetti(app);
+        if st.get_purge_status().starts_with("requesting admin") {
+            let done_msg = "Razer software stopped — services set to Manual (RzChromatic64.dll kept)";
+            st.set_purge_status(done_msg.into());
+            st.set_status_line(done_msg.into());
+        }
     }
     let has_cached_catalog = s.wyvrn.catalog_source.split(" + ").any(|p| p.starts_with("cached "));
     let show_catalog_btn =
@@ -13862,6 +13989,46 @@ pub fn refresh_host_status(app: &AppWindow) {
     st.set_host_haptics_available(haptics_available);
     st.set_host_haptics_active(s.wyvrn.haptic_active);
     st.set_host_haptics_line(haptic_parts.join(" \u{00b7} ").into());
+    {
+        let next_rows: Vec<HapticDeviceRow> = s
+            .wyvrn
+            .haptic_devices
+            .iter()
+            .map(|d| HapticDeviceRow {
+                id: d.id.as_str().into(),
+                name: d.name.as_str().into(),
+                kind: d.kind.as_str().into(),
+                gated: d.gated,
+                enabled: d.enabled,
+                gain: d.gain,
+            })
+            .collect();
+        let cur = st.get_host_haptic_devices();
+        let same_shape = cur.row_count() == next_rows.len()
+            && next_rows
+                .iter()
+                .enumerate()
+                .all(|(i, nr)| cur.row_data(i).is_some_and(|cr| cr.id == nr.id));
+        if same_shape {
+            if let Some(vec) = cur.as_any().downcast_ref::<VecModel<HapticDeviceRow>>() {
+                for (i, nr) in next_rows.into_iter().enumerate() {
+                    if vec.row_data(i).is_some_and(|cr| {
+                        cr.name != nr.name
+                            || cr.kind != nr.kind
+                            || cr.gated != nr.gated
+                            || cr.enabled != nr.enabled
+                            || (cr.gain - nr.gain).abs() > 0.002
+                    }) {
+                        vec.set_row_data(i, nr);
+                    }
+                }
+            } else {
+                st.set_host_haptic_devices(ModelRc::new(VecModel::from(next_rows)));
+            }
+        } else {
+            st.set_host_haptic_devices(ModelRc::new(VecModel::from(next_rows)));
+        }
+    }
     st.set_pad_haptics_connected(
         !s.wyvrn.gamepad_sinks.is_empty()
             || s.wyvrn

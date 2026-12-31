@@ -57,8 +57,22 @@ DLL, so it inspects `System32\RzChromatic64.dll` read-only (PE version, `PluginC
 exports, and `WinVerifyTrust` Authenticode signer `"Razer USA Ltd."`, without loading or
 executing the DLL) and surfaces missing, outdated (such as Synapse 3's `1.0.0.30`),
 unsigned, or incomplete runtimes honestly under `SYSTEM → CONNECTIONS`, with a
-**get Razer runtime** button that opens Razer's official download page
-(`https://www.razer.com/synapse-4`) when an update is needed.
+**get Razer runtime** button that opens Razer's Chroma page
+(`https://www.razer.com/chroma`) and an inline setup guide showing the standalone
+**Razer Chroma App** flow (`RAZER CHROMA APP` only — no Synapse 4, decline Cortex,
+click the unaccented **Continue as Guest** option on sign-in, then **stop Razer** to
+set Razer services to `Manual` while keeping `RzChromatic64.dll`, and restart any
+already-open game). Note that Razer's installer removes Synapse 3.
+
+On 2026-12-31, this zero-account flow was verified live on Windows 11 with **Marvel
+Rivals** (`-EnableChroma`, PID `22856`): **Razer Chroma App `4.0.896`** installed
+Razer-signed `System32\RzChromatic64.dll` **`2.3.5.0`** (`CN=Razer USA Ltd.`), all 8
+Razer services were stopped and set to `Manual` with 0 Razer processes running, and
+UTF-16LE records flowed into `Global\{280F4D44-6AC8-4B21-9F33-EFD0548D76B4}`
+driving keyboard RGB, Wii U Pro ERM rumble, and Switch Pro HD Rumble. Per-device
+visitor haptic toggles and gain sliders live under `LIGHTING → VISITORS`. Whether
+Razer's uninstaller retains `System32\RzChromatic64.dll` after uninstalling Razer
+Chroma App has not been tested yet.
 
 For the per-game `WYVRN.config` / `.chroma` / `.haps` catalog, Neuron checks in order:
 
