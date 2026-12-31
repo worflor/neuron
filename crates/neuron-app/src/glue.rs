@@ -2594,9 +2594,165 @@ pub fn install(app: &AppWindow) -> SharedRt {
         });
     });
     bind(app, &shared, |app, sh| {
+        type EffectGenKey = (u16, String, String);
+
+        struct PendingEffectWait {
+            target: runtime::DeviceTarget,
+            name: String,
+            col: neuron::lighting::Rgb,
+            idx: i32,
+            tokens: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+            deadline: std::time::Instant,
+            w: slint::Weak<AppWindow>,
+            gen: u64,
+        }
+
+        struct EffectWaitState {
+            pending: std::collections::HashMap<EffectGenKey, PendingEffectWait>,
+            started: bool,
+        }
+
         static EFFECT_GENS: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashMap<(u16, String, String), u64>>,
+            std::sync::Mutex<std::collections::HashMap<EffectGenKey, u64>>,
         > = std::sync::OnceLock::new();
+        static EFFECT_WAITER: std::sync::OnceLock<(
+            std::sync::Mutex<EffectWaitState>,
+            std::sync::Condvar,
+        )> = std::sync::OnceLock::new();
+
+        fn is_latest_effect(k: &EffectGenKey, g: u64) -> bool {
+            EFFECT_GENS.get().is_some_and(|m| {
+                m.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(k)
+                    .copied()
+                    == Some(g)
+            })
+        }
+
+        fn submit_effect_now(
+            target: runtime::DeviceTarget,
+            name: String,
+            col: neuron::lighting::Rgb,
+            idx: i32,
+            w_done: slint::Weak<AppWindow>,
+            gen_key: EffectGenKey,
+            gen: u64,
+        ) -> Result<(), String> {
+            let applied = target.clone();
+            let io_key = target.io_key(runtime::OpKind::ApplyEffect);
+            runtime::submit_device_io_keyed(
+                Some(io_key),
+                move || runtime::apply_effect_target(&target, &name, col),
+                move |result| {
+                    if !is_latest_effect(&gen_key, gen) {
+                        return;
+                    }
+                    if let Some(app) = w_done.upgrade() {
+                        let st = app.global::<State>();
+                        let (msg, ok) = result.unwrap_or_else(|e| (e.into(), false));
+                        // the accent marks what the device is ACTUALLY running — only on success.
+                        if ok
+                            && UI_SHARED.with(|s| {
+                                s.borrow()
+                                    .as_ref()
+                                    .is_some_and(|sh| applied.is_selected_in(&sh.borrow().rt))
+                            })
+                        {
+                            st.set_applied_effect(idx);
+                        }
+                        st.set_status_line(msg.into());
+                    }
+                },
+            )
+        }
+
+        // Single persistent coalescing waiter thread for slow-path lighting handoffs: rapid effect
+        // clicks overwrite the board's pending entry in place so live thread count is bounded to 1.
+        fn effect_wait_loop() {
+            let Some((lock, cv)) = EFFECT_WAITER.get() else { return };
+            loop {
+                let mut ready: Vec<(EffectGenKey, PendingEffectWait)> = Vec::new();
+                let mut timed_out: Vec<(EffectGenKey, PendingEffectWait)> = Vec::new();
+                let has_remaining = {
+                    let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    while st.pending.is_empty() {
+                        st = cv.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    let now = std::time::Instant::now();
+                    let keys: Vec<EffectGenKey> = st.pending.keys().cloned().collect();
+                    for k in keys {
+                        let state = st.pending.get(&k).map(|p| {
+                            let done = p
+                                .tokens
+                                .iter()
+                                .all(|d| d.load(std::sync::atomic::Ordering::Acquire));
+                            (done, now >= p.deadline)
+                        });
+                        match state {
+                            Some((true, _)) => {
+                                if let Some(p) = st.pending.remove(&k) {
+                                    ready.push((k, p));
+                                }
+                            }
+                            Some((false, true)) => {
+                                if let Some(p) = st.pending.remove(&k) {
+                                    timed_out.push((k, p));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    !st.pending.is_empty()
+                };
+
+                for (k, p) in ready {
+                    if !is_latest_effect(&k, p.gen) {
+                        continue;
+                    }
+                    if let Err(e) = submit_effect_now(
+                        p.target,
+                        p.name,
+                        p.col,
+                        p.idx,
+                        p.w.clone(),
+                        k.clone(),
+                        p.gen,
+                    ) {
+                        if is_latest_effect(&k, p.gen) {
+                            let w_err = p.w;
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(app) = w_err.upgrade() {
+                                    app.global::<State>().set_status_line(e.into());
+                                }
+                            });
+                        }
+                    }
+                }
+
+                for (k, p) in timed_out {
+                    if is_latest_effect(&k, p.gen) {
+                        let w_err = p.w;
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(app) = w_err.upgrade() {
+                                app.global::<State>().set_status_line(
+                                    "timed out waiting for previous lighting animation to stop"
+                                        .into(),
+                                );
+                            }
+                        });
+                    }
+                }
+
+                if has_remaining {
+                    let st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !st.pending.is_empty() {
+                        let _ = cv.wait_timeout(st, std::time::Duration::from_millis(5));
+                    }
+                }
+            }
+        }
+
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_apply_effect(move |idx| {
@@ -2638,7 +2794,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 st.set_status_line("no effect".into());
                 return;
             };
-            let gen_key = (target.pid, target.unit.clone(), target.dialect.clone());
+            let gen_key: EffectGenKey = (target.pid, target.unit.clone(), target.dialect.clone());
             let gen = {
                 let mut map = EFFECT_GENS
                     .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
@@ -2651,86 +2807,54 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 map.insert(gen_key.clone(), next);
                 next
             };
-            let is_latest = |k: &(u16, String, String), g: u64| -> bool {
-                EFFECT_GENS
-                    .get()
-                    .is_some_and(|m| {
-                        m.lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .get(k)
-                            .copied()
-                            == Some(g)
-                    })
-            };
-            let submit_effect = move |target: runtime::DeviceTarget,
-                                      name: String,
-                                      w_done: slint::Weak<AppWindow>,
-                                      gen_key: (u16, String, String),
-                                      gen: u64|
-                  -> Result<(), String> {
-                let applied = target.clone();
-                let io_key = target.io_key(runtime::OpKind::ApplyEffect);
-                runtime::submit_device_io_keyed(
-                    Some(io_key),
-                    move || runtime::apply_effect_target(&target, &name, col),
-                    move |result| {
-                        if !is_latest(&gen_key, gen) {
-                            return;
-                        }
-                        if let Some(app) = w_done.upgrade() {
-                            let st = app.global::<State>();
-                            let (msg, ok) = result.unwrap_or_else(|e| (e.into(), false));
-                            // the accent marks what the device is ACTUALLY running — only on success.
-                            if ok
-                                && UI_SHARED.with(|s| {
-                                    s.borrow()
-                                        .as_ref()
-                                        .is_some_and(|sh| applied.is_selected_in(&sh.borrow().rt))
-                                })
-                            {
-                                st.set_applied_effect(idx);
-                            }
-                            st.set_status_line(msg.into());
-                        }
-                    },
-                )
-            };
             // Fast path: no active retiring animation thread — submit directly without stalling or spawning.
-            if tokens.iter().all(|done| done.load(std::sync::atomic::Ordering::Acquire)) {
-                if let Err(e) = submit_effect(target, name, w.clone(), gen_key, gen) {
+            if tokens
+                .iter()
+                .all(|done| done.load(std::sync::atomic::Ordering::Acquire))
+            {
+                if let Err(e) = submit_effect_now(target, name, col, idx, w.clone(), gen_key, gen) {
                     st.set_status_line(e.into());
                 }
                 return;
             }
-            // Slow path: wait for the retiring lighting thread OFF `neuron-device-io` so unrelated
-            // DPI/polling/fan/backup jobs are never stalled behind a 3s animation stop wait.
-            let w_wait = w.clone();
-            if !crate::worker::spawn_detached("neuron-effect-wait", move || {
-                if let Err(e) = runtime::await_lighting_stop(&tokens) {
-                    if is_latest(&gen_key, gen) {
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(app) = w_wait.upgrade() {
-                                app.global::<State>().set_status_line(e.into());
-                            }
-                        });
-                    }
+            // Slow path: hand off to the single persistent `neuron-effect-wait` thread so rapid
+            // clicks coalesce per board without spawning extra threads or stalling `neuron-device-io`.
+            let (lock, cv) = EFFECT_WAITER.get_or_init(|| {
+                (
+                    std::sync::Mutex::new(EffectWaitState {
+                        pending: std::collections::HashMap::new(),
+                        started: false,
+                    }),
+                    std::sync::Condvar::new(),
+                )
+            });
+            let mut wait_st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !wait_st.started {
+                if crate::worker::spawn_detached("neuron-effect-wait", effect_wait_loop) {
+                    wait_st.started = true;
+                } else {
+                    drop(wait_st);
+                    st.set_status_line("couldn't start lighting handoff worker".into());
                     return;
                 }
-                if !is_latest(&gen_key, gen) {
-                    return;
-                }
-                if let Err(e) = submit_effect(target, name, w_wait.clone(), gen_key.clone(), gen) {
-                    if is_latest(&gen_key, gen) {
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(app) = w_wait.upgrade() {
-                                app.global::<State>().set_status_line(e.into());
-                            }
-                        });
-                    }
-                }
-            }) {
-                st.set_status_line("couldn't start lighting handoff worker".into());
             }
+            if wait_st.pending.len() >= 64 && !wait_st.pending.contains_key(&gen_key) {
+                wait_st.pending.clear();
+            }
+            wait_st.pending.insert(
+                gen_key,
+                PendingEffectWait {
+                    target,
+                    name,
+                    col,
+                    idx,
+                    tokens,
+                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(3),
+                    w: w.clone(),
+                    gen,
+                },
+            );
+            cv.notify_one();
         });
     });
     bind(app, &shared, |app, sh| {

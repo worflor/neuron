@@ -2418,8 +2418,9 @@ fn refresh_chroma_shm(s: &mut HostState, now: Instant) {
 #[cfg(not(windows))]
 fn refresh_chroma_shm(_s: &mut HostState, _now: Instant) {}
 
-/// Caller MUST hold `SHM_LIFECYCLE` so concurrent bring-ups and teardowns stay serialized while
-/// `HOST` remains unlocked across socket binds, bridge attach, SHM setup, and OBS/OpenRGB startup.
+/// Lock-minimized host initialization: caller MUST hold `SHM_LIFECYCLE` so concurrent bring-ups
+/// and teardowns stay serialized while `HOST` remains unlocked across socket binds, bridge attach,
+/// SHM setup, and OBS/OpenRGB startup, then acquires `HOST` briefly only to publish the completed state.
 fn bring_up() -> bool {
     if EXITING.load(Ordering::Acquire) {
         return false;

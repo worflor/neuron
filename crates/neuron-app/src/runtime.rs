@@ -732,9 +732,18 @@ impl DeviceIo {
             return Err("device I/O is shutting down".into());
         }
         if let Some(ref k) = key {
-            if let Some(existing) = qs.slots.iter_mut().find(|s| s.key.as_ref() == Some(k)) {
-                existing.job = job;
-                return Ok(());
+            // Barrier-scoped latest-wins coalescing: scan backward from the tail and stop at the
+            // first unkeyed FIFO barrier (`slot.key.is_none()` — profile save, backup, or RMW
+            // toggle). A keyed update submitted AFTER a barrier must never overwrite a slot BEFORE
+            // that barrier and jump ahead of it.
+            for existing in qs.slots.iter_mut().rev() {
+                if existing.key.is_none() {
+                    break;
+                }
+                if existing.key.as_ref() == Some(k) {
+                    existing.job = job;
+                    return Ok(());
+                }
             }
         }
         if qs.slots.len() >= DEVICE_IO_CAPACITY {
@@ -4179,8 +4188,12 @@ mod tests {
             let io = DeviceIo::new();
             let (started_tx, started_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
-            let executed_keyed: Arc<Mutex<Vec<(DeviceIoKey, u32)>>> = Arc::new(Mutex::new(Vec::new()));
-            let executed_fifo: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+            #[derive(Clone, Debug, PartialEq, Eq)]
+            enum TraceEvent {
+                Keyed(DeviceIoKey, u32),
+                Barrier(u32),
+            }
+            let trace: Arc<Mutex<Vec<TraceEvent>>> = Arc::new(Mutex::new(Vec::new()));
 
             // Hold the single worker on a deterministic gate so the full burst queues up.
             io.enqueue(Box::new(move || {
@@ -4198,8 +4211,10 @@ mod tests {
 
             let mut closed = false;
             let mut close_handle: Option<std::thread::JoinHandle<()>> = None;
-            let mut expected_keyed: HashMap<DeviceIoKey, u32> = HashMap::new();
-            let mut expected_fifo: Vec<u32> = Vec::new();
+            // Barrier-scoped model: each unkeyed FIFO job opens a new segment so post-barrier
+            // keyed writes can never overwrite pre-barrier slots.
+            let mut expected_segments: Vec<HashMap<DeviceIoKey, u32>> = vec![HashMap::new()];
+            let mut expected_barriers: Vec<u32> = Vec::new();
             let mut used_slots = 0usize;
 
             for op in ops {
@@ -4212,19 +4227,22 @@ mod tests {
                             op: op_kinds[usize::from(op_idx)],
                         };
                         let k_run = key.clone();
-                        let log = Arc::clone(&executed_keyed);
+                        let log = Arc::clone(&trace);
                         let res = io.enqueue_keyed(
                             Some(key.clone()),
                             Box::new(move || {
-                                log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((k_run, seq));
+                                log.lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .push(TraceEvent::Keyed(k_run, seq));
                             }),
                         );
                         if closed {
                             proptest::prop_assert_eq!(res.unwrap_err(), "device I/O is shutting down");
                         } else {
-                            match expected_keyed.entry(key) {
+                            let tail = expected_segments.last_mut().expect("at least one segment");
+                            match tail.entry(key) {
                                 std::collections::hash_map::Entry::Occupied(mut e) => {
-                                    // Overwriting an existing pending key MUST NEVER fail with "busy".
+                                    // Overwriting a key in the current post-barrier segment MUST NEVER fail with "busy".
                                     proptest::prop_assert!(res.is_ok(), "coalesce overwrite must succeed even at capacity");
                                     e.insert(seq);
                                 }
@@ -4241,15 +4259,18 @@ mod tests {
                         }
                     }
                     DeviceIoPropOp::NonCoalesce { seq } => {
-                        let log = Arc::clone(&executed_fifo);
+                        let log = Arc::clone(&trace);
                         let res = io.enqueue(Box::new(move || {
-                            log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(seq);
+                            log.lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(TraceEvent::Barrier(seq));
                         }));
                         if closed {
                             proptest::prop_assert_eq!(res.unwrap_err(), "device I/O is shutting down");
                         } else if used_slots < DEVICE_IO_CAPACITY {
                             proptest::prop_assert!(res.is_ok());
-                            expected_fifo.push(seq);
+                            expected_barriers.push(seq);
+                            expected_segments.push(HashMap::new());
                             used_slots += 1;
                         } else {
                             proptest::prop_assert_eq!(res.unwrap_err(), "device I/O is busy");
@@ -4277,12 +4298,10 @@ mod tests {
                 proptest::prop_assert!(
                     neuron_host::worker::join_bounded(h, Duration::from_secs(2), "device-io-prop").is_some()
                 );
-                proptest::prop_assert!(executed_keyed.lock().unwrap().is_empty());
-                proptest::prop_assert!(executed_fifo.lock().unwrap().is_empty());
+                proptest::prop_assert!(trace.lock().unwrap().is_empty());
             } else {
                 // Drain via a final barrier job, then close cleanly.
                 let (done_tx, done_rx) = mpsc::channel();
-                // Wait briefly if queue was at capacity so barrier can enqueue.
                 let deadline = Instant::now() + Duration::from_secs(2);
                 loop {
                     let tx = done_tx.clone();
@@ -4299,16 +4318,149 @@ mod tests {
                     );
                 }
 
-                // Every queued key ran ONCE with its exact latest seq; FIFO ran in exact order.
-                let ran_keyed = executed_keyed.lock().unwrap().clone();
-                proptest::prop_assert_eq!(ran_keyed.len(), expected_keyed.len());
-                for (k, seq) in ran_keyed {
-                    proptest::prop_assert_eq!(expected_keyed.get(&k).copied(), Some(seq));
+                // Partition the observed execution trace by barriers and verify each segment's
+                // keyed ops ran strictly on their side of every barrier with exact latest seq.
+                let events = trace.lock().unwrap().clone();
+                let mut observed_segments: Vec<HashMap<DeviceIoKey, u32>> = vec![HashMap::new()];
+                let mut observed_barriers: Vec<u32> = Vec::new();
+                for ev in events {
+                    match ev {
+                        TraceEvent::Keyed(k, seq) => {
+                            let prev = observed_segments
+                                .last_mut()
+                                .expect("segment present")
+                                .insert(k, seq);
+                            proptest::prop_assert!(prev.is_none(), "duplicate key ran in same barrier segment");
+                        }
+                        TraceEvent::Barrier(seq) => {
+                            observed_barriers.push(seq);
+                            observed_segments.push(HashMap::new());
+                        }
+                    }
                 }
-                let ran_fifo = executed_fifo.lock().unwrap().clone();
-                proptest::prop_assert_eq!(ran_fifo, expected_fifo);
+                proptest::prop_assert_eq!(observed_barriers, expected_barriers);
+                proptest::prop_assert_eq!(observed_segments, expected_segments);
             }
         }
+    }
+
+    #[test]
+    fn device_io_keyed_coalescing_never_crosses_fifo_barrier() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let io = DeviceIo::new();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let trace: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+
+        io.enqueue(Box::new(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        }))
+        .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let bright_key = DeviceIoKey {
+            pid: 0x00a7,
+            unit: "u0".into(),
+            dialect: "razer".into(),
+            op: OpKind::Brightness,
+        };
+
+        // Pre-barrier brightness updates coalesce (20% -> 40%).
+        for label in ["bright-20", "bright-40"] {
+            let t = Arc::clone(&trace);
+            io.enqueue_keyed(Some(bright_key.clone()), Box::new(move || {
+                t.lock().unwrap().push(label);
+            }))
+            .unwrap();
+        }
+        // Unkeyed FIFO barrier (e.g. profile save).
+        {
+            let t = Arc::clone(&trace);
+            io.enqueue(Box::new(move || {
+                t.lock().unwrap().push("save-profile");
+            }))
+            .unwrap();
+        }
+        // Post-barrier brightness updates coalesce with EACH OTHER (80% -> 90%) without jumping
+        // ahead of `save-profile` or clobbering `bright-40`.
+        for label in ["bright-80", "bright-90"] {
+            let t = Arc::clone(&trace);
+            io.enqueue_keyed(Some(bright_key.clone()), Box::new(move || {
+                t.lock().unwrap().push(label);
+            }))
+            .unwrap();
+        }
+
+        let (done_tx, done_rx) = mpsc::channel();
+        io.enqueue(Box::new(move || { let _ = done_tx.send(()); })).unwrap();
+        let _ = release_tx.send(());
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        if let Some(h) = io.close() {
+            assert!(neuron_host::worker::join_bounded(h, Duration::from_secs(2), "barrier").is_some());
+        }
+
+        assert_eq!(
+            *trace.lock().unwrap(),
+            vec!["bright-40", "save-profile", "bright-90"]
+        );
+    }
+
+    #[test]
+    #[ignore = "latency microbenchmark; run with --ignored --nocapture"]
+    fn neurspresso_part2_latency_bench() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        // 1. DeviceIo keyed coalescing vs simulated 2ms HID writes (200 rapid slider events).
+        let io = DeviceIo::new();
+        let executed = Arc::new(AtomicUsize::new(0));
+        let last_val = Arc::new(AtomicUsize::new(0));
+        let key = DeviceIoKey {
+            pid: 0x00a7,
+            unit: "bench".into(),
+            dialect: "razer".into(),
+            op: OpKind::Brightness,
+        };
+        let t0 = Instant::now();
+        let mut accepted = 0usize;
+        let mut max_enq_us = 0u128;
+        for v in 1..=200usize {
+            let ex = Arc::clone(&executed);
+            let lv = Arc::clone(&last_val);
+            let e0 = Instant::now();
+            if io
+                .enqueue_keyed(
+                    Some(key.clone()),
+                    Box::new(move || {
+                        std::thread::sleep(Duration::from_millis(2));
+                        ex.fetch_add(1, Ordering::Relaxed);
+                        lv.store(v, Ordering::Release);
+                    }),
+                )
+                .is_ok()
+            {
+                accepted += 1;
+            }
+            max_enq_us = max_enq_us.max(e0.elapsed().as_micros());
+        }
+        let burst_us = t0.elapsed().as_micros();
+        let (done_tx, done_rx) = mpsc::channel();
+        io.enqueue(Box::new(move || { let _ = done_tx.send(()); })).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        if let Some(h) = io.close() {
+            let _ = neuron_host::worker::join_bounded(h, Duration::from_secs(2), "bench-io");
+        }
+        eprintln!(
+            "[bench] DeviceIo 200 slider writes: accepted={accepted}/200, ui_total={burst_us}us, ui_max={max_enq_us}us, hw_writes={}, final_val={}",
+            executed.load(Ordering::Relaxed),
+            last_val.load(Ordering::Acquire),
+        );
+        assert_eq!(accepted, 200);
+        assert_eq!(last_val.load(Ordering::Acquire), 200);
     }
 
 }
