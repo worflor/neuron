@@ -466,7 +466,7 @@ pub fn media(ep: &Endpoints, tag: &str, file: &MediaFile, cache: &Path) -> Resul
 /// Resolve a redirect `Location` strictly over HTTPS. Absolute `https://` URLs pass through;
 /// root-relative paths (`/foo`) resolve against the current HTTPS origin; scheme-relative (`//`),
 /// backslash-prefixed (`/\`), `http://`, or other schemes are rejected.
-fn resolve_https_redirect(current: &str, location: &str) -> Option<String> {
+pub(crate) fn resolve_https_redirect(current: &str, location: &str) -> Option<String> {
     if location.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
         return Some(location.to_string());
     }

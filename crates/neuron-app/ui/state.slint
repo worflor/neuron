@@ -1017,6 +1017,10 @@ export global State {
     in-out property <bool> host-wyvrn-live: false;
     in-out property <string> host-wyvrn-label: "WYVRN";
     in-out property <string> host-wyvrn-detail: "";
+    in-out property <bool> host-wyvrn-runtime-needs-update: false;
+    in-out property <bool> host-wyvrn-can-fetch-catalog: false;
+    in-out property <bool> host-wyvrn-fetch-busy: false;
+    in-out property <string> host-wyvrn-fetch-status: "";
     in-out property <string> host-haptics-line: "";
     in-out property <bool> host-haptics-active: false;
     in-out property <bool> host-haptics-available: false;
@@ -1052,6 +1056,8 @@ export global State {
     callback set-host-base-always-wins(bool);
     callback set-host-obs-password(string);                 // save + reconnect with the new secret
     callback retry-chroma-broker();
+    callback open-razer-runtime();
+    callback fetch-wyvrn-catalog();
     callback test-haptics-pulse();
     // LIGHTING page truth strip: a client holds a claim above your base on the selected board
     // (painting now; your effect resumes when it releases).

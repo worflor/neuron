@@ -46,6 +46,29 @@ On a successful upgrade from the Connections card, the tray releases its legacy 
 Chroma session so the new broker can create the WYVRN ring. The tray reconnects when the
 sections are available. Chroma REST remains available during the handoff.
 
+### WYVRN runtime and catalog
+
+Shipping WYVRN games hardcode `System32\RzChromatic64.dll`, check PE file version
+`>= 2.0.2.0`, verify Authenticode signer `"Razer USA Ltd."`, and resolve
+`PluginCoreInitSDK`, `PluginCoreSetEventName`, and `PluginCoreUnInit` (see
+`WyvrnOfficial/CSDK_WyvrnSDK_GameSample`, `UnicodeWyvrnAPI.cpp` and
+`VerifyLibrarySignature.cpp`). Neuron cannot replace or redistribute Razer's signed
+DLL, so it inspects `System32\RzChromatic64.dll` read-only (PE version, `PluginCore*`
+exports, and `WinVerifyTrust` Authenticode signer `"Razer USA Ltd."`, without loading or
+executing the DLL) and surfaces missing, outdated (such as Synapse 3's `1.0.0.30`),
+unsigned, or incomplete runtimes honestly under `SYSTEM → CONNECTIONS`, with a
+**get Razer runtime** button that opens Razer's official download page
+(`https://www.razer.com/synapse-4`) when an update is needed.
+
+For the per-game `WYVRN.config` / `.chroma` / `.haps` catalog, Neuron checks in order:
+
+1. Local vendor `Interhaptics\HapticFolders` directories (if installed).
+2. An opt-in cached download at `%LOCALAPPDATA%\neuron\wyvrn-catalog\<version>`,
+   fetched only when the user clicks **fetch catalog** in `SYSTEM → CONNECTIONS`
+   (HTTPS-only `https://apps.razer.com/hapticfolders/manifest.json`, SHA-256 verified
+   before extraction, path-traversal/symlink/size-capped).
+3. User overlays in `%APPDATA%\neuron\wyvrn`, which always take precedence.
+
 The broker and startup task are machine-wide. One Windows user owns their installation;
 the installer, updater, and uninstaller refuse to replace or remove another user's copy.
 Separate per-user Neuron installations on the same machine are not supported yet.

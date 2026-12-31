@@ -195,4 +195,5 @@ pub mod host_diag;
 pub mod oem_rgb;
 pub mod semantic_display;
 pub mod osc;
+pub mod wyvrn_catalog;
 pub mod zone_resample;

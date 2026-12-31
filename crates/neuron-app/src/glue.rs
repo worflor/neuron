@@ -6323,6 +6323,25 @@ pub fn install(app: &AppWindow) -> SharedRt {
     });
     bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
+        app.global::<State>().on_open_razer_runtime(move || {
+            open_external("https://www.razer.com/synapse-4");
+            if let Some(app) = w.upgrade() {
+                app.global::<State>().set_status_line("opened Razer's official Chroma/Synapse 4 download page".into());
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
+        app.global::<State>().on_fetch_wyvrn_catalog(move || {
+            if let Some(app) = w.upgrade() {
+                crate::host::fetch_wyvrn_catalog();
+                refresh_host_status(&app);
+                app.global::<State>().set_status_line("fetching Razer WYVRN catalog…".into());
+            }
+        });
+    });
+    bind(app, &shared, |app, _sh| {
+        let w = app.as_weak();
         app.global::<State>().on_test_haptics_pulse(move || {
             if let Some(app) = w.upgrade() {
                 let msg = crate::host::test_haptics_pulse();
@@ -13724,13 +13743,19 @@ pub fn refresh_host_status(app: &AppWindow) {
     st.set_host_chroma_setup_busy(s.chroma_setup_busy);
     st.set_host_chroma_roster(s.chroma_shm_roster.join(" · ").into());
 
-    st.set_host_wyvrn_live(chroma_on && s.chroma_native_serving && s.wyvrn_ready);
+    let wyvrn_ready_end_to_end =
+        s.wyvrn_ready && (s.wyvrn.active || (s.wyvrn.runtime_ok && s.wyvrn.catalog_games > 0));
+    st.set_host_wyvrn_live(chroma_on && s.chroma_native_serving && wyvrn_ready_end_to_end);
     st.set_host_wyvrn_label(if s.wyvrn.active {
         format!("WYVRN · {}", s.wyvrn.active_game).into()
     } else if broker_upgrade {
         "WYVRN (upgrade broker)".into()
+    } else if s.wyvrn_ready && !s.wyvrn.runtime_ok && !s.wyvrn.runtime_label.is_empty() {
+        format!("WYVRN ({})", s.wyvrn.runtime_label).into()
     } else if s.wyvrn.catalog_games > 0 {
         format!("WYVRN · {} games", s.wyvrn.catalog_games).into()
+    } else if s.wyvrn_ready {
+        "WYVRN (no catalog)".into()
     } else {
         "WYVRN".into()
     });
@@ -13745,15 +13770,44 @@ pub fn refresh_host_status(app: &AppWindow) {
         parts.join(" · ")
     } else if broker_upgrade {
         format!("broker has {present_sec}/{total_sec} sections — upgrade broker to enable the WYVRN event ring")
-    } else if s.wyvrn.catalog_games > 0 {
-        let overlay = if s.wyvrn.overlay_present { " · user overlay" } else { "" };
-        format!("{} games indexed{overlay} · waiting for game events", s.wyvrn.catalog_games)
     } else if s.wyvrn_ready {
-        "no WYVRN game catalogues found · add overlays in %APPDATA%\\neuron\\wyvrn".into()
+        let mut parts: Vec<String> = Vec::new();
+        if !s.wyvrn.runtime_detail.is_empty() {
+            parts.push(s.wyvrn.runtime_detail.clone());
+        }
+        if s.wyvrn.catalog_games > 0 {
+            let src = if !s.wyvrn.catalog_source.is_empty() {
+                format!(" ({})", s.wyvrn.catalog_source)
+            } else if s.wyvrn.overlay_present {
+                " (overlay)".into()
+            } else {
+                String::new()
+            };
+            parts.push(format!("{} games indexed{src}", s.wyvrn.catalog_games));
+            if s.wyvrn.runtime_ok {
+                parts.push("waiting for game events".into());
+            }
+        } else {
+            parts.push("no WYVRN catalog yet · fetch Razer's public pack or add overlays in %APPDATA%\\neuron\\wyvrn".into());
+        }
+        parts.join(" · ")
     } else {
         String::new()
     };
     st.set_host_wyvrn_detail(wyvrn_detail.into());
+    st.set_host_wyvrn_runtime_needs_update(
+        chroma_on
+            && s.active
+            && s.wyvrn_ready
+            && !broker_upgrade
+            && !s.wyvrn.runtime_ok
+            && !s.wyvrn.runtime_label.is_empty(),
+    );
+    st.set_host_wyvrn_can_fetch_catalog(
+        chroma_on && s.active && s.wyvrn_ready && !broker_upgrade && s.wyvrn.catalog_games == 0,
+    );
+    st.set_host_wyvrn_fetch_busy(s.wyvrn.catalog_fetch_busy);
+    st.set_host_wyvrn_fetch_status(s.wyvrn.catalog_fetch_status.as_str().into());
 
     let mut haptic_parts: Vec<String> = Vec::new();
     if !s.wyvrn.wideband_sinks.is_empty() {

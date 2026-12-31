@@ -1243,6 +1243,25 @@ export component SettingsPanel inherits VerticalLayout {
                         font-size: Theme.fs-small;
                         wrap: word-wrap;
                     }
+                    if State.host-wyvrn-runtime-needs-update || State.host-wyvrn-can-fetch-catalog : HorizontalLayout {
+                        spacing: 8px;
+                        if State.host-wyvrn-runtime-needs-update : Button {
+                            text: "get Razer runtime";
+                            clicked => { State.open-razer-runtime(); }
+                        }
+                        if State.host-wyvrn-can-fetch-catalog : Button {
+                            text: "fetch catalog";
+                            busy: State.host-wyvrn-fetch-busy;
+                            clicked => { State.fetch-wyvrn-catalog(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    if State.host-wyvrn-fetch-status != "" : Mono {
+                        text: State.host-wyvrn-fetch-status;
+                        color: Theme.text-mid;
+                        font-size: Theme.fs-small;
+                        wrap: word-wrap;
+                    }
                     if State.host-haptics-line != "" : HorizontalLayout {
                         spacing: 8px;
                         ConnStatus { horizontal-stretch: 0; lit: State.host-haptics-active; text: "haptics"; }

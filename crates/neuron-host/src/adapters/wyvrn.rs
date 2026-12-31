@@ -3972,6 +3972,275 @@ fn first_nonzero_color(anim: &ChromaAnimation) -> Option<Rgb> {
     })
 }
 
+/// Minimum `RzChromatic64.dll` PE file version accepted by Razer's WYVRN SDK (`UnicodeWyvrnAPI.cpp`).
+pub const RZ_CHROMATIC_MIN_VERSION: [u16; 4] = [2, 0, 2, 0];
+
+/// Exported entry points resolved by Razer's WYVRN SDK (`UnicodeWyvrnAPI.cpp`).
+pub const RZ_CHROMATIC_REQUIRED_EXPORTS: [&str; 3] = [
+    "PluginCoreInitSDK",
+    "PluginCoreSetEventName",
+    "PluginCoreUnInit",
+];
+
+const MAX_RZ_CHROMATIC_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read-only inspection result for Windows' `System32\RzChromatic64.dll`.
+///
+/// Games built against the WYVRN SDK hardcode this path, require file version `>= 2.0.2.0`,
+/// verify Authenticode signer `"Razer USA Ltd."`, and resolve [`RZ_CHROMATIC_REQUIRED_EXPORTS`].
+/// Neuron inspects version and exports without loading or executing the DLL; Authenticode
+/// verification itself is performed by the game.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RzChromaticStatus {
+    Missing,
+    Ready { version: [u16; 4] },
+    TooOld { version: [u16; 4] },
+    MissingExports { version: Option<[u16; 4]>, missing: Vec<&'static str> },
+    Unreadable(String),
+}
+
+impl RzChromaticStatus {
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+}
+
+/// Format a 4-part PE file version tuple (`major.minor.build.revision`).
+#[must_use]
+pub fn format_file_version(v: [u16; 4]) -> String {
+    format!("{}.{}.{}.{}", v[0], v[1], v[2], v[3])
+}
+
+/// Inspect a `RzChromatic64.dll` path on disk without loading or executing it.
+#[must_use]
+pub fn probe_rzchromatic_file(path: &Path) -> RzChromaticStatus {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return RzChromaticStatus::Unreadable("not a regular file".into());
+            }
+            if meta.len() > MAX_RZ_CHROMATIC_BYTES {
+                return RzChromaticStatus::Unreadable("file exceeds 16 MiB".into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RzChromaticStatus::Missing,
+        Err(e) => return RzChromaticStatus::Unreadable(e.to_string()),
+    }
+    match read_regular_file_bounded(path, MAX_RZ_CHROMATIC_BYTES) {
+        Ok(Some(bytes)) => probe_rzchromatic_pe(&bytes),
+        Ok(None) => RzChromaticStatus::Unreadable("not a regular file".into()),
+        Err(e) => RzChromaticStatus::Unreadable(e.to_string()),
+    }
+}
+
+fn pe_u16(b: &[u8], off: usize) -> Option<u16> {
+    let s = b.get(off..off.checked_add(2)?)?;
+    Some(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn pe_u32(b: &[u8], off: usize) -> Option<u32> {
+    let s = b.get(off..off.checked_add(4)?)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+struct PeSection {
+    vsize: u32,
+    vaddr: u32,
+    raw_size: u32,
+    raw_ptr: u32,
+}
+
+fn pe_rva_to_off(sections: &[PeSection], rva: u32) -> Option<usize> {
+    for s in sections {
+        let span = s.vsize.max(s.raw_size);
+        let end = s.vaddr.checked_add(span)?;
+        if rva >= s.vaddr && rva < end {
+            let delta = rva - s.vaddr;
+            if delta >= s.raw_size {
+                return None;
+            }
+            return usize::try_from(s.raw_ptr.checked_add(delta)?).ok();
+        }
+    }
+    None
+}
+
+fn pe_version_from_rsrc(bytes: &[u8], sections: &[PeSection], rsrc_rva: u32) -> Option<[u16; 4]> {
+    let rsrc_off = pe_rva_to_off(sections, rsrc_rva)?;
+    let dir_entries = |dir_off: usize| -> Option<(usize, usize)> {
+        let named = usize::from(pe_u16(bytes, dir_off.checked_add(12)?)?);
+        let by_id = usize::from(pe_u16(bytes, dir_off.checked_add(14)?)?);
+        let total = named.checked_add(by_id)?.min(64);
+        Some((dir_off.checked_add(16)?, total))
+    };
+    let (l1_base, l1_cnt) = dir_entries(rsrc_off)?;
+    let mut rt_ver_off = None;
+    for i in 0..l1_cnt {
+        let entry = l1_base.checked_add(i.checked_mul(8)?)?;
+        let id = pe_u32(bytes, entry)?;
+        let target = pe_u32(bytes, entry.checked_add(4)?)?;
+        if id == 16 && (target & 0x8000_0000) != 0 {
+            rt_ver_off = rsrc_off.checked_add(usize::try_from(target & 0x7FFF_FFFF).ok()?);
+            break;
+        }
+    }
+    let (l2_base, l2_cnt) = dir_entries(rt_ver_off?)?;
+    for i in 0..l2_cnt {
+        let e2 = l2_base.checked_add(i.checked_mul(8)?)?;
+        let t2 = pe_u32(bytes, e2.checked_add(4)?)?;
+        if (t2 & 0x8000_0000) == 0 {
+            continue;
+        }
+        let l3_dir = rsrc_off.checked_add(usize::try_from(t2 & 0x7FFF_FFFF).ok()?)?;
+        let Some((l3_base, l3_cnt)) = dir_entries(l3_dir) else { continue };
+        for j in 0..l3_cnt {
+            let e3 = l3_base.checked_add(j.checked_mul(8)?)?;
+            let t3 = pe_u32(bytes, e3.checked_add(4)?)?;
+            if (t3 & 0x8000_0000) != 0 {
+                continue;
+            }
+            let data_entry = rsrc_off.checked_add(usize::try_from(t3).ok()?)?;
+            let data_rva = pe_u32(bytes, data_entry)?;
+            let data_size = usize::try_from(pe_u32(bytes, data_entry.checked_add(4)?)?).ok()?;
+            let data_off = pe_rva_to_off(sections, data_rva)?;
+            let res = bytes.get(data_off..data_off.checked_add(data_size)?)?;
+            // VS_VERSIONINFO header: wLength, wValueLength, wType, "VS_VERSION_INFO\0" (32B), pad to 4B = offset 40.
+            let key_utf16: [u8; 32] = [
+                b'V', 0, b'S', 0, b'_', 0, b'V', 0, b'E', 0, b'R', 0, b'S', 0, b'I', 0,
+                b'O', 0, b'N', 0, b'_', 0, b'I', 0, b'N', 0, b'F', 0, b'O', 0, 0, 0,
+            ];
+            let val_len = pe_u16(res, 2)?;
+            if val_len >= 52
+                && res.get(6..38) == Some(key_utf16.as_slice())
+                && pe_u32(res, 40) == Some(0xFEEF_04BD)
+            {
+                let ms = pe_u32(res, 48)?;
+                let ls = pe_u32(res, 52)?;
+                return Some([(ms >> 16) as u16, ms as u16, (ls >> 16) as u16, ls as u16]);
+            }
+        }
+    }
+    None
+}
+
+/// Inspect raw bytes of a PE32+ `RzChromatic64.dll` image for version `>= 2.0.2.0` and required
+/// `PluginCore*` named exports.
+#[must_use]
+pub fn probe_rzchromatic_pe(bytes: &[u8]) -> RzChromaticStatus {
+    if bytes.get(0..2) != Some(b"MZ") {
+        return RzChromaticStatus::Unreadable("not a PE image".into());
+    }
+    let Some(pe_u) = pe_u32(bytes, 0x3C) else {
+        return RzChromaticStatus::Unreadable("truncated DOS header".into());
+    };
+    let Ok(pe) = usize::try_from(pe_u) else {
+        return RzChromaticStatus::Unreadable("invalid PE offset".into());
+    };
+    if bytes.get(pe..pe.saturating_add(4)) != Some(b"PE\0\0") {
+        return RzChromaticStatus::Unreadable("missing PE signature".into());
+    }
+    let Some(num_sections) = pe_u16(bytes, pe.saturating_add(6)).map(usize::from) else {
+        return RzChromaticStatus::Unreadable("truncated COFF header".into());
+    };
+    if num_sections == 0 || num_sections > 96 {
+        return RzChromaticStatus::Unreadable("invalid section count".into());
+    }
+    let Some(opt_size) = pe_u16(bytes, pe.saturating_add(20)).map(usize::from) else {
+        return RzChromaticStatus::Unreadable("truncated optional header size".into());
+    };
+    let opt = pe.saturating_add(24);
+    let Some(magic) = pe_u16(bytes, opt) else {
+        return RzChromaticStatus::Unreadable("truncated optional header".into());
+    };
+    if magic != 0x20B {
+        return RzChromaticStatus::Unreadable("not a PE32+ (x64) DLL".into());
+    }
+    let Some(num_dirs) = pe_u32(bytes, opt.saturating_add(108)) else {
+        return RzChromaticStatus::Unreadable("truncated data directory count".into());
+    };
+    let dirs_off = opt.saturating_add(112);
+    let exp_rva = if num_dirs > 0 { pe_u32(bytes, dirs_off).unwrap_or(0) } else { 0 };
+    let rsrc_rva = if num_dirs > 2 {
+        pe_u32(bytes, dirs_off.saturating_add(16)).unwrap_or(0)
+    } else {
+        0
+    };
+    let sec_table = opt.saturating_add(opt_size);
+    let mut sections = Vec::with_capacity(num_sections);
+    for i in 0..num_sections {
+        let Some(off) = i.checked_mul(40).and_then(|d| sec_table.checked_add(d)) else {
+            return RzChromaticStatus::Unreadable("section table overflow".into());
+        };
+        let (Some(vsize), Some(vaddr), Some(raw_size), Some(raw_ptr)) = (
+            pe_u32(bytes, off + 8),
+            pe_u32(bytes, off + 12),
+            pe_u32(bytes, off + 16),
+            pe_u32(bytes, off + 20),
+        ) else {
+            return RzChromaticStatus::Unreadable("truncated section table".into());
+        };
+        sections.push(PeSection { vsize, vaddr, raw_size, raw_ptr });
+    }
+
+    let version = if rsrc_rva != 0 {
+        pe_version_from_rsrc(bytes, &sections, rsrc_rva)
+    } else {
+        None
+    };
+
+    let mut found = [false; 3];
+    if exp_rva != 0 {
+        if let Some(exp_off) = pe_rva_to_off(&sections, exp_rva) {
+            if let (Some(n_names), Some(names_rva)) = (
+                pe_u32(bytes, exp_off.saturating_add(24)),
+                pe_u32(bytes, exp_off.saturating_add(32)),
+            ) {
+                if let Some(names_off) = pe_rva_to_off(&sections, names_rva) {
+                    let count = usize::try_from(n_names).unwrap_or(0).min(4096);
+                    for i in 0..count {
+                        let Some(slot) = i.checked_mul(4).and_then(|d| names_off.checked_add(d)) else {
+                            break;
+                        };
+                        let Some(name_rva) = pe_u32(bytes, slot) else { break };
+                        let Some(name_off) = pe_rva_to_off(&sections, name_rva) else { continue };
+                        let Some(tail) = bytes.get(name_off..) else { continue };
+                        let end = tail.iter().take(128).position(|&b| b == 0).unwrap_or(tail.len().min(128));
+                        let name = &tail[..end];
+                        for (idx, req) in RZ_CHROMATIC_REQUIRED_EXPORTS.iter().enumerate() {
+                            if name == req.as_bytes() {
+                                found[idx] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let missing: Vec<&'static str> = RZ_CHROMATIC_REQUIRED_EXPORTS
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &name)| (!found[i]).then_some(name))
+        .collect();
+
+    if let Some(v) = version {
+        if v < RZ_CHROMATIC_MIN_VERSION {
+            return RzChromaticStatus::TooOld { version: v };
+        }
+        if missing.is_empty() {
+            return RzChromaticStatus::Ready { version: v };
+        }
+        return RzChromaticStatus::MissingExports { version: Some(v), missing };
+    }
+
+    if missing.is_empty() {
+        RzChromaticStatus::Unreadable("missing PE file version resource".into())
+    } else {
+        RzChromaticStatus::MissingExports { version: None, missing }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4965,5 +5234,99 @@ mod tests {
             t0,
         );
         assert_eq!(adapter.active_game(), Some("GameB"), "dead PID must be evicted for new game");
+    }
+
+    fn build_synthetic_pe64(version: [u16; 4], exports: &[&str]) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x1000];
+        // DOS header
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        // PE header + COFF (2 sections: .rdata/.edata @ RVA 0x1000 raw 0x200, .rsrc @ RVA 0x2000 raw 0x800)
+        buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+        buf[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        buf[0x86..0x88].copy_from_slice(&2u16.to_le_bytes());
+        buf[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes()); // optional header size
+        let opt = 0x98;
+        buf[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // PE32+
+        buf[opt + 108..opt + 112].copy_from_slice(&3u32.to_le_bytes()); // 3 data directories
+        buf[opt + 112..opt + 116].copy_from_slice(&0x1000u32.to_le_bytes()); // Export RVA
+        buf[opt + 128..opt + 132].copy_from_slice(&0x2000u32.to_le_bytes()); // Resource RVA
+        let sec = opt + 0xF0;
+        // Section 0 (.edata)
+        buf[sec + 8..sec + 12].copy_from_slice(&0x400u32.to_le_bytes());
+        buf[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[sec + 16..sec + 20].copy_from_slice(&0x400u32.to_le_bytes());
+        buf[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        // Section 1 (.rsrc)
+        let s1 = sec + 40;
+        buf[s1 + 8..s1 + 12].copy_from_slice(&0x400u32.to_le_bytes());
+        buf[s1 + 12..s1 + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        buf[s1 + 16..s1 + 20].copy_from_slice(&0x400u32.to_le_bytes());
+        buf[s1 + 20..s1 + 24].copy_from_slice(&0x800u32.to_le_bytes());
+
+        // Export directory at raw 0x200 (RVA 0x1000)
+        buf[0x200 + 24..0x200 + 28].copy_from_slice(&(exports.len() as u32).to_le_bytes());
+        buf[0x200 + 32..0x200 + 36].copy_from_slice(&0x1040u32.to_le_bytes()); // names table RVA
+        let mut str_off = 0x280usize;
+        for (i, name) in exports.iter().enumerate() {
+            let name_rva = 0x1000u32 + (str_off - 0x200) as u32;
+            let slot = 0x240 + i * 4;
+            buf[slot..slot + 4].copy_from_slice(&name_rva.to_le_bytes());
+            buf[str_off..str_off + name.len()].copy_from_slice(name.as_bytes());
+            buf[str_off + name.len()] = 0;
+            str_off += name.len() + 1;
+        }
+
+        // Resource tree at raw 0x800 (RVA 0x2000)
+        // L1 dir (offset 0x00): 1 ID entry (RT_VERSION=16 -> subdir 0x18)
+        buf[0x800 + 14..0x800 + 16].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x810..0x814].copy_from_slice(&16u32.to_le_bytes());
+        buf[0x814..0x818].copy_from_slice(&(0x8000_0000u32 | 0x18).to_le_bytes());
+        // L2 dir (offset 0x18): 1 ID entry (1 -> subdir 0x30)
+        buf[0x818 + 14..0x818 + 16].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x828..0x82C].copy_from_slice(&1u32.to_le_bytes());
+        buf[0x82C..0x830].copy_from_slice(&(0x8000_0000u32 | 0x30).to_le_bytes());
+        // L3 dir (offset 0x30): 1 ID entry (1033 -> data entry 0x48)
+        buf[0x830 + 14..0x830 + 16].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x840..0x844].copy_from_slice(&1033u32.to_le_bytes());
+        buf[0x844..0x848].copy_from_slice(&0x48u32.to_le_bytes());
+        // Data entry (offset 0x48): RVA 0x2060, size 92
+        buf[0x848..0x84C].copy_from_slice(&0x2060u32.to_le_bytes());
+        buf[0x84C..0x850].copy_from_slice(&92u32.to_le_bytes());
+        // VS_VERSIONINFO at raw 0x860 (RVA 0x2060)
+        buf[0x860..0x862].copy_from_slice(&92u16.to_le_bytes());
+        buf[0x862..0x864].copy_from_slice(&52u16.to_le_bytes());
+        let key: [u8; 32] = [
+            b'V', 0, b'S', 0, b'_', 0, b'V', 0, b'E', 0, b'R', 0, b'S', 0, b'I', 0,
+            b'O', 0, b'N', 0, b'_', 0, b'I', 0, b'N', 0, b'F', 0, b'O', 0, 0, 0,
+        ];
+        buf[0x866..0x886].copy_from_slice(&key);
+        buf[0x888..0x88C].copy_from_slice(&0xFEEF_04BDu32.to_le_bytes());
+        let ms = (u32::from(version[0]) << 16) | u32::from(version[1]);
+        let ls = (u32::from(version[2]) << 16) | u32::from(version[3]);
+        buf[0x890..0x894].copy_from_slice(&ms.to_le_bytes());
+        buf[0x894..0x898].copy_from_slice(&ls.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn rzchromatic_pe_probe_classifies_old_ready_missing_exports_and_corrupt() {
+        let ready = build_synthetic_pe64([2, 0, 2, 0], &RZ_CHROMATIC_REQUIRED_EXPORTS);
+        assert_eq!(probe_rzchromatic_pe(&ready), RzChromaticStatus::Ready { version: [2, 0, 2, 0] });
+
+        let old = build_synthetic_pe64([1, 0, 0, 30], &["InitSDK", "SetEventName", "UnInit"]);
+        assert_eq!(probe_rzchromatic_pe(&old), RzChromaticStatus::TooOld { version: [1, 0, 0, 30] });
+
+        let missing = build_synthetic_pe64([2, 1, 0, 0], &["PluginCoreInitSDK"]);
+        assert_eq!(
+            probe_rzchromatic_pe(&missing),
+            RzChromaticStatus::MissingExports {
+                version: Some([2, 1, 0, 0]),
+                missing: vec!["PluginCoreSetEventName", "PluginCoreUnInit"],
+            }
+        );
+
+        assert!(matches!(probe_rzchromatic_pe(b"not-a-pe"), RzChromaticStatus::Unreadable(_)));
+        assert!(matches!(probe_rzchromatic_pe(&ready[..10]), RzChromaticStatus::Unreadable(_)));
     }
 }

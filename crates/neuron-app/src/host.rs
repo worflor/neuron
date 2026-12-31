@@ -500,6 +500,12 @@ pub struct WyvrnStatus {
     pub pid: u32,
     pub catalog_games: usize,
     pub overlay_present: bool,
+    pub catalog_source: String,
+    pub runtime_ok: bool,
+    pub runtime_label: String,
+    pub runtime_detail: String,
+    pub catalog_fetch_busy: bool,
+    pub catalog_fetch_status: String,
     pub event_count: u64,
     pub last_event: String,
     pub haptic_active: bool,
@@ -1166,6 +1172,278 @@ struct ChromaShm {
 /// into `HostHandle`, and forwards evaluated Sensa HD haptics to wideband & gamepad sinks.
 #[cfg(windows)]
 static WYVRN_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static WYVRN_CATALOG_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Default)]
+struct WyvrnFetchState {
+    busy: bool,
+    status: String,
+}
+
+static WYVRN_CATALOG_FETCH: Mutex<WyvrnFetchState> = Mutex::new(WyvrnFetchState {
+    busy: false,
+    status: String::new(),
+});
+
+#[cfg(windows)]
+fn system_rzchromatic_path() -> Option<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = vec![0u16; 512];
+    // SAFETY: buf is a writable UTF-16 buffer matching the length passed.
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(OsString::from_wide(&buf[..n])).join("RzChromatic64.dll"))
+}
+
+/// Verify Windows Authenticode trust and confirm the embedded signer certificate simple name
+/// is `"Razer USA Ltd."`, matching Razer's `VerifyLibrarySignature.cpp`.
+#[cfg(windows)]
+fn verify_razer_authenticode(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Security::Cryptography::{
+        CertCloseStore, CertFindCertificateInStore, CertFreeCertificateContext,
+        CertGetNameStringW, CryptMsgClose, CryptMsgGetParam, CryptQueryObject,
+        CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+        CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY,
+        CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM,
+        PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+    };
+    use windows_sys::Win32::Security::WinTrust::{
+        WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
+        WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+        WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    };
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: wide is NUL-terminated and lives across both WinVerifyTrust calls.
+    let status = unsafe {
+        let mut file_info: WINTRUST_FILE_INFO = std::mem::zeroed();
+        file_info.cbStruct = std::mem::size_of::<WINTRUST_FILE_INFO>() as u32;
+        file_info.pcwszFilePath = wide.as_ptr();
+
+        let mut policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        let mut data: WINTRUST_DATA = std::mem::zeroed();
+        data.cbStruct = std::mem::size_of::<WINTRUST_DATA>() as u32;
+        data.dwUIChoice = WTD_UI_NONE;
+        data.fdwRevocationChecks = WTD_REVOKE_NONE;
+        data.dwUnionChoice = WTD_CHOICE_FILE;
+        data.Anonymous = WINTRUST_DATA_0 { pFile: &raw mut file_info };
+        data.dwStateAction = WTD_STATEACTION_VERIFY;
+
+        let res = WinVerifyTrust(std::ptr::null_mut(), &raw mut policy, (&raw mut data).cast());
+        data.dwStateAction = WTD_STATEACTION_CLOSE;
+        let _ = WinVerifyTrust(std::ptr::null_mut(), &raw mut policy, (&raw mut data).cast());
+        res
+    };
+    if status != ERROR_SUCCESS as i32 {
+        return Err(format!("Authenticode trust failed ({status:#x})"));
+    }
+
+    // SAFETY: All output pointers are valid local stack slots; handles are closed before return.
+    unsafe {
+        let mut store = std::ptr::null_mut();
+        let mut msg = std::ptr::null_mut();
+        let ok = CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            wide.as_ptr().cast(),
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_BINARY,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut store,
+            &raw mut msg,
+            std::ptr::null_mut(),
+        );
+        if ok == 0 {
+            return Err("missing embedded Authenticode signature".into());
+        }
+        struct Handles(*mut core::ffi::c_void, *mut core::ffi::c_void);
+        impl Drop for Handles {
+            fn drop(&mut self) {
+                // SAFETY: Valid handles returned by CryptQueryObject; closed exactly once.
+                unsafe {
+                    if !self.1.is_null() {
+                        CryptMsgClose(self.1);
+                    }
+                    if !self.0.is_null() {
+                        CertCloseStore(self.0, 0);
+                    }
+                }
+            }
+        }
+        let _handles = Handles(store, msg);
+
+        let mut needed = 0u32;
+        if CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, std::ptr::null_mut(), &raw mut needed) == 0
+            || (needed as usize) < std::mem::size_of::<CMSG_SIGNER_INFO>()
+            || needed > 64 * 1024
+        {
+            return Err("cannot read Authenticode signer info".into());
+        }
+        // Align buffer to u64 for CMSG_SIGNER_INFO layout.
+        let mut signer_words = vec![0u64; (needed as usize).div_ceil(8)];
+        if CryptMsgGetParam(
+            msg,
+            CMSG_SIGNER_INFO_PARAM,
+            0,
+            signer_words.as_mut_ptr().cast(),
+            &raw mut needed,
+        ) == 0
+        {
+            return Err("cannot decode Authenticode signer info".into());
+        }
+        let signer = &*signer_words.as_ptr().cast::<CMSG_SIGNER_INFO>();
+        let mut cert_info: CERT_INFO = std::mem::zeroed();
+        cert_info.Issuer = signer.Issuer;
+        cert_info.SerialNumber = signer.SerialNumber;
+        let ctx = CertFindCertificateInStore(
+            store,
+            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+            0,
+            CERT_FIND_SUBJECT_CERT,
+            (&raw const cert_info).cast(),
+            std::ptr::null(),
+        );
+        if ctx.is_null() {
+            return Err("signer certificate not found in embedded store".into());
+        }
+        let len = CertGetNameStringW(ctx, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, std::ptr::null(), std::ptr::null_mut(), 0);
+        if len <= 1 || len > 512 {
+            CertFreeCertificateContext(ctx);
+            return Err("cannot read signer certificate name".into());
+        }
+        let mut name_buf = vec![0u16; len as usize];
+        let got = CertGetNameStringW(
+            ctx,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            0,
+            std::ptr::null(),
+            name_buf.as_mut_ptr(),
+            len,
+        );
+        CertFreeCertificateContext(ctx);
+        if got <= 1 {
+            return Err("cannot decode signer certificate name".into());
+        }
+        let end = name_buf.iter().position(|&c| c == 0).unwrap_or(name_buf.len());
+        let subject = String::from_utf16_lossy(&name_buf[..end]);
+        if !subject.eq_ignore_ascii_case("Razer USA Ltd.") {
+            return Err(format!("unexpected signer: {subject}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn probe_system_rzchromatic() -> (bool, String, String) {
+    use neuron_host::adapters::wyvrn::{format_file_version, probe_rzchromatic_file, RzChromaticStatus};
+    let Some(path) = system_rzchromatic_path() else {
+        return (
+            false,
+            "runtime unknown".into(),
+            "cannot resolve System32\\RzChromatic64.dll".into(),
+        );
+    };
+    match probe_rzchromatic_file(&path) {
+        RzChromaticStatus::Ready { version } => {
+            let v = format_file_version(version);
+            match verify_razer_authenticode(&path) {
+                Ok(()) => (true, String::new(), format!("runtime v{v} (Razer-signed)")),
+                Err(reason) => (
+                    false,
+                    "runtime unsigned".into(),
+                    format!("WYVRN requires Razer-signed RzChromatic64.dll >= 2.0.2.0 ({v}: {reason})"),
+                ),
+            }
+        }
+        RzChromaticStatus::Missing => (
+            false,
+            "runtime missing".into(),
+            "WYVRN requires Razer-signed RzChromatic64.dll >= 2.0.2.0 (not installed)".into(),
+        ),
+        RzChromaticStatus::TooOld { version } => {
+            let v = format_file_version(version);
+            (
+                false,
+                format!("runtime {v}"),
+                format!("WYVRN requires Razer-signed RzChromatic64.dll >= 2.0.2.0 (installed: {v})"),
+            )
+        }
+        RzChromaticStatus::MissingExports { version, missing } => {
+            let ver = version.map_or_else(|| "unknown".into(), format_file_version);
+            (
+                false,
+                format!("runtime {ver}"),
+                format!("WYVRN requires RzChromatic64.dll >= 2.0.2.0 ({ver} missing {})", missing.join(", ")),
+            )
+        }
+        RzChromaticStatus::Unreadable(err) => (
+            false,
+            "runtime error".into(),
+            format!("System32\\RzChromatic64.dll unreadable: {err}"),
+        ),
+    }
+}
+
+#[cfg(windows)]
+fn load_wyvrn_catalog(
+    stop_flag: &AtomicBool,
+) -> (neuron_host::adapters::wyvrn::HapticCatalog, bool, String) {
+    use neuron_host::adapters::wyvrn::HapticCatalog;
+    let mut catalog = HapticCatalog::new();
+    let mut sources: Vec<&'static str> = Vec::new();
+    for dir in HapticCatalog::default_windows_dirs() {
+        if stop_flag.load(Ordering::Acquire) {
+            return (catalog, false, String::new());
+        }
+        if let Ok(loaded) = HapticCatalog::index_from_dir_cancellable(&dir, Some(stop_flag)) {
+            if loaded.available_game_count() > 0 {
+                if !sources.contains(&"local") {
+                    sources.push("local");
+                }
+                catalog.merge_overlay(loaded);
+            }
+        }
+    }
+    if !stop_flag.load(Ordering::Acquire) {
+        if let Some(root) = neuron::wyvrn_catalog::cache_root() {
+            if let Some(cached_dir) = neuron::wyvrn_catalog::active_catalog_dir(&root) {
+                if let Ok(loaded) =
+                    HapticCatalog::index_from_dir_cancellable(&cached_dir, Some(stop_flag))
+                {
+                    if loaded.available_game_count() > 0 {
+                        sources.push("cached");
+                        catalog.merge_overlay(loaded);
+                    }
+                }
+            }
+        }
+    }
+    let mut overlay_present = false;
+    if !stop_flag.load(Ordering::Acquire) {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let user_wyvrn = std::path::PathBuf::from(appdata).join("neuron").join("wyvrn");
+            overlay_present = user_wyvrn.is_dir();
+            if let Ok(overlay) =
+                HapticCatalog::index_from_dir_cancellable(&user_wyvrn, Some(stop_flag))
+            {
+                if overlay.available_game_count() > 0 {
+                    sources.push("overlay");
+                    catalog.merge_overlay(overlay);
+                }
+            }
+        }
+    }
+    (catalog, overlay_present, sources.join(" + "))
+}
 
 #[cfg(windows)]
 struct WyvrnPump {
@@ -1204,34 +1482,19 @@ impl WyvrnPump {
         wyvrn_status: Arc<Mutex<WyvrnStatus>>,
     ) -> Option<Self> {
         use neuron_host::adapters::chroma_shm::server::process_alive;
-        use neuron_host::adapters::wyvrn::{EventRingReader, HapticCatalog, WyvrnAdapter};
+        use neuron_host::adapters::wyvrn::{EventRingReader, WyvrnAdapter};
         use neuron_host::adapters::wyvrn_haps::HapticTarget;
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let my_epoch = WYVRN_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let join = crate::worker::spawn_named("neuron-wyvrn", move || {
-            // Load vendor HapticFolders first, then merge optional user-local overrides,
-            // checking `stop_flag` between directories so teardown never stalls.
-            let mut catalog = HapticCatalog::new();
-            for dir in HapticCatalog::default_windows_dirs() {
-                if stop_flag.load(Ordering::Acquire) {
-                    return;
-                }
-                if let Ok(loaded) = HapticCatalog::index_from_dir_cancellable(&dir, Some(&stop_flag)) {
-                    catalog.merge_overlay(loaded);
-                }
+            let mut seen_catalog_epoch = WYVRN_CATALOG_EPOCH.load(Ordering::Acquire);
+            let (catalog, mut overlay_present, mut catalog_source) = load_wyvrn_catalog(&stop_flag);
+            if stop_flag.load(Ordering::Acquire) {
+                return;
             }
-            let mut overlay_present = false;
-            if !stop_flag.load(Ordering::Acquire) {
-                if let Some(appdata) = std::env::var_os("APPDATA") {
-                    let user_wyvrn = std::path::PathBuf::from(appdata).join("neuron").join("wyvrn");
-                    overlay_present = user_wyvrn.is_dir();
-                    if let Ok(overlay) = HapticCatalog::index_from_dir_cancellable(&user_wyvrn, Some(&stop_flag)) {
-                        catalog.merge_overlay(overlay);
-                    }
-                }
-            }
+            let (mut runtime_ok, mut runtime_label, mut runtime_detail) = probe_system_rzchromatic();
 
             let catalog_games = catalog.available_game_count();
             let mut adapter = WyvrnAdapter::with_policy(catalog, policy);
@@ -1249,6 +1512,10 @@ impl WyvrnPump {
                 let mut st = wyvrn_status.lock().unwrap_or_else(PoisonError::into_inner);
                 st.catalog_games = catalog_games;
                 st.overlay_present = overlay_present;
+                st.catalog_source.clone_from(&catalog_source);
+                st.runtime_ok = runtime_ok;
+                st.runtime_label.clone_from(&runtime_label);
+                st.runtime_detail.clone_from(&runtime_detail);
                 st.wideband_sinks = wb_devs.iter().map(|d| friendly_haptic_label(d, "Wideband haptics")).collect();
                 st.gamepad_sinks = pads.iter().map(|d| friendly_haptic_label(d, "Gamepad")).collect();
                 st.sensa_write_gated = any_sensa_gated(&wb_devs);
@@ -1432,12 +1699,29 @@ impl WyvrnPump {
                     }
                 }
                 if snapshot_dirty || liveness_ticks.is_multiple_of(10) {
+                    let epoch_now = WYVRN_CATALOG_EPOCH.load(Ordering::Acquire);
+                    if epoch_now != seen_catalog_epoch {
+                        seen_catalog_epoch = epoch_now;
+                        let (fresh, ov, src) = load_wyvrn_catalog(&stop_flag);
+                        if !stop_flag.load(Ordering::Acquire) {
+                            overlay_present = ov;
+                            catalog_source = src;
+                            adapter.set_catalog(fresh);
+                            (runtime_ok, runtime_label, runtime_detail) = probe_system_rzchromatic();
+                        }
+                    } else if !runtime_ok && liveness_ticks.is_multiple_of(300) {
+                        (runtime_ok, runtime_label, runtime_detail) = probe_system_rzchromatic();
+                    }
                     let mut st = wyvrn_status.lock().unwrap_or_else(PoisonError::into_inner);
                     st.active = is_active;
                     st.active_game = adapter.active_game().unwrap_or_default().to_string();
                     st.pid = adapter.active_pid().unwrap_or(0);
                     st.catalog_games = adapter.catalog_game_count();
                     st.overlay_present = overlay_present;
+                    st.catalog_source.clone_from(&catalog_source);
+                    st.runtime_ok = runtime_ok;
+                    st.runtime_label.clone_from(&runtime_label);
+                    st.runtime_detail.clone_from(&runtime_detail);
                     st.event_count = adapter.event_count();
                     st.last_event = adapter.last_event().unwrap_or_default().to_string();
                     st.haptic_active = !active_wb.is_empty() || !active_pads.is_empty();
@@ -2107,6 +2391,60 @@ pub fn retry_chroma_broker_setup() {
     }
 }
 
+/// Opt-in download of Razer's public SHA-256-verified WYVRN `hapticFolders` catalog.
+/// Never runs automatically; only triggered by explicit user click.
+pub fn fetch_wyvrn_catalog() {
+    #[cfg(windows)]
+    {
+        {
+            let mut st = WYVRN_CATALOG_FETCH.lock().unwrap_or_else(PoisonError::into_inner);
+            if st.busy {
+                return;
+            }
+            st.busy = true;
+            st.status = "starting catalog fetch…".into();
+        }
+        let spawned = crate::worker::spawn_detached("wyvrn-catalog-fetch", move || {
+            let Some(root) = neuron::wyvrn_catalog::cache_root() else {
+                let mut st = WYVRN_CATALOG_FETCH.lock().unwrap_or_else(PoisonError::into_inner);
+                st.busy = false;
+                st.status = "cannot resolve local app data directory".into();
+                return;
+            };
+            let cancel = AtomicBool::new(false);
+            let mut progress = |msg: &str| {
+                let mut st = WYVRN_CATALOG_FETCH.lock().unwrap_or_else(PoisonError::into_inner);
+                st.status = msg.to_string();
+            };
+            let res = neuron::wyvrn_catalog::fetch_catalog_into(
+                neuron::wyvrn_catalog::MANIFEST_URL,
+                &root,
+                &cancel,
+                &mut progress,
+            );
+            match res {
+                Ok(fetched) => {
+                    WYVRN_CATALOG_EPOCH.fetch_add(1, Ordering::AcqRel);
+                    let verb = if fetched.from_cache { "cached" } else { "installed" };
+                    let mut st = WYVRN_CATALOG_FETCH.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.busy = false;
+                    st.status = format!("catalog {} {verb}", fetched.version);
+                }
+                Err(err) => {
+                    let mut st = WYVRN_CATALOG_FETCH.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.busy = false;
+                    st.status = format!("catalog fetch failed: {err}");
+                }
+            }
+        });
+        if !spawned {
+            let mut st = WYVRN_CATALOG_FETCH.lock().unwrap_or_else(PoisonError::into_inner);
+            st.busy = false;
+            st.status = "could not spawn catalog fetch worker".into();
+        }
+    }
+}
+
 /// Fire a short, safe tactile test pulse across connected haptic sinks (respecting `writes_paused`
 /// and `NEURON_SENSA_WRITE` for Kraken V4 Pro only; Switch Pro HD Rumble runs directly).
 pub fn test_haptics_pulse() -> String {
@@ -2395,7 +2733,12 @@ pub fn status() -> Status {
         (out, probe)
     };
     // Probe OS process roster, WYVRN status, broker sections, and setup state outside HOST.
-    let (roster, wyvrn) = chroma_shm_roster_and_wyvrn(shm_probe.as_ref());
+    let (roster, mut wyvrn) = chroma_shm_roster_and_wyvrn(shm_probe.as_ref());
+    {
+        let f = WYVRN_CATALOG_FETCH.lock().unwrap_or_else(PoisonError::into_inner);
+        wyvrn.catalog_fetch_busy = f.busy;
+        wyvrn.catalog_fetch_status.clone_from(&f.status);
+    }
     if !wyvrn.active_game.is_empty() {
         let labeled = format!("WYVRN · {}", wyvrn.active_game);
         for owner in &mut out.surface_owners {
@@ -3646,5 +3989,27 @@ mod tests {
             ),
             "explicit remote scene must survive subsequent local board mirror updates"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn authenticode_rejects_unsigned_file() {
+        let tmp = std::env::temp_dir().join(format!("neuron-unsigned-rz-{}.dll", std::process::id()));
+        std::fs::write(&tmp, b"not a signed dll").unwrap();
+        let res = verify_razer_authenticode(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(res.is_err(), "unsigned file must fail Authenticode verification");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "reads host System32\\RzChromatic64.dll"]
+    fn live_system32_rzchromatic_probe() {
+        let path = system_rzchromatic_path().expect("System32\\RzChromatic64.dll path");
+        let pe = neuron_host::adapters::wyvrn::probe_rzchromatic_file(&path);
+        let sig = verify_razer_authenticode(&path);
+        let ui = probe_system_rzchromatic();
+        eprintln!("path={path:?}\npe={pe:?}\nsig={sig:?}\nui={ui:?}");
+        assert!(path.is_file(), "expected System32\\RzChromatic64.dll on this test machine");
     }
 }
