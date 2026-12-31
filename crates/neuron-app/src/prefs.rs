@@ -556,6 +556,7 @@ struct PrefsStore {
     current: Arc<Prefs>,
     desired_rev: u64,
     persisted_rev: u64,
+    failed_rev: u64,
     pending: Option<PendingPersist>,
     last_error: Option<String>,
     worker_started: bool,
@@ -571,6 +572,7 @@ impl PrefsStore {
             current: Arc::new(Prefs::default()),
             desired_rev: 0,
             persisted_rev: 0,
+            failed_rev: 0,
             pending: None,
             last_error: None,
             worker_started: false,
@@ -626,6 +628,7 @@ fn ensure_store_loaded() -> Arc<Prefs> {
             store.current = Arc::clone(&loaded);
             store.desired_rev = 0;
             store.persisted_rev = 0;
+            store.failed_rev = 0;
             store.pending = None;
             store.last_error = None;
             update_lighting_snapshot(&loaded.lighting);
@@ -687,8 +690,8 @@ fn prefs_persist_worker_loop() {
                 }
                 Ok(false) => {}
                 Err(e) => {
-                    if job.rev > store.persisted_rev {
-                        store.persisted_rev = job.rev;
+                    if job.rev > store.failed_rev {
+                        store.failed_rev = job.rev;
                     }
                     eprintln!("neuron: app.toml background save failed: {e}");
                     store.last_error = Some(e);
@@ -743,6 +746,8 @@ fn mutate_async<R>(mutator: impl FnOnce(&mut Prefs) -> (bool, R)) -> R {
     if should_spawn && !crate::worker::spawn_detached("neuron-prefs-io", prefs_persist_worker_loop) {
         let mut store = prefs_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         store.worker_started = false;
+        store.failed_rev = store.failed_rev.max(store.desired_rev);
+        store.pending = None;
         store.last_error = Some("failed to spawn background preferences writer".into());
         prefs_cv().notify_all();
     }
@@ -765,6 +770,9 @@ pub fn flush_blocking(timeout: Duration) -> bool {
         && PREFS_GEN.load(Ordering::Acquire) == target_gen
         && store.persisted_rev < target_rev
     {
+        if store.last_error.is_some() && store.pending.is_none() && store.failed_rev >= target_rev {
+            return false;
+        }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return false;
         };
@@ -772,16 +780,24 @@ pub fn flush_blocking(timeout: Duration) -> bool {
             .wait_timeout(store, remaining)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         store = next_store;
-        if wait_res.timed_out()
-            && store.path == target_path
+        if store.path == target_path
             && store.gen == target_gen
             && PREFS_GEN.load(Ordering::Acquire) == target_gen
             && store.persisted_rev < target_rev
+            && ((store.last_error.is_some() && store.pending.is_none() && store.failed_rev >= target_rev)
+                || wait_res.timed_out())
         {
             return false;
         }
     }
-    true
+    if store.path == target_path
+        && store.gen == target_gen
+        && PREFS_GEN.load(Ordering::Acquire) == target_gen
+    {
+        store.persisted_rev >= target_rev
+    } else {
+        true
+    }
 }
 
 /// Latest background persistence error, if any (cleared on the next successful flush).
@@ -2919,4 +2935,44 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn prefs_io_fault_injection_and_recovery() {
+        let _cwd = crate::testsupport::cwd_guard("prefs_io_fault_injection");
+        invalidate_cache();
+        let prefs_path = Prefs::path();
+        if let Some(parent) = prefs_path.parent() {
+            std::fs::create_dir_all(parent).expect("create prefs parent dir");
+        }
+        // Replace app.toml with a directory so atomic_write fails deterministically.
+        let _ = std::fs::remove_file(&prefs_path);
+        std::fs::create_dir_all(&prefs_path).expect("create blocking directory at app.toml");
+
+        let _ = set_ui_accent("#ff5500");
+        let start = Instant::now();
+        let ok = flush_blocking(Duration::from_secs(5));
+        assert!(!ok, "flush_blocking must report false when background save fails");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "flush_blocking must wake promptly on write error instead of waiting for timeout"
+        );
+        assert!(
+            last_persist_error().is_some(),
+            "last_persist_error must record the disk write failure"
+        );
+
+        // Remove the blocking directory and verify the next mutation persists cleanly.
+        std::fs::remove_dir_all(&prefs_path).expect("remove blocking directory");
+        let _ = set_ui_accent("#00aaff");
+        assert!(
+            flush_blocking(Duration::from_secs(5)),
+            "flush_blocking must succeed once the I/O fault clears"
+        );
+        assert!(
+            last_persist_error().is_none(),
+            "last_persist_error must clear after a successful save"
+        );
+        invalidate_cache();
+        assert_eq!(Prefs::load().ui_accent, "00aaff");
+    }
 }

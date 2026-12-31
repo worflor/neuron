@@ -1279,10 +1279,7 @@ pub fn hand_edited(text: &str) -> Option<bool> {
 /// Write `text` to `file` through a temporary sibling, so a crash never leaves a half file that
 /// the registry skips and adoption refuses to replace.
 fn write_atomic(file: &Path, text: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(file.parent().expect("auto path has a parent"))?;
-    let tmp = file.with_extension("toml.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, file)
+    crate::salvage::atomic_write(file, text.as_bytes())
 }
 
 /// The provenance lines an existing file carries: its "how the lighting bytes were chosen" notes

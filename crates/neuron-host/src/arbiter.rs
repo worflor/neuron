@@ -1234,7 +1234,7 @@ mod model_props {
 
     #[derive(Clone, Debug)]
     enum ModelOp {
-        Claim { owner: u8, surface: u8, band_idx: u8, ttl_ms: Option<u64> },
+        Claim { owner: u8, surface: u8, band_idx: u8, ttl_ms: Option<u64>, mask: u8 },
         Refresh { target: usize },
         SetContent { target: usize },
         Release { target: usize },
@@ -1245,12 +1245,13 @@ mod model_props {
 
     fn any_op() -> impl Strategy<Value = ModelOp> {
         prop_oneof![
-            3 => (0u8..4, 0u8..2, 0u8..4, prop::option::of(0u64..5000))
-                .prop_map(|(owner, surface, band_idx, ttl_ms)| ModelOp::Claim {
+            3 => (0u8..4, 0u8..2, 0u8..4, prop::option::of(0u64..5000), 1u8..16)
+                .prop_map(|(owner, surface, band_idx, ttl_ms, mask)| ModelOp::Claim {
                     owner,
                     surface,
                     band_idx,
                     ttl_ms,
+                    mask,
                 }),
             2 => (0usize..64).prop_map(|target| ModelOp::Refresh { target }),
             2 => (0usize..64).prop_map(|target| ModelOp::SetContent { target }),
@@ -1265,6 +1266,8 @@ mod model_props {
     /// arbiter's layer vec (false once Released / ReleaseOwner'd / swept) —
     /// deliberately distinct from lease liveness, which is a pure function of
     /// `now_ms` (see `model_winner`).
+    const MODEL_LEDS: usize = 4;
+
     struct Slot {
         real_id: LayerId,
         owner: u8,
@@ -1273,17 +1276,48 @@ mod model_props {
         seq: u64,
         ttl_ms: Option<u64>, // None = Pinned
         deadline_ms: u64,
+        mask: u8,
         present: bool,
     }
 
-    /// The reference model itself: resolve by the documented precedence rule,
-    /// over whatever is currently `present` and lease-alive at `now_ms`.
-    fn model_winner(slots: &[Slot], surface: u8, now_ms: u64) -> Option<u8> {
+    fn content_for(owner: u8, mask: u8) -> Content {
+        let color = Rgb(owner, mask, 0);
+        if mask == 0x0F {
+            Content::Fill(color)
+        } else {
+            Content::Cells(
+                (0..MODEL_LEDS)
+                    .map(|led| ((mask & (1 << led)) != 0).then_some(color))
+                    .collect(),
+            )
+        }
+    }
+
+    /// The reference model itself: resolve each LED cell by the documented precedence rule,
+    /// over whatever is currently `present`, lease-alive at `now_ms`, and paints that cell.
+    fn model_cell_winners(slots: &[Slot], surface: u8, now_ms: u64) -> [Option<u8>; MODEL_LEDS] {
+        let mut out = [None; MODEL_LEDS];
+        for (led, slot_out) in out.iter_mut().enumerate() {
+            *slot_out = slots
+                .iter()
+                .filter(|s| {
+                    s.present
+                        && s.surface == surface
+                        && s.ttl_ms.is_none_or(|_| now_ms < s.deadline_ms)
+                        && (s.mask & (1 << led)) != 0
+                })
+                .max_by_key(|s| (s.band, s.seq))
+                .map(|s| s.owner);
+        }
+        out
+    }
+
+    fn model_next_expiry_ms(slots: &[Slot]) -> Option<u64> {
         slots
             .iter()
-            .filter(|s| s.present && s.surface == surface && s.ttl_ms.is_none_or(|_| now_ms < s.deadline_ms))
-            .max_by_key(|s| (s.band, s.seq))
-            .map(|s| s.owner)
+            .filter(|s| s.present && s.ttl_ms.is_some())
+            .map(|s| s.deadline_ms)
+            .min()
     }
 
     proptest! {
@@ -1292,7 +1326,7 @@ mod model_props {
         #[test]
         fn arbiter_matches_the_reference_model(ops in prop::collection::vec(any_op(), 0..64)) {
             let mut a = Arbiter::new();
-            for s in SURFACES { a.declare_surface(s, 1); }
+            for s in SURFACES { a.declare_surface(s, MODEL_LEDS); }
             let t0 = Instant::now();
             let mut slots: Vec<Slot> = Vec::new();
             let mut now_ms: u64 = 0;
@@ -1301,13 +1335,13 @@ mod model_props {
             for op in &ops {
                 let now = t0 + Duration::from_millis(now_ms);
                 match op.clone() {
-                    ModelOp::Claim { owner, surface, band_idx, ttl_ms } => {
+                    ModelOp::Claim { owner, surface, band_idx, ttl_ms, mask } => {
                         let band = BANDS[band_idx as usize];
                         let lease = match ttl_ms {
                             Some(ms) => Lease::heartbeat(Duration::from_millis(ms), now),
                             None => Lease::Pinned,
                         };
-                        let content = Content::Fill(Rgb(owner, 0, 0));
+                        let content = content_for(owner, mask);
                         let id = a
                             .claim(SURFACES[surface as usize], SourceId(u64::from(owner)), band, lease, content)
                             .expect("surface pre-declared, claim must succeed");
@@ -1319,6 +1353,7 @@ mod model_props {
                             seq: next_seq,
                             ttl_ms,
                             deadline_ms: now_ms + ttl_ms.unwrap_or(0),
+                            mask,
                             present: true,
                         });
                         next_seq += 1;
@@ -1340,7 +1375,8 @@ mod model_props {
                             let idx = target % slots.len();
                             if slots[idx].present {
                                 let owner = slots[idx].owner;
-                                let ok = a.set_content(slots[idx].real_id, Content::Fill(Rgb(owner, 0, 0)), now);
+                                let mask = slots[idx].mask;
+                                let ok = a.set_content(slots[idx].real_id, content_for(owner, mask), now);
                                 prop_assert!(ok, "set_content must succeed while the layer is physically present");
                                 if let Some(ms) = slots[idx].ttl_ms {
                                     slots[idx].deadline_ms = now_ms + ms;
@@ -1387,10 +1423,12 @@ mod model_props {
                 }
 
                 let now = t0 + Duration::from_millis(now_ms);
+                let expected_expiry = model_next_expiry_ms(&slots).map(|ms| t0 + Duration::from_millis(ms));
+                prop_assert_eq!(a.next_expiry(), expected_expiry, "next_expiry mismatch after {:?}", op);
                 for (i, surface) in SURFACES.iter().enumerate() {
-                    let expected = model_winner(&slots, i as u8, now_ms);
+                    let expected = model_cell_winners(&slots, i as u8, now_ms);
                     let frame = a.resolve(surface, now).expect("declared surface");
-                    let actual = frame[0].map(|Rgb(o, _, _)| o);
+                    let actual: [Option<u8>; MODEL_LEDS] = std::array::from_fn(|led| frame[led].map(|Rgb(o, _, _)| o));
                     prop_assert_eq!(actual, expected, "surface {} mismatch after {:?} at now_ms={}", surface, op, now_ms);
                 }
             }

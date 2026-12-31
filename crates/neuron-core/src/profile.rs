@@ -113,7 +113,11 @@ fn recover_staged_deletes(dir: &std::path::Path) -> io::Result<()> {
         let Some((sidecar_name, suffix)) = name.rsplit_once(".deleting-") else { continue };
         let Some(stem) = sidecar_name.strip_suffix(".rules.toml") else { continue };
         let Some((pid, id)) = suffix.split_once('-') else { continue };
-        if !pid.bytes().all(|b| b.is_ascii_digit()) || !id.bytes().all(|b| b.is_ascii_digit()) {
+        if pid.is_empty()
+            || id.is_empty()
+            || !pid.bytes().all(|b| b.is_ascii_digit())
+            || !id.bytes().all(|b| b.is_ascii_digit())
+        {
             continue;
         }
         let profile = dir.join(format!("{stem}.toml"));
@@ -1061,7 +1065,7 @@ pub fn active_missing() -> Vec<String> {
     let name = active();
     ACTIVE_APPLY.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
-        .filter(|(applied, _)| applied == &name)
+        .filter(|(applied, _)| Profile::file_key(applied) == Profile::file_key(&name))
         .map_or_else(Vec::new, |(_, missing)| missing.clone())
 }
 

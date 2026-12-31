@@ -894,6 +894,38 @@ impl Drop for ObsConnection {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ReconnectBackoff {
+    current: Duration,
+    initial: Duration,
+    max: Duration,
+    healthy_dwell: Duration,
+}
+
+impl ReconnectBackoff {
+    const fn new(initial: Duration, max: Duration, healthy_dwell: Duration) -> Self {
+        Self { current: initial, initial, max, healthy_dwell }
+    }
+
+    fn on_connect_failure(&mut self) -> Duration {
+        let wait = self.current;
+        self.current = (self.current * 2).min(self.max);
+        wait
+    }
+
+    /// Record how long a connected session lasted. Only resets backoff if the session stayed up
+    /// for at least `healthy_dwell`, preventing tight reconnect storms on immediate auth/protocol
+    /// rejection. Returns `Some(wait)` when a short-lived drop should pause before reconnecting.
+    fn on_session_end(&mut self, session_len: Duration) -> Option<Duration> {
+        if session_len >= self.healthy_dwell {
+            self.current = self.initial;
+            None
+        } else {
+            Some(self.on_connect_failure())
+        }
+    }
+}
+
 fn obs_run(
     addr: &str,
     password: &str,
@@ -902,21 +934,28 @@ fn obs_run(
     stop: &AtomicBool,
     connected: &AtomicBool,
 ) {
-    let mut backoff = Duration::from_millis(500);
+    let mut backoff = ReconnectBackoff::new(
+        Duration::from_millis(500),
+        Duration::from_secs(10),
+        Duration::from_secs(5),
+    );
     while !stop.load(Ordering::Acquire) {
         // "127.0.0.1:4455" -> host header "127.0.0.1".
         let host_hdr = addr.split(':').next().unwrap_or("localhost");
         if let Ok(ws) = WsStream::connect_interruptible(addr, host_hdr, "/", stop) {
-            backoff = Duration::from_millis(500); // reset on a good connect
+            let started = Instant::now();
             obs_session(ws, password, rx, host, stop, connected);
             connected.store(false, Ordering::Relaxed);
             host.publish("obs.connected", Value::Bool(false));
+            if let Some(wait) = backoff.on_session_end(started.elapsed()) {
+                sleep_interruptible(wait, stop);
+            }
         } else {
             // OBS not running / obs-websocket off: wait and retry, capped.
             // Drain any stale queued commands so they don't pile up.
             while rx.try_recv().is_ok() {}
-            sleep_interruptible(backoff, stop);
-            backoff = (backoff * 2).min(Duration::from_secs(10));
+            let wait = backoff.on_connect_failure();
+            sleep_interruptible(wait, stop);
         }
     }
 }
@@ -1010,26 +1049,7 @@ fn publish_obs_event(host: &mut HostHandle, ev: ObsEvent) {
 /// into a scene name, for instance) would otherwise emit invalid JSON and corrupt the frame for
 /// every request after it on the same connection.
 fn json_str_lit(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            _ => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    serde_json::Value::from(s).to_string()
 }
 
 // ── OpenRGB Client Connection ───────────────────────────────────────────────
@@ -2687,5 +2707,24 @@ mod tests {
         let got = resolve_addrs_interruptible(&key, &stop).expect("must coalesce onto in-flight waiter");
         assert_eq!(got, vec![cached_sa]);
         bg.join().unwrap();
+    }
+
+    #[test]
+    fn reconnect_backoff_only_resets_after_healthy_dwell() {
+        let mut b = ReconnectBackoff::new(
+            Duration::from_millis(500),
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+        );
+        // Immediate disconnect after connect must still back off exponentially.
+        assert_eq!(b.on_session_end(Duration::from_millis(20)), Some(Duration::from_millis(500)));
+        assert_eq!(b.on_session_end(Duration::from_millis(50)), Some(Duration::from_secs(1)));
+        assert_eq!(b.on_connect_failure(), Duration::from_secs(2));
+        assert_eq!(b.on_connect_failure(), Duration::from_secs(4));
+        assert_eq!(b.on_connect_failure(), Duration::from_secs(8));
+        assert_eq!(b.on_connect_failure(), Duration::from_secs(10)); // capped
+        // A healthy session resets cleanly back to initial.
+        assert_eq!(b.on_session_end(Duration::from_secs(5)), None);
+        assert_eq!(b.on_connect_failure(), Duration::from_millis(500));
     }
 }

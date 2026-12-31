@@ -773,7 +773,10 @@ fn publish_replace_windows(tmp: &Path, dest: &Path) -> std::io::Result<()> {
                     std::thread::sleep(Duration::from_millis(25));
                     continue;
                 }
-                Err(rename_err) => return Err(rename_err),
+                Err(rename_err) => {
+                    let _ = std::fs::remove_file(tmp);
+                    return Err(rename_err);
+                }
             }
         }
         // Indexers and antivirus filters can briefly hold either directory entry after both of our

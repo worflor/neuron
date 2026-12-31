@@ -1520,6 +1520,7 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::strategy::Strategy;
 
     static LIVE_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -2173,5 +2174,97 @@ mod tests {
         assert!(!hook_edge(mouse_physkey(1), true, true));
         assert!(!hook_edge(mouse_physkey(2), true, true));
         assert!(!hook_edge(mouse_physkey(4), true, true));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig { cases: 128, .. proptest::prelude::ProptestConfig::default() })]
+
+        #[test]
+        fn interceptor_randomized_state_machine_proptest(
+            ops in proptest::collection::vec(
+                proptest::prop_oneof![
+                    (0u8..4, 0u8..3).prop_map(|(k, d)| (0u8, k, d)), // observe(key, dev)
+                    proptest::strategy::Just((1u8, 0u8, 0u8)),        // observe_pointer_unknown
+                    (0u8..4, 0u8..2).prop_map(|(k, down)| (2u8, k, down)), // on_edge(key, down)
+                    (0u8..2).prop_map(|latched| (3u8, latched, 0u8)), // set_latched_holds
+                    (0u8..3).prop_map(|cfg| (4u8, cfg, 0u8)),         // set_remaps
+                    proptest::strategy::Just((5u8, 0u8, 0u8)),        // drain_transition
+                ],
+                1..80
+            )
+        ) {
+            let keys: [u16; 4] = [0x0D, 0x3C, mouse_physkey(1), mouse_physkey(4)];
+            let devs = [naga(), kbd(), crate::registry::CanonicalPid::of(0x0099)];
+            let mut i = Interceptor::new();
+            i.set_held_query(|_| false);
+            i.set_keysets(naga_keys());
+            let mut t = 1u64;
+
+            for (kind, a, b) in ops {
+                match kind {
+                    0 => {
+                        i.observe(keys[a as usize], devs[b as usize], t);
+                        t += 1;
+                    }
+                    1 => {
+                        i.observe_pointer_unknown(t);
+                        t += 1;
+                    }
+                    2 => {
+                        let k = keys[a as usize];
+                        let down = b != 0;
+                        let was_taken = i.taken.contains_key(&k);
+                        let (evicted, got) = i.on_edge_detail(k, down);
+                        if !down {
+                            // A release edge must never leave `k` stuck in `taken` when released.
+                            if got.is_some() {
+                                proptest::prop_assert!(!i.taken.contains_key(&k));
+                                // A second immediate release for the same key cannot fire again.
+                                proptest::prop_assert_eq!(i.on_edge_detail(k, false), (None, None));
+                            }
+                            proptest::prop_assert!(evicted.is_none());
+                        } else if let Some(taken) = got {
+                            proptest::prop_assert!(i.taken.contains_key(&k));
+                            if was_taken && evicted.is_none() {
+                                // Auto-repeat on an already-taken key has `first == false`.
+                                proptest::prop_assert!(!taken.first);
+                            }
+                        }
+                    }
+                    3 => {
+                        if a != 0 {
+                            i.set_latched_holds([fn_ref()]);
+                        } else {
+                            i.set_latched_holds(std::iter::empty());
+                        }
+                    }
+                    4 => {
+                        let remaps = match a {
+                            0 => vec![eq_to_g()],
+                            1 => vec![
+                                Remap { pid: kbd(), from: 0x3C, to: KeyOut::SwallowWhileHeld(fn_ref()) },
+                                Remap { pid: naga(), from: mouse_physkey(1), to: KeyOut::SwallowWhileHeld(fn_ref()) },
+                            ],
+                            _ => vec![
+                                Remap { pid: naga(), from: 0x0D, to: KeyOut::Scancode(0x30) },
+                                Remap { pid: naga(), from: mouse_physkey(4), to: KeyOut::Swallow },
+                            ],
+                        };
+                        i.set_remaps(remaps);
+                    }
+                    _ => {
+                        let before = i.taken.len();
+                        let drained = i.drain_transition();
+                        proptest::prop_assert_eq!(drained.len(), before);
+                        proptest::prop_assert!(i.taken.is_empty());
+                        proptest::prop_assert!(i.drain_transition().is_empty());
+                    }
+                }
+            }
+            // Final stand-down drains every remaining taken key cleanly.
+            let remaining = i.taken.len();
+            proptest::prop_assert_eq!(i.drain_transition().len(), remaining);
+            proptest::prop_assert!(i.taken.is_empty());
+        }
     }
 }

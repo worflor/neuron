@@ -1753,9 +1753,15 @@ impl MacroHost {
     }
 
     fn push_log_line(&self, line: String) {
+        let line = truncate_utf8(line, MAX_LOG_LINE_BYTES, "...");
         let mut log = self.log.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if log.len() >= LOG_RING {
-            log.pop_front();
+        let mut total_bytes: usize = log.iter().map(String::len).sum();
+        while !log.is_empty()
+            && (log.len() >= LOG_RING || total_bytes.saturating_add(line.len()) > MAX_LOG_RING_BYTES)
+        {
+            if let Some(dropped) = log.pop_front() {
+                total_bytes = total_bytes.saturating_sub(dropped.len());
+            }
         }
         log.push_back(line);
     }
@@ -2126,12 +2132,35 @@ impl MacroHost {
                 g.generations.insert(id, generation);
             } else {
                 if g.failed_startup.get(&id).is_some_and(|failed| failed != &src) {
+                    let Ok(mode) = mode_from_source(&src) else {
+                        eprintln!("[macro] '{id}' has invalid execution policy; skipped until edited");
+                        continue;
+                    };
+                    let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+                    let lane_is_live = lane_session(g, mode)
+                        .map(|s| {
+                            let state = s.shared.state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            state.warm && !state.dead
+                        })
+                        .unwrap_or(false);
+                    if lane_is_live {
+                        match self.register_live_definition(g, &id, &src, generation, mode) {
+                            Ok(options) => {
+                                g.options.insert(id.clone(), options.clone());
+                                seed_option_defaults(&id, &options);
+                            }
+                            Err(e) => {
+                                g.failed_startup.insert(id.clone(), src);
+                                self.push_log_line(format!("[macro] '{id}' did not load: {e}"));
+                                continue;
+                            }
+                        }
+                    }
                     g.failed_startup.remove(&id);
                     g.manifest.insert(id.clone(), src);
-                    if let Ok(mode) = mode_from_source(&g.manifest[&id]) {
-                        g.modes.insert(id.clone(), mode);
-                    }
-                    let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+                    g.modes.insert(id.clone(), mode);
                     g.generations.insert(id.clone(), generation);
                 }
                 if !g.generations.contains_key(&id) {

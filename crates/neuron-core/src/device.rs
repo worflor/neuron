@@ -357,9 +357,9 @@ impl Device {
             crate::safety::WriteClass::BlackoutOrRelease,
             Some(self.def.vendor_id),
         )?;
+        let dialect = self.dialect()?;
         crate::family::release_owned(self);
-        self.dialect()?
-            .release_custody(self.transport.as_ref(), &self.def)
+        dialect.release_custody(self.transport.as_ref(), &self.def)
     }
 
     /// Shutdown counterpart to [`release_custody`](Self::release_custody): clears any remaining
@@ -369,9 +369,9 @@ impl Device {
             crate::safety::WriteClass::BlackoutOrRelease,
             Some(self.def.vendor_id),
         )?;
+        let dialect = self.dialect()?;
         crate::family::release_unit(self);
-        self.dialect()?
-            .release_custody(self.transport.as_ref(), &self.def)
+        dialect.release_custody(self.transport.as_ref(), &self.def)
     }
 
     /// The open pipe, for a family's own lighting framing ([`crate::family`]).
