@@ -1559,7 +1559,7 @@ pub fn install(app: &AppWindow) {
             saturation.round().clamp(0.0, 200.0) as u8,
             brightness.round().clamp(0.0, 200.0) as u8,
         );
-        crate::host::apply_protocol_prefs();
+        crate::host::request_apply_protocol_prefs(None);
         if let Some(app) = w.upgrade() {
             let st = app.global::<State>();
             let (h, s, b) = crate::prefs::host_chroma_lens();

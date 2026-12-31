@@ -715,6 +715,9 @@ mod imp {
 
         /// Set master volume (0.0..=1.0), clamped.
         pub fn set_volume(&self, scalar: f32) -> bool {
+            if !scalar.is_finite() {
+                return false;
+            }
             let s = scalar.clamp(0.0, 1.0);
             unsafe {
                 let vt = vtbl::<IAudioEndpointVolumeVtbl>(self.vol);

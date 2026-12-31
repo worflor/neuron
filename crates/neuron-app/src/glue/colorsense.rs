@@ -77,7 +77,7 @@ struct Sense {
     pick: Option<(Lch, f32, Rgb)>,
     plane_hue: Option<u32>,
     rail_at: Option<(u32, u32)>,
-    journal: Option<(Home, Journal)>,
+    journal_home: Option<Home>,
     /// What moved the colour last, the last colour the journal has, and whether the journal's
     /// last slate is still unanswered.
     control: Option<Control>,
@@ -120,8 +120,181 @@ thread_local! {
     /// The window and state a model answer is delivered to.
     static HOME: RefCell<Option<(slint::Weak<AppWindow>, SharedRt)>> = const { RefCell::new(None) };
     static JOURNALING: Cell<bool> = const { Cell::new(false) };
-    /// A decision went into the journal: the taste is refitted once the row is drawn.
+    /// A decision went into the journal: the taste is refitted on the journal worker after flush.
     static LEARN: Cell<bool> = const { Cell::new(false) };
+}
+
+enum JournalCmd {
+    Start {
+        home: Home,
+        folder: std::path::PathBuf,
+        palette: Vec<Stop>,
+    },
+    Drag {
+        active: usize,
+        rgb: Rgb,
+        control: Control,
+    },
+    Shown {
+        slate: Vec<Vec<Stop>>,
+    },
+    Accepted {
+        choice: usize,
+    },
+    Dismissed,
+    Undo {
+        palette: Vec<Stop>,
+    },
+    Relearn {
+        folder: std::path::PathBuf,
+        model: Arc<Learned>,
+    },
+}
+
+struct JournalWorker {
+    tx: Option<std::sync::mpsc::SyncSender<JournalCmd>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+static JOURNAL_WORKER: std::sync::Mutex<Option<JournalWorker>> = std::sync::Mutex::new(None);
+static JOURNAL_HEALTHY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn send_journal(cmd: JournalCmd) -> bool {
+    if !JOURNAL_HEALTHY.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let tx = {
+        let mut slot = JOURNAL_WORKER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.as_ref().is_none_or(|w| w.tx.is_none()) {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<JournalCmd>(256);
+            match crate::worker::spawn_named("neuron-colour-journal", move || {
+                let mut current: Option<(Home, Journal)> = None;
+                for cmd in rx {
+                    let res: std::io::Result<()> = match cmd {
+                        JournalCmd::Start { home, folder, palette } => {
+                            if current.as_ref().is_none_or(|(at, _)| *at != home) {
+                                std::fs::create_dir_all(&folder)
+                                    .and_then(|()| {
+                                        Journal::start(&folder.join("picker-sessions.jsonl"), &palette)
+                                    })
+                                    .map(|j| {
+                                        current = Some((home, j));
+                                    })
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        JournalCmd::Drag { active, rgb, control } => {
+                            if let Some((_, j)) = current.as_mut() {
+                                j.drag(active, rgb, control)
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        JournalCmd::Shown { slate } => {
+                            if let Some((_, j)) = current.as_mut() {
+                                let refs: Vec<&[Stop]> = slate.iter().map(Vec::as_slice).collect();
+                                j.shown(&refs)
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        JournalCmd::Accepted { choice } => {
+                            if let Some((_, j)) = current.as_mut() {
+                                j.accepted(choice)
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        JournalCmd::Dismissed => {
+                            if let Some((_, j)) = current.as_mut() {
+                                j.dismissed()
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        JournalCmd::Undo { palette } => {
+                            if let Some((_, j)) = current.as_mut() {
+                                j.undo(&palette)
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        JournalCmd::Relearn { folder, model } => {
+                            match model.relearn(&folder) {
+                                Ok(()) => {
+                                    TASTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+                                }
+                                Err(e) => {
+                                    eprintln!("neuron: colour taste not refitted ({e})");
+                                }
+                            }
+                            Ok(())
+                        }
+                    };
+                    if let Err(e) = res {
+                        eprintln!("neuron: picker journal not written ({e})");
+                        JOURNAL_HEALTHY.store(false, std::sync::atomic::Ordering::Release);
+                        break;
+                    }
+                }
+            }) {
+                Ok(handle) => {
+                    *slot = Some(JournalWorker {
+                        tx: Some(tx.clone()),
+                        handle: Some(handle),
+                    });
+                    tx
+                }
+                Err(e) => {
+                    eprintln!("neuron: picker journal worker not started ({e})");
+                    JOURNAL_HEALTHY.store(false, std::sync::atomic::Ordering::Release);
+                    return false;
+                }
+            }
+        } else if let Some(tx) = slot.as_ref().and_then(|w| w.tx.as_ref()) {
+            tx.clone()
+        } else {
+            return false;
+        }
+    };
+    match tx.try_send(cmd) {
+        // Drop high-frequency drag samples when the bounded queue is full so dragging never stalls,
+        // but report `false` for lifecycle/state-transition commands so UI state doesn't desync.
+        Ok(()) | Err(std::sync::mpsc::TrySendError::Full(JournalCmd::Drag { .. })) => true,
+        Err(std::sync::mpsc::TrySendError::Full(_)) => false,
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            JOURNAL_HEALTHY.store(false, std::sync::atomic::Ordering::Release);
+            false
+        }
+    }
+}
+
+/// Drain and join the colour-picker journal writer on clean shutdown.
+pub(crate) fn shutdown() {
+    let handle = {
+        let mut slot = JOURNAL_WORKER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.take().and_then(|mut w| {
+            w.tx.take();
+            w.handle.take()
+        })
+    };
+    if let Some(handle) = handle {
+        if neuron_host::worker::join_bounded(
+            handle,
+            std::time::Duration::from_secs(1),
+            "colour journal",
+        )
+        .is_none()
+        {
+            // Prevent a timed-out writer from overlapping with any later writer spawn.
+            JOURNAL_HEALTHY.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 static SHARED_MODEL: std::sync::OnceLock<Arc<Learned>> = std::sync::OnceLock::new();
@@ -333,14 +506,10 @@ pub(crate) fn saved_palettes() -> Vec<Vec<Rgb>> {
 /// the next offers instead of the next launch's.
 fn learn_taste() {
     if let Some(model) = model() {
-        match model.relearn(&neuron::runroot::run_root().join("models")) {
-            Ok(()) => {
-                TASTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-            }
-            Err(e) => {
-                eprintln!("neuron: colour taste not refitted ({e})");
-            }
-        }
+        let folder = neuron::runroot::run_root().join("models");
+        // Route relearn through the same journal worker so it runs strictly after any just-queued
+        // Accepted/Dismissed write is flushed, and never blocks the UI thread.
+        let _ = send_journal(JournalCmd::Relearn { folder, model });
     }
 }
 
@@ -390,23 +559,25 @@ fn selected(app: &AppWindow, stops: usize) -> usize {
 /// Make sure a journal session for `home` is open, when the preferences ask for one. A journal
 /// that cannot be written is given up on for the rest of the run.
 fn journaling(sense: &mut Sense, home: Home, palette: &[Stop]) -> bool {
-    if !JOURNALING.get() {
+    if !JOURNALING.get() || !JOURNAL_HEALTHY.load(std::sync::atomic::Ordering::Acquire) {
+        JOURNALING.set(false);
         return false;
     }
-    if sense.journal.as_ref().is_none_or(|(at, _)| *at != home) {
+    if sense.journal_home.is_none_or(|at| at != home) {
         let folder = neuron::runroot::run_root().join("models");
-        let begun = std::fs::create_dir_all(&folder).and_then(|()| Journal::start(&folder.join("picker-sessions.jsonl"), palette));
         (sense.logged, sense.offered) = (None, false);
-        sense.journal = written(begun).map(|journal| (home, journal));
+        if send_journal(JournalCmd::Start {
+            home,
+            folder,
+            palette: palette.to_vec(),
+        }) {
+            sense.journal_home = Some(home);
+        } else {
+            JOURNALING.set(false);
+            sense.journal_home = None;
+        }
     }
-    sense.journal.is_some()
-}
-
-fn written<T>(result: std::io::Result<T>) -> Option<T> {
-    result.map_err(|e| {
-        eprintln!("neuron: picker journal not written ({e})");
-        JOURNALING.set(false);
-    }).ok()
+    sense.journal_home.is_some()
 }
 
 /// Re-read the active palette into the row and the picker. Runs after every palette change.
@@ -556,27 +727,42 @@ fn record(sense: &mut Sense, home: Home, palette: &Palette, chosen: usize, rows:
     let now = palette.stops.get(chosen).map(|stop| (chosen, stop.col));
     let control = sense.control.take().unwrap_or(Control::Other);
     let changed = rows.len() != sense.rows.len() || rows.iter().zip(&sense.rows).any(|(a, b)| a.offer != b.offer);
-    let Some((_, journal)) = sense.journal.as_mut() else { return };
-    let mut wrote = Ok(());
+    if sense.journal_home.is_none() {
+        return;
+    }
     if let Some((idx, col)) = now.filter(|now| moved && Some(*now) != sense.logged) {
-        wrote = wrote.and(journal.drag(idx, col, control));
+        if !send_journal(JournalCmd::Drag { active: idx, rgb: col, control }) {
+            JOURNALING.set(false);
+            sense.journal_home = None;
+            return;
+        }
         sense.logged = now;
     }
     if changed {
-        let slate: Vec<&[Stop]> = rows.iter().filter(|row| row.slate.is_some()).map(|row| row.offer.stops.as_slice()).collect();
+        let slate: Vec<Vec<Stop>> = rows
+            .iter()
+            .filter(|row| row.slate.is_some())
+            .map(|row| row.offer.stops.clone())
+            .collect();
         let passed = sense.offered && sense.offered_at.is_some_and(|at| at.elapsed() >= SEEN);
-        if passed {
-            wrote = wrote.and(journal.dismissed());
+        if passed && !send_journal(JournalCmd::Dismissed) {
+            JOURNALING.set(false);
+            sense.journal_home = None;
+            return;
         }
-        wrote = wrote.and(journal.shown(&slate));
-        sense.offered = !slate.is_empty();
+        let non_empty = !slate.is_empty();
+        if non_empty && !send_journal(JournalCmd::Shown { slate }) {
+            JOURNALING.set(false);
+            sense.journal_home = None;
+            return;
+        }
+        sense.offered = non_empty;
         sense.offered_at = sense.offered.then(std::time::Instant::now);
         if passed {
             // after this borrow of the sense ends
             LEARN.with(|learn| learn.set(true));
         }
     }
-    written(wrote);
 }
 
 fn show(app: &AppWindow, rows: &[Row], chosen: usize, pins: &[bool], doubts: &[Option<Rgb>]) {
@@ -728,14 +914,18 @@ fn accept(app: &AppWindow, sh: &SharedRt, index: i32) {
         let choice = sense.rows[..index].iter().filter(|row| row.slate.is_some()).count();
         if journaling(sense, home, &was_stops) {
             let offered = std::mem::take(&mut sense.offered);
-            if let Some((_, journal)) = sense.journal.as_mut() {
+            if sense.journal_home.is_some() {
                 LEARN.with(|learn| learn.set(place.is_some() && offered));
-                written(match place {
-                    Some(_) if offered => journal.accepted(choice),
-                    Some(_) => Ok(()),
-                    None if rolled => Ok(()),
-                    None => journal.undo(&offer.stops),
-                });
+                let ok = match place {
+                    Some(_) if offered => send_journal(JournalCmd::Accepted { choice }),
+                    Some(_) => true,
+                    None if rolled => true,
+                    None => send_journal(JournalCmd::Undo { palette: offer.stops.clone() }),
+                };
+                if !ok {
+                    JOURNALING.set(false);
+                    sense.journal_home = None;
+                }
             }
         }
         // a held colour stays held wherever the kept palette put it, even at a new stop count

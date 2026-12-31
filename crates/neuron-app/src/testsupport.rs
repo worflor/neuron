@@ -884,6 +884,10 @@ mod persistence_audit {
             "prefs save reported failure: {status}"
         );
         assert!(
+            crate::prefs::flush_blocking(std::time::Duration::from_secs(2)),
+            "background prefs flush timed out"
+        );
+        assert!(
             crate::prefs::Prefs::path().exists(),
             "app.toml did not appear under the pinned run root after set_start_minimized"
         );

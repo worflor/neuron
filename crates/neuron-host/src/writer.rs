@@ -429,7 +429,7 @@ impl Writer {
                             guard.parked = true;
                             cv.notify_all();
                             guard = cv
-                                .wait_while(guard, |s| s.pause > 0)
+                                .wait_while(guard, |s| s.pause > 0 && !s.stop)
                                 .unwrap_or_else(PoisonError::into_inner);
                             guard.parked = false;
                             if guard.stop {
@@ -1129,4 +1129,28 @@ mod tests {
             "1fps writer should boost immediately on wake_and_boost (before={before}, after={after})"
         );
     }
+
+    #[test]
+    fn paused_writer_exits_promptly_on_stop_without_stalling_drop() {
+        use crate::api::{SurfaceInfo, SurfaceKind};
+        use crate::shell::Host;
+
+        let host = Host::spawn().expect("host");
+        let mut h = host.handle();
+        h.declare(SurfaceInfo::grid("kbd", "Board", SurfaceKind::Keyboard, 1, 1));
+        let sink = MockSink::new();
+        let writer = Writer::spawn(host.handle(), "kbd", 30, move || sink).expect("spawn");
+        let pauser = writer.pauser();
+        pauser.engage();
+        // Dropping the writer while a pause claim is still held must wake and exit promptly
+        // instead of stalling until WRITER_DROP_DEADLINE (1s) and leaking the thread.
+        let t0 = Instant::now();
+        drop(writer);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "dropping a paused writer stalled for {elapsed:?} instead of exiting promptly"
+        );
+    }
+
 }

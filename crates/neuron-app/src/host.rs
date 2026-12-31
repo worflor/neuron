@@ -63,7 +63,10 @@ struct BaseLayer {
     band: i32,
     content: CompositorContent,
     pace: Arc<std::sync::atomic::AtomicU32>,
+    seq: u64,
 }
+
+static BASE_SCENE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl BaseLayer {
     fn has_claim(&self) -> bool { self.layer.is_some() && self.content.healthy() }
@@ -139,14 +142,280 @@ struct HostState {
 /// poll); writer threads never touch this — they hold their own channel
 /// handles into the kernel.
 static HOST: Mutex<Option<HostState>> = Mutex::new(None);
+static HOST_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WYVRN_READY: AtomicBool = AtomicBool::new(false);
+static REMOTE_SURFACES_PRESENT: AtomicBool = AtomicBool::new(false);
 static EXITING: AtomicBool = AtomicBool::new(false);
+static HOST_STATUS_CACHE: std::sync::OnceLock<Mutex<Option<Status>>> = std::sync::OnceLock::new();
+
+struct HostOpQueue {
+    apply_prefs: bool,
+    reconnect_orgb_client: bool,
+    reconnect_obs: bool,
+    retry_chroma_broker: bool,
+    heartbeat: bool,
+    refresh_status: bool,
+    haptics_tests: Vec<(Option<String>, Box<dyn FnOnce(String) + Send>)>,
+    status_callbacks: Vec<Box<dyn FnOnce(Status) + Send>>,
+    worker_started: bool,
+    shutting_down: bool,
+}
+
+impl HostOpQueue {
+    fn new() -> Self {
+        Self {
+            apply_prefs: false,
+            reconnect_orgb_client: false,
+            reconnect_obs: false,
+            retry_chroma_broker: false,
+            heartbeat: false,
+            refresh_status: false,
+            haptics_tests: Vec::new(),
+            status_callbacks: Vec::new(),
+            worker_started: false,
+            shutting_down: false,
+        }
+    }
+
+    fn has_work(&self) -> bool {
+        self.apply_prefs
+            || self.reconnect_orgb_client
+            || self.reconnect_obs
+            || self.retry_chroma_broker
+            || self.heartbeat
+            || self.refresh_status
+            || !self.haptics_tests.is_empty()
+            || !self.status_callbacks.is_empty()
+    }
+}
+
+static HOST_OPS: std::sync::OnceLock<Mutex<HostOpQueue>> = std::sync::OnceLock::new();
+static HOST_OPS_CV: std::sync::OnceLock<std::sync::Condvar> = std::sync::OnceLock::new();
+
+fn host_ops() -> &'static Mutex<HostOpQueue> {
+    HOST_OPS.get_or_init(|| Mutex::new(HostOpQueue::new()))
+}
+
+fn host_ops_cv() -> &'static std::sync::Condvar {
+    HOST_OPS_CV.get_or_init(std::sync::Condvar::new)
+}
+
+fn cache_status(st: &Status) {
+    *HOST_STATUS_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(st.clone());
+}
+
+const MAX_QUEUED_STATUS_CALLBACKS: usize = 4;
+const MAX_QUEUED_HAPTICS_TESTS: usize = 4;
+
+fn push_bounded_status_cb(q: &mut HostOpQueue, cb: Box<dyn FnOnce(Status) + Send>) {
+    if q.status_callbacks.len() >= MAX_QUEUED_STATUS_CALLBACKS {
+        let _ = q.status_callbacks.remove(0);
+    }
+    q.status_callbacks.push(cb);
+}
+
+fn push_bounded_haptics_test(
+    q: &mut HostOpQueue,
+    target: Option<String>,
+    cb: Box<dyn FnOnce(String) + Send>,
+) {
+    if q.haptics_tests.len() >= MAX_QUEUED_HAPTICS_TESTS {
+        let _ = q.haptics_tests.remove(0);
+    }
+    q.haptics_tests.push((target, cb));
+}
+
+fn enqueue_host_op(f: impl FnOnce(&mut HostOpQueue)) {
+    if EXITING.load(Ordering::Acquire) {
+        return;
+    }
+    let mut should_spawn = false;
+    {
+        let mut q = host_ops().lock().unwrap_or_else(PoisonError::into_inner);
+        if q.shutting_down {
+            return;
+        }
+        f(&mut q);
+        if !q.worker_started {
+            q.worker_started = true;
+            should_spawn = true;
+        }
+        host_ops_cv().notify_all();
+    }
+    if should_spawn && !crate::worker::spawn_detached("neuron-host-ops", host_ops_worker_loop) {
+        let mut q = host_ops().lock().unwrap_or_else(PoisonError::into_inner);
+        q.worker_started = false;
+        host_ops_cv().notify_all();
+    }
+}
+
+fn host_ops_worker_loop() {
+    let lock = host_ops();
+    let cv = host_ops_cv();
+    loop {
+        let (apply_prefs, reconnect_orgb, reconnect_obs_op, retry_broker, do_heartbeat, do_refresh, haptics, callbacks) = {
+            let mut q = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while !q.shutting_down && !q.has_work() {
+                q = cv.wait(q).unwrap_or_else(PoisonError::into_inner);
+            }
+            if q.shutting_down {
+                return;
+            }
+            let apply = std::mem::take(&mut q.apply_prefs);
+            let orgb = std::mem::take(&mut q.reconnect_orgb_client);
+            let obs = std::mem::take(&mut q.reconnect_obs);
+            let broker = std::mem::take(&mut q.retry_chroma_broker);
+            let hb = std::mem::take(&mut q.heartbeat);
+            let rf = std::mem::take(&mut q.refresh_status);
+            let haps = std::mem::take(&mut q.haptics_tests);
+            let cbs = std::mem::take(&mut q.status_callbacks);
+            (apply, orgb, obs, broker, hb, rf, haps, cbs)
+        };
+
+        let mut touched_host = false;
+        if apply_prefs && !EXITING.load(Ordering::Acquire) {
+            apply_protocol_prefs();
+            touched_host = true;
+        }
+        if reconnect_orgb && !EXITING.load(Ordering::Acquire) {
+            reconnect_openrgb_client();
+            touched_host = true;
+        }
+        if reconnect_obs_op && !EXITING.load(Ordering::Acquire) {
+            reconnect_obs();
+            touched_host = true;
+        }
+        if retry_broker && !EXITING.load(Ordering::Acquire) {
+            retry_chroma_broker_setup();
+            touched_host = true;
+        }
+        if do_heartbeat && !EXITING.load(Ordering::Acquire) {
+            heartbeat();
+        }
+        for (target, cb) in haptics {
+            if EXITING.load(Ordering::Acquire) {
+                return;
+            }
+            let msg = test_haptics_pulse_for(target.as_deref());
+            cb(msg);
+        }
+        if EXITING.load(Ordering::Acquire) {
+            return;
+        }
+        if touched_host || do_refresh || !callbacks.is_empty() || (do_heartbeat && active()) {
+            let st = status();
+            for cb in callbacks {
+                cb(st.clone());
+            }
+        }
+    }
+}
+
+/// Non-blocking UI-thread host status snapshot. Never acquires `HOST` or `SHM_LIFECYCLE`;
+/// returns the latest cached status computed off-thread (seeding an async refresh on first call).
+pub fn status_cached() -> Status {
+    if let Some(st) = HOST_STATUS_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    {
+        return st;
+    }
+    request_status_refresh(None);
+    Status {
+        active: active(),
+        ..Status::default()
+    }
+}
+
+/// Coalesced off-thread `apply_protocol_prefs()`. Safe to call from UI toggle/slider callbacks.
+pub fn request_apply_protocol_prefs(on_done: Option<Box<dyn FnOnce(Status) + Send>>) {
+    enqueue_host_op(|q| {
+        q.apply_prefs = true;
+        if let Some(cb) = on_done {
+            push_bounded_status_cb(q, cb);
+        }
+    });
+}
+
+/// Coalesced off-thread `reconnect_openrgb_client()`. Safe to call from UI callbacks.
+pub fn request_reconnect_openrgb_client(on_done: Option<Box<dyn FnOnce(Status) + Send>>) {
+    enqueue_host_op(|q| {
+        q.reconnect_orgb_client = true;
+        if let Some(cb) = on_done {
+            push_bounded_status_cb(q, cb);
+        }
+    });
+}
+
+/// Coalesced off-thread `reconnect_obs()`. Safe to call from UI callbacks.
+pub fn request_reconnect_obs(on_done: Option<Box<dyn FnOnce(Status) + Send>>) {
+    enqueue_host_op(|q| {
+        q.reconnect_obs = true;
+        if let Some(cb) = on_done {
+            push_bounded_status_cb(q, cb);
+        }
+    });
+}
+
+/// Coalesced off-thread `retry_chroma_broker_setup()`. Safe to call from UI callbacks.
+pub fn request_retry_chroma_broker_setup(on_done: Option<Box<dyn FnOnce(Status) + Send>>) {
+    enqueue_host_op(|q| {
+        q.retry_chroma_broker = true;
+        if let Some(cb) = on_done {
+            push_bounded_status_cb(q, cb);
+        }
+    });
+}
+
+/// Coalesced off-thread 1 Hz heartbeat (base-layer recovery, remote scene sync, SHM refresh).
+/// Never acquires `HOST` or `SHM_LIFECYCLE` on the UI thread.
+pub fn request_heartbeat() {
+    if !active() {
+        return;
+    }
+    enqueue_host_op(|q| {
+        q.heartbeat = true;
+    });
+}
+
+/// Coalesced off-thread status probe that updates `HOST_STATUS_CACHE` and invokes `on_done`.
+pub fn request_status_refresh(on_done: Option<Box<dyn FnOnce(Status) + Send>>) {
+    enqueue_host_op(|q| {
+        q.refresh_status = true;
+        if let Some(cb) = on_done {
+            push_bounded_status_cb(q, cb);
+        }
+    });
+}
+
+/// Offload a haptics test pulse (`knob::demo` / `haptics::set_wideband`) to `neuron-host-ops`.
+pub fn request_test_haptics_pulse(target: Option<String>, on_done: Box<dyn FnOnce(String) + Send>) {
+    enqueue_host_op(|q| {
+        push_bounded_haptics_test(q, target, on_done);
+    });
+}
 
 pub fn begin_shutdown() {
     EXITING.store(true, Ordering::Release);
+    if let Some(lock) = HOST_OPS.get() {
+        let mut q = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        q.shutting_down = true;
+        host_ops_cv().notify_all();
+    }
 }
 
 pub fn stop_writers_for_shutdown() -> Result<(), String> {
     WYVRN_FETCH_CANCEL.store(true, Ordering::Release);
+    // Serialize with any in-flight `bring_up()` so shutdown cannot miss a `bridge::attach`
+    // constructing outside `HOST` (preserves strict `SHM_LIFECYCLE -> HOST` lock order).
+    let _shm_lifecycle = SHM_LIFECYCLE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let pausers: Vec<_> = guard().as_ref().into_iter().flat_map(|state| {
         state.bridge.surfaces.iter().filter_map(|surface| state.bridge.pauser(&surface.key))
     }).collect();
@@ -609,7 +878,13 @@ pub fn start() {
         Ok(v) if v == "1" || v.eq_ignore_ascii_case("on") => true,
         _ => crate::prefs::host_enabled(),
     };
-    if on && !bring_up(&mut guard()) {
+    if !on {
+        return;
+    }
+    let _shm_lifecycle = SHM_LIFECYCLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !bring_up() {
         eprintln!(
             "neuron-host: boot-time enable failed (election lost or registry error) — \
              connections stay OFF this session; the saved preference is preserved"
@@ -640,8 +915,11 @@ pub fn set_enabled(on: bool) -> String {
         (true, true) => "connections already open".into(),
         (false, false) => "connections already closed".into(),
         (true, false) => {
-            if bring_up(&mut g) {
-                let s = status_of(g.as_ref());
+            // Release `HOST` before constructing sockets, bridge writers, SHM, and OBS/OpenRGB
+            // clients; `SHM_LIFECYCLE` remains held to serialize lifecycle transitions.
+            drop(g);
+            if bring_up() {
+                let s = status();
                 format!(
                     "connections open — {} device(s), chroma {}, openrgb {}",
                     s.devices,
@@ -675,8 +953,12 @@ pub fn set_enabled(on: bool) -> String {
                 }
             }
             let retired = g.take();
+            HOST_ACTIVE.store(false, Ordering::Release);
+            WYVRN_READY.store(false, Ordering::Release);
+            REMOTE_SURFACES_PRESENT.store(false, Ordering::Release);
             drop(g);
             drop(retired);
+            let _ = status();
             "connections closed".into()
         }
     }
@@ -752,6 +1034,7 @@ fn game_device_scope(bridge: &Bridge) -> Vec<GameDeviceScope> {
 static SHM_LIFECYCLE: Mutex<()> = Mutex::new(());
 
 fn retire_native_chroma(s: &mut HostState) -> Option<ChromaShm> {
+    WYVRN_READY.store(false, Ordering::Release);
     let shm = s.chroma_shm.take()?;
     s.handle.release_owner(shm.src);
     #[cfg(windows)]
@@ -788,6 +1071,10 @@ pub fn apply_protocol_prefs() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut retired_clients: Vec<OrgbClientConn> = Vec::new();
     let mut retired_shm = None;
+    let mut retired_chroma = None;
+    let mut retired_orgb = None;
+    let mut retired_obs = None;
+    let mut retired_obs_follow = None;
     let mut g = guard();
     let Some(s) = g.as_mut() else { return };
     refresh_paint_policies(&s.chroma_policy, &s.openrgb_policy, &s.bridge);
@@ -818,6 +1105,7 @@ pub fn apply_protocol_prefs() {
                 for (owner, _) in chroma.sessions() {
                     s.handle.release_owner(owner);
                 }
+                retired_chroma = Some(chroma);
             }
             s.chroma_http_error = None;
         }
@@ -833,6 +1121,7 @@ pub fn apply_protocol_prefs() {
         (true, false) => {
             let mut h = s.handle.clone();
             let (shm, err) = spawn_chroma_shm(&s.bridge, &mut h, Arc::clone(&s.chroma_policy), true);
+            WYVRN_READY.store(wyvrn_ring_ready(shm.as_ref()), Ordering::Release);
             s.chroma_shm = shm;
             s.chroma_native_error = err;
             s.chroma_native_retry_at = Instant::now() + Duration::from_secs(5);
@@ -860,7 +1149,7 @@ pub fn apply_protocol_prefs() {
             )
             .ok();
         }
-        (false, true) => s.orgb = None,
+        (false, true) => retired_orgb = s.orgb.take(),
         _ => {}
     }
     let orgb_just_bound = !was_orgb && s.orgb.is_some();
@@ -886,13 +1175,17 @@ pub fn apply_protocol_prefs() {
     match (crate::prefs::host_obs(), s.obs.is_some()) {
         (true, false) => connect_obs(s),
         (false, true) => {
-            s.obs = None; // Drop joins the OBS thread
-            s.obs_follow = None; // Drop joins the follower (tally released, mirror reset)
+            retired_obs = s.obs.take();
+            retired_obs_follow = s.obs_follow.take();
             neuron::obs_hook::clear_sink();
         }
         _ => {}
     }
     drop(g);
+    drop(retired_chroma);
+    drop(retired_orgb);
+    drop(retired_obs);
+    drop(retired_obs_follow);
     drop(retired_shm);
     if !retired_clients.is_empty() {
         let _ = crate::worker::spawn_detached("neuron-orgb-retire", move || drop(retired_clients));
@@ -956,14 +1249,21 @@ fn prune_remote_base_layers(s: &mut HostState) {
 /// password field changes, so a corrected secret takes effect without toggling
 /// OBS off and on). No-op unless OBS is currently on.
 pub fn reconnect_obs() {
-    let mut g = guard();
-    let Some(s) = g.as_mut() else { return };
-    if s.obs.is_some() {
-        s.obs = None; // drop the old connection (joins its thread)
-        s.obs_follow = None; // and its follower (tally released, mirror reset)
-        neuron::obs_hook::clear_sink();
-        connect_obs(s);
-    }
+    let (retired_obs, retired_follow) = {
+        let mut g = guard();
+        let Some(s) = g.as_mut() else { return };
+        if s.obs.is_some() {
+            let old_obs = s.obs.take();
+            let old_follow = s.obs_follow.take();
+            neuron::obs_hook::clear_sink();
+            connect_obs(s);
+            (old_obs, old_follow)
+        } else {
+            (None, None)
+        }
+    };
+    drop(retired_obs);
+    drop(retired_follow);
 }
 
 /// Bring up the OBS connection, install the act-verb forwarder (so any macro's
@@ -2471,9 +2771,43 @@ fn refresh_chroma_shm(s: &mut HostState, now: Instant) {
 #[cfg(not(windows))]
 fn refresh_chroma_shm(_s: &mut HostState, _now: Instant) {}
 
-fn bring_up(g: &mut Option<HostState>) -> bool {
+/// Lock-minimized host initialization: caller MUST hold `SHM_LIFECYCLE` so concurrent bring-ups
+/// and teardowns stay serialized while `HOST` remains unlocked across socket binds, bridge attach,
+/// SHM setup, and OBS/OpenRGB startup, then acquires `HOST` briefly only to publish the completed state.
+fn bring_up() -> bool {
     if EXITING.load(Ordering::Acquire) {
         return false;
+    }
+    {
+        let g = guard();
+        if g.is_some() {
+            return true;
+        }
+    }
+    let Some((state, wyvrn_ok)) = build_host_state() else {
+        return false;
+    };
+    let mut g = guard();
+    if EXITING.load(Ordering::Acquire) || g.is_some() {
+        if state.obs.is_some() {
+            neuron::obs_hook::clear_sink();
+        }
+        drop(g);
+        drop(state);
+        return false;
+    }
+    *g = Some(state);
+    WYVRN_READY.store(wyvrn_ok, Ordering::Release);
+    HOST_ACTIVE.store(true, Ordering::Release);
+    let snapshot = status_of(g.as_ref());
+    drop(g);
+    cache_status(&snapshot);
+    true
+}
+
+fn build_host_state() -> Option<(HostState, bool)> {
+    if EXITING.load(Ordering::Acquire) {
+        return None;
     }
     // THE machine-wide ownership check, ahead of everything else: the protocol ports are the
     // wrong token for it (a Chroma/OpenRGB squatter — usually real Synapse — should only take
@@ -2484,14 +2818,14 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
         eprintln!(
             "neuron-host: another neuron host owns this machine (election port busy) — host disabled, no device writers started"
         );
-        return false;
+        return None;
     };
     let reg = neuron::registry::shared();
     let host = match Host::spawn() {
         Ok(host) => host,
         Err(err) => {
             eprintln!("neuron-host: kernel failed to start: {err}");
-            return false;
+            return None;
         }
     };
     let handle = host.handle();
@@ -2500,17 +2834,23 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
         Ok(listener) => listener,
         Err(err) => {
             eprintln!("neuron-host: event listener failed to start: {err}");
-            return false;
+            return None;
         }
     };
+    if EXITING.load(Ordering::Acquire) {
+        return None;
+    }
     let base_owner = h.next_source();
     let bridge = match bridge::attach(&reg, &handle, 30) {
         Ok(bridge) => bridge,
         Err(err) => {
             eprintln!("neuron-host: device writer failed to start: {err}");
-            return false;
+            return None;
         }
     };
+    if EXITING.load(Ordering::Acquire) {
+        return None;
+    }
     // Two paint policies by design — one for the Chroma faces (games), one for OpenRGB (tools) —
     // so the settings page can blend each family differently. Both fed from prefs now.
     let chroma_policy = PaintPolicy::new();
@@ -2548,6 +2888,9 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
             .ok()
         })
         .flatten();
+    if EXITING.load(Ordering::Acquire) {
+        return None;
+    }
     // The NATIVE face of the same "chroma (games)" feature: native games speak Win32
     // shared memory, not REST, so serving them means BEING the SHM server — gated by the
     // same `host_chroma` switch as the REST face above. Capture why it declined (elevation vs
@@ -2591,14 +2934,16 @@ fn bring_up(g: &mut Option<HostState>) -> bool {
         obs_follow: None,
         _lock: lock,
     };
-    if crate::prefs::host_openrgb_client() {
-        connect_orgb_client(&mut state);
+    if !EXITING.load(Ordering::Acquire) {
+        if crate::prefs::host_openrgb_client() {
+            connect_orgb_client(&mut state);
+        }
+        if crate::prefs::host_obs() {
+            connect_obs(&mut state);
+        }
     }
-    if crate::prefs::host_obs() {
-        connect_obs(&mut state);
-    }
-    *g = Some(state);
-    true
+    let wyvrn_ok = wyvrn_ring_ready(state.chroma_shm.as_ref());
+    Some((state, wyvrn_ok))
 }
 
 /// Whose paint the native SHM game is actually showing under, if anyone: given the topmost
@@ -2730,8 +3075,9 @@ fn wyvrn_ring_ready(_chroma_shm: Option<&ChromaShm>) -> bool {
 }
 
 /// True when the native Chroma broker exposes the 15th WYVRN event-ring section.
+/// Lock-free atomic read (called at 15 fps by Chroma Lab UI).
 pub fn wyvrn_ready() -> bool {
-    guard().as_ref().is_some_and(|s| wyvrn_ring_ready(s.chroma_shm.as_ref()))
+    WYVRN_READY.load(Ordering::Acquire)
 }
 
 #[cfg(not(windows))]
@@ -3235,13 +3581,14 @@ pub fn status() -> Status {
     out.chroma_shm_sections = sections;
     out.chroma_setup_status = setup_status;
     out.chroma_setup_busy = setup_busy;
+    cache_status(&out);
     out
 }
 
 /// Is the host live (i.e. should the app route lighting through it rather
-/// than stream on its own anim thread)?
+/// than stream on its own anim thread)? Lock-free atomic read.
 pub fn active() -> bool {
-    guard().is_some()
+    HOST_ACTIVE.load(Ordering::Acquire)
 }
 
 /// Resolve which surface keys an operation addressed at `(pid, unit)` touches.
@@ -3430,12 +3777,7 @@ pub fn owns_surface(pid: u16, unit: &str) -> bool {
 }
 
 pub fn has_remote_surfaces() -> bool {
-    let mut g = guard();
-    let Some(s) = g.as_mut() else { return false };
-    s.handle
-        .surfaces()
-        .iter()
-        .any(|i| i.key.starts_with(REMOTE_SURFACE_PREFIX) && i.leds > 0)
+    active() && REMOTE_SURFACES_PRESENT.load(Ordering::Acquire)
 }
 
 /// True when the OpenRGB client adapter already owns at least one surface or is currently active
@@ -3472,11 +3814,176 @@ pub fn set_lighting_board(
     if neuron::writes::writes_paused() {
         return LightingRoute::HostOwnedUnavailable;
     }
+    let clamped_fps = fps.clamp(1, neuron::lighting::MAX_STREAM_FPS);
+    let call_seq = BASE_SCENE_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let want_band = if crate::prefs::host_base_always_wins() {
+        band::OVERRIDE
+    } else {
+        band::BASE
+    };
+
+    struct PendingClaim {
+        key: String,
+        target: neuron::pattern::SurfaceIdentity,
+        pace: Arc<std::sync::atomic::AtomicU32>,
+        prev_gen: Option<u64>,
+    }
+
+    let (total, mut accepted, pending) = {
+        let mut g = guard();
+        let Some(s) = g.as_mut() else { return LightingRoute::LocalEligible };
+        let remote_only = pid == 0 && unit.is_empty();
+        if remote_only || (mirror_remotes && !s.explicit_remote_scene) {
+            s.last_base_scene = Some((defs.clone(), fps, hint));
+            if remote_only {
+                s.explicit_remote_scene = true;
+            }
+            let remote_infos = s.handle.surfaces();
+            let remote_claimed = sync_remote_base_scenes(s, &remote_infos, true, Instant::now());
+            if remote_only {
+                return if remote_claimed > 0 || crate::prefs::host_openrgb_client() {
+                    LightingRoute::Hosted
+                } else {
+                    LightingRoute::LocalEligible
+                };
+            }
+        }
+        let keys: Vec<String> = surface_keys(&s.bridge, pid, unit);
+        if keys.is_empty() {
+            return LightingRoute::LocalEligible;
+        }
+        let total = keys.len();
+        let mut accepted = 0;
+        let mut pending = Vec::new();
+        for key in keys {
+            let Some((rows, cols)) = s.bridge.grid_of(&key) else {
+                continue;
+            };
+            let Some(pace) = s.bridge.pace(&key) else {
+                continue;
+            };
+            if let Some(existing) = s.base.get_mut(&key) {
+                if existing.band == want_band && existing.content.healthy() {
+                    if let Err(error) = existing.content.update_scene(defs.clone(), hint) {
+                        eprintln!("neuron-host: scene rejected for {key}: {error}");
+                        continue;
+                    }
+                    existing.seq = call_seq;
+                    pace.store(clamped_fps, Ordering::Relaxed);
+                    if existing.layer.is_some() {
+                        accepted += 1;
+                    }
+                    continue;
+                }
+            }
+            let prev_gen = s.base.get(&key).map(|b| b.content.handle().generation());
+            let target = neuron::pattern::SurfaceIdentity {
+                pid,
+                unit: unit.to_string(),
+                plane: key.clone(),
+                dimensions: (rows, cols),
+            };
+            pending.push(PendingClaim { key, target, pace, prev_gen });
+        }
+        (total, accepted, pending)
+    };
+
+    if pending.is_empty() {
+        return if accepted == total {
+            LightingRoute::Hosted
+        } else {
+            LightingRoute::HostOwnedUnavailable
+        };
+    }
+
+    // Phase 2: construct new `CompositorContent` instances outside `HOST`.
+    let mut built = Vec::with_capacity(pending.len());
+    for item in pending {
+        match CompositorContent::new_bound(defs.clone(), item.target.clone(), Arc::clone(&item.pace)) {
+            Ok(live) => built.push((item, live)),
+            Err(error) => {
+                eprintln!("neuron-host: invalid scene for {}: {error:?}", item.key);
+            }
+        }
+    }
+
+    if neuron::writes::writes_paused() {
+        return LightingRoute::HostOwnedUnavailable;
+    }
+
+    // Phase 3: re-acquire `HOST`, verify each surface & generation, and claim the new layers.
     let mut g = guard();
     let Some(s) = g.as_mut() else { return LightingRoute::LocalEligible };
-    set_lighting_board_state(s, pid, unit, defs, fps, hint, mirror_remotes)
+    let now = Instant::now();
+    let live_band = if crate::prefs::host_base_always_wins() {
+        band::OVERRIDE
+    } else {
+        band::BASE
+    };
+    let mut h = s.handle.clone();
+    for (item, live) in built {
+        let Some(cur_dims) = s.bridge.grid_of(&item.key) else { continue };
+        let Some(cur_pace) = s.bridge.pace(&item.key) else { continue };
+        if cur_dims != item.target.dimensions || !Arc::ptr_eq(&cur_pace, &item.pace) {
+            continue;
+        }
+        if let Some(existing) = s.base.get_mut(&item.key) {
+            if existing.seq > call_seq {
+                // A newer caller already updated or claimed this surface while we built outside `HOST`.
+                if existing.layer.is_some() {
+                    accepted += 1;
+                }
+                continue;
+            }
+            if Some(existing.content.handle().generation()) != item.prev_gen
+                && existing.band == live_band
+                && existing.content.healthy()
+            {
+                if existing.content.update_scene(defs.clone(), hint).is_ok() {
+                    existing.seq = call_seq;
+                    cur_pace.store(clamped_fps, Ordering::Relaxed);
+                    if existing.layer.is_some() {
+                        accepted += 1;
+                    }
+                }
+                continue;
+            }
+        }
+        if let Some(layer) = s.base.remove(&item.key).and_then(|old| old.layer) {
+            h.release(layer);
+        }
+        let content = Content::Live(Box::new(live.clone()));
+        let layer = h.claim(
+            &item.key,
+            s.base_owner,
+            live_band,
+            LeaseSpec::Pinned,
+            content,
+            now,
+        );
+        if layer.is_some() {
+            cur_pace.store(clamped_fps, Ordering::Relaxed);
+            accepted += 1;
+        }
+        s.base.insert(
+            item.key,
+            BaseLayer {
+                layer,
+                band: live_band,
+                content: live,
+                pace: cur_pace,
+                seq: call_seq,
+            },
+        );
+    }
+    if accepted == total {
+        LightingRoute::Hosted
+    } else {
+        LightingRoute::HostOwnedUnavailable
+    }
 }
 
+#[cfg(test)]
 fn set_lighting_board_state(
     s: &mut HostState,
     pid: u16,
@@ -3561,7 +4068,7 @@ fn set_lighting_board_state(
             now,
         );
         if layer.is_some() { accepted += 1; }
-        s.base.insert(key, BaseLayer { layer, band: want_band, content: live, pace });
+        s.base.insert(key, BaseLayer { layer, band: want_band, content: live, pace, seq: 0 });
     }
     if accepted == total { LightingRoute::Hosted } else { LightingRoute::HostOwnedUnavailable }
 }
@@ -3786,6 +4293,8 @@ pub fn heartbeat() {
     let shm_lifecycle = SHM_LIFECYCLE.try_lock().ok();
     #[cfg(not(windows))]
     let _ = &shm_lifecycle;
+    #[allow(unused_mut)]
+    let mut retired_shm: Option<ChromaShm> = None;
     let mut g = guard();
     let Some(s) = g.as_mut() else { return };
     let now = Instant::now();
@@ -3800,16 +4309,19 @@ pub fn heartbeat() {
     {
         s.chroma_native_retry_at = now + Duration::from_secs(5);
         if neuron_host::adapters::chroma_shm::server::seeded_sections_present() {
-            drop(retire_native_chroma(s));
+            retired_shm = retire_native_chroma(s);
             let mut h = s.handle.clone();
             let (shm, err) = spawn_chroma_shm(
                 &s.bridge, &mut h, Arc::clone(&s.chroma_policy), false,
             );
+            WYVRN_READY.store(wyvrn_ring_ready(shm.as_ref()), Ordering::Release);
             s.chroma_shm = shm;
             s.chroma_native_error = err;
         }
     }
     let infos = s.handle.surfaces();
+    let has_remote = infos.iter().any(|i| i.key.starts_with(REMOTE_SURFACE_PREFIX) && i.leds > 0);
+    REMOTE_SURFACES_PRESENT.store(has_remote, Ordering::Release);
     let _ = sync_remote_base_scenes(s, &infos, false, now);
     if neuron::writes::writes_paused() {
         return;
@@ -3861,13 +4373,15 @@ pub fn heartbeat() {
             Content::Live(Box::new(live.clone()))
         };
         let layer = h.claim(&key, s.base_owner, old.band, LeaseSpec::Pinned, content, now);
-        s.base.insert(key, BaseLayer { layer, band: old.band, content: live, pace });
+        s.base.insert(key, BaseLayer { layer, band: old.band, content: live, pace, seq: old.seq });
     }
     // The native-Chroma game layers ride the SAME tick: refresh their Heartbeat leases while a
     // game is live (or fading out), re-claim any a rebirth swept, and let them lapse — base back —
     // once no game remains. This is what keeps the SESSION-band game layer inside the arbiter's
     // "session-shaped ⇒ Heartbeat" invariant rather than pinned-forever.
     refresh_chroma_shm(s, now);
+    drop(g);
+    drop(retired_shm);
 }
 
 #[derive(Clone)]
@@ -4038,6 +4552,7 @@ fn sync_remote_base_scenes(
                 band: want_band,
                 content: live,
                 pace,
+                seq: 0,
             },
         );
     }
@@ -4184,7 +4699,7 @@ mod tests {
         let pace = Arc::new(std::sync::atomic::AtomicU32::new(30));
         let content = CompositorContent::new(vec![LayerDef::default()], 1, 2,
             Arc::clone(&pace)).unwrap();
-        let pending = BaseLayer { layer: None, band: band::BASE, content, pace };
+        let pending = BaseLayer { layer: None, band: band::BASE, content, pace, seq: 0 };
         let handle = pending.content.handle();
         assert!(!pending.has_claim());
         assert!(handle.latest().is_none());
@@ -4629,4 +5144,108 @@ mod tests {
         eprintln!("path={path:?}\npe={pe:?}\nsig={sig:?}\nui={ui:?}");
         assert!(path.is_file(), "expected System32\\RzChromatic64.dll on this test machine");
     }
+
+    /// Neuron on Caffeine responsiveness invariant: even when both `SHM_LIFECYCLE` and `HOST` are
+    /// held locked across a slow teardown/bring-up, UI-thread queries (`active`, `status_cached`)
+    /// and coalesced requests (`request_heartbeat`, `request_apply_protocol_prefs`,
+    /// `request_status_refresh`) must return immediately without blocking.
+    #[test]
+    fn ui_host_queries_and_requests_never_block_under_mutex_contention() {
+        let _shm = SHM_LIFECYCLE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _host = guard();
+
+        let start = Instant::now();
+        for _ in 0..50 {
+            let _ = active();
+            let _ = status_cached();
+            request_heartbeat();
+            request_apply_protocol_prefs(None);
+            request_reconnect_openrgb_client(None);
+            request_reconnect_obs(None);
+            request_status_refresh(Some(Box::new(|_| {})));
+        }
+        let queued_cbs = host_ops()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .status_callbacks
+            .len();
+        assert!(
+            queued_cbs <= MAX_QUEUED_STATUS_CALLBACKS,
+            "status_callbacks grew unboundedly: {queued_cbs}"
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "50x UI host calls under full HOST+SHM_LIFECYCLE contention took {elapsed:?} — blocked!"
+        );
+    }
+
+    #[test]
+    fn host_lock_free_read_contention_stress() {
+        use std::sync::Barrier;
+
+        let barrier = Arc::new(Barrier::new(6));
+        let stop = Arc::new(AtomicBool::new(false));
+        let max_reader_ns = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        let mut handles = Vec::new();
+        // 4 UI-style reader threads hammering lock-free host queries.
+        for _ in 0..4 {
+            let b = Arc::clone(&barrier);
+            let s = Arc::clone(&stop);
+            let m = Arc::clone(&max_reader_ns);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                while !s.load(Ordering::Acquire) {
+                    let t0 = Instant::now();
+                    let _ = status_cached();
+                    let _ = wyvrn_ready();
+                    let _ = active();
+                    let _ = REMOTE_SURFACES_PRESENT.load(Ordering::Acquire);
+                    let ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                    m.fetch_max(ns, Ordering::Relaxed);
+                }
+            }));
+        }
+
+        // 2 writer threads holding SHM_LIFECYCLE for 60ms and flipping cached status / atomics.
+        for writer_id in 0..2u64 {
+            let b = Arc::clone(&barrier);
+            let s = Arc::clone(&stop);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for iter in 0..4u64 {
+                    if s.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _shm = SHM_LIFECYCLE
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let mut st = Status::default();
+                    st.active = (iter + writer_id) % 2 == 0;
+                    cache_status(&st);
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+            }));
+        }
+
+        std::thread::sleep(Duration::from_millis(260));
+        stop.store(true, Ordering::Release);
+
+        for (i, h) in handles.into_iter().enumerate() {
+            assert!(
+                neuron_host::worker::join_bounded(h, Duration::from_secs(3), "host-stress").is_some(),
+                "stress thread {i} deadlocked"
+            );
+        }
+
+        let worst = Duration::from_nanos(max_reader_ns.load(Ordering::Relaxed));
+        assert!(
+            worst < Duration::from_millis(50),
+            "lock-free host readers stalled for {worst:?} while SHM_LIFECYCLE was held"
+        );
+    }
+
 }

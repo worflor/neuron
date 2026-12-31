@@ -1421,11 +1421,9 @@ export component LightingPanel inherits VerticalLayout {
                     // preview/board disagreement reads as arbitration, not a glitch. Settles in
                     // and out with the claim.
                     border-radius: Theme.radius;
-                    border-width: State.light-foreign ? Theme.hair : 0px;
-                    border-color: Theme.accent.with-alpha(0.45);
-                    drop-shadow-color: State.light-foreign ? Theme.accent.with-alpha(0.22) : transparent;
-                    drop-shadow-blur: State.light-foreign ? 10px : 0px;
-                    animate drop-shadow-color, drop-shadow-blur { duration: Theme.settle; }
+                    border-width: State.light-foreign ? 2px : 0px;
+                    border-color: State.light-foreign ? Theme.accent.with-alpha(0.55) : transparent;
+                    animate border-color, border-width { duration: Theme.settle; }
                     hero_render := DeviceRender {
                         width: 100%; height: 100%;
                         rows: root.has-surface ? State.grid-rows : 0;

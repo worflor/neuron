@@ -268,9 +268,21 @@ fn apply_local_dpi_cue(pid: u16, unit: &str, now: std::time::Instant, px: &mut [
     blend_local_dpi_cue(&cue, pid, unit, now, px)
 }
 
+/// Result of attempting to dispatch a local DPI flash cue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DpiFlashOutcome {
+    /// Applied immediately to an active local animated stream or host-owned surface.
+    AppliedNow,
+    /// Queued on a background worker to enumerate and paint static Razer surfaces; final truth
+    /// arrives via the optional completion callback.
+    QueuedAsync,
+    /// No active lit surface or restorable static scene matched (or writes are paused).
+    NoSurface,
+}
+
 /// Overlay a temporary DPI flash cue onto local streams (or paint a one-shot flash + restore on
 /// lit devices holding a restorable managed static scene). Returns `true` when at least one local
-/// lit surface was targeted.
+/// lit surface was targeted or queued.
 pub fn flash_dpi_cue_local(
     pid: u16,
     unit: &str,
@@ -278,8 +290,23 @@ pub fn flash_dpi_cue_local(
     duration: std::time::Duration,
     all_surfaces: bool,
 ) -> bool {
+    flash_dpi_cue_local_with_callback(pid, unit, rgb, duration, all_surfaces, None)
+        != DpiFlashOutcome::NoSurface
+}
+
+/// Like [`flash_dpi_cue_local`], but distinguishes immediate stream overlay from an asynchronous
+/// static-surface flash and invokes `on_static_done(painted)` once the static worker knows whether
+/// any surface was actually painted.
+pub fn flash_dpi_cue_local_with_callback(
+    pid: u16,
+    unit: &str,
+    rgb: Rgb,
+    duration: std::time::Duration,
+    all_surfaces: bool,
+    on_static_done: Option<Box<dyn FnOnce(bool) + Send>>,
+) -> DpiFlashOutcome {
     if neuron::writes::writes_paused() {
-        return false;
+        return DpiFlashOutcome::NoSurface;
     }
     let dur = duration.clamp(
         std::time::Duration::from_millis(100),
@@ -318,11 +345,22 @@ pub fn flash_dpi_cue_local(
     }
 
     #[cfg(not(test))]
-    let static_matched = schedule_static_dpi_flash(pid, unit, all_surfaces, rgb, dur);
+    let static_cb = if stream_matched { None } else { on_static_done };
+    #[cfg(not(test))]
+    let static_matched = schedule_static_dpi_flash(pid, unit, all_surfaces, rgb, dur, static_cb);
     #[cfg(test)]
-    let static_matched = false;
+    let static_matched = {
+        let _ = on_static_done;
+        false
+    };
 
-    stream_matched || static_matched
+    if stream_matched {
+        DpiFlashOutcome::AppliedNow
+    } else if static_matched {
+        DpiFlashOutcome::QueuedAsync
+    } else {
+        DpiFlashOutcome::NoSurface
+    }
 }
 
 #[cfg(not(test))]
@@ -341,6 +379,7 @@ fn schedule_static_dpi_flash(
     all_surfaces: bool,
     rgb: Rgb,
     dur: std::time::Duration,
+    on_done: Option<Box<dyn FnOnce(bool) + Send>>,
 ) -> bool {
     let any_managed = if all_surfaces {
         crate::prefs::Prefs::load_cached()
@@ -355,58 +394,66 @@ fn schedule_static_dpi_flash(
     if !any_managed {
         return false;
     }
-    let Ok(infos) = transport::enumerate() else { return false };
-    let reg = neuron::registry::shared();
-    let active_units = active_local_units()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let mut candidates = Vec::new();
-    for info in infos {
-        let info_unit = info.instance();
-        if !all_surfaces {
-            if pid != 0 && info.pid != pid {
-                continue;
+    let unit_owned = unit.to_string();
+    crate::worker::spawn_detached("neuron-dpi-flash", move || {
+        let Ok(infos) = transport::enumerate() else {
+            if let Some(cb) = on_done {
+                cb(false);
             }
-            if !unit.is_empty() && info_unit != unit {
-                continue;
-            }
-        }
-        if crate::host::owns_surface(info.pid, &info_unit) || active_units.contains_key(&info_unit) {
-            continue;
-        }
-        let Some(def) = reg.find_for_pipe(&info).cloned() else { continue };
-        let Some(ldef) = def.lighting.clone() else { continue };
-        if !ldef.protocol.is_razer() || ldef.custom_frame.is_none() {
-            continue;
-        }
-        let Some(scene) = restorable_static_scene(info.pid) else { continue };
-        candidates.push(StaticFlashTarget {
-            info,
-            def,
-            ldef,
-            scene,
-            unit: info_unit,
-        });
-    }
-    if candidates.is_empty() {
-        return false;
-    }
-    let mut gens = Vec::with_capacity(candidates.len());
-    {
-        let mut map = static_cue_gens()
+            return;
+        };
+        let reg = neuron::registry::shared();
+        let active_units = active_local_units()
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for candidate in &candidates {
-            let gen = NEXT_STATIC_DPI_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-            map.insert(candidate.unit.clone(), gen);
-            gens.push(gen);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut candidates = Vec::new();
+        for info in infos {
+            let info_unit = info.instance();
+            if !all_surfaces {
+                if pid != 0 && info.pid != pid {
+                    continue;
+                }
+                if !unit_owned.is_empty() && info_unit != unit_owned {
+                    continue;
+                }
+            }
+            if crate::host::owns_surface(info.pid, &info_unit) || active_units.contains_key(&info_unit) {
+                continue;
+            }
+            let Some(def) = reg.find_for_pipe(&info).cloned() else { continue };
+            let Some(ldef) = def.lighting.clone() else { continue };
+            if !ldef.protocol.is_razer() || ldef.custom_frame.is_none() {
+                continue;
+            }
+            let Some(scene) = restorable_static_scene(info.pid) else { continue };
+            candidates.push(StaticFlashTarget {
+                info,
+                def,
+                ldef,
+                scene,
+                unit: info_unit,
+            });
         }
-    }
-    let _ = crate::worker::spawn_detached("neuron-dpi-flash", move || {
-        flash_static_targets(candidates, gens, rgb, dur);
-    });
-    true
+        if candidates.is_empty() {
+            if let Some(cb) = on_done {
+                cb(false);
+            }
+            return;
+        }
+        let mut gens = Vec::with_capacity(candidates.len());
+        {
+            let mut map = static_cue_gens()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for candidate in &candidates {
+                let gen = NEXT_STATIC_DPI_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+                map.insert(candidate.unit.clone(), gen);
+                gens.push(gen);
+            }
+        }
+        flash_static_targets(candidates, gens, rgb, dur, on_done);
+    })
 }
 
 #[cfg(not(test))]
@@ -415,13 +462,20 @@ fn flash_static_targets(
     gens: Vec<u64>,
     rgb: Rgb,
     dur: std::time::Duration,
+    on_done: Option<Box<dyn FnOnce(bool) + Send>>,
 ) {
     let mut painted = Vec::new();
     {
         let _io_lock = static_flash_io_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(_mut_guard) = crate::hidwatch::begin_device_mutation() else { return };
+        let Some(_mut_guard) = crate::hidwatch::begin_device_mutation() else {
+            drop(_io_lock);
+            if let Some(cb) = on_done {
+                cb(false);
+            }
+            return;
+        };
         for (StaticFlashTarget { info, def, ldef, scene, unit }, gen) in candidates.into_iter().zip(gens) {
             if neuron::writes::writes_paused() || !static_unit_gen_matches(&unit, gen) {
                 continue;
@@ -433,7 +487,11 @@ fn flash_static_targets(
             }
         }
     }
-    if painted.is_empty() {
+    let ok = !painted.is_empty();
+    if let Some(cb) = on_done {
+        cb(ok);
+    }
+    if !ok {
         return;
     }
     let deadline = std::time::Instant::now() + dur;
@@ -516,6 +574,15 @@ impl DeviceTarget {
         Store::from_persist(self.persist)
     }
 
+    pub(crate) fn io_key(&self, op: OpKind) -> DeviceIoKey {
+        DeviceIoKey {
+            pid: self.pid,
+            unit: self.unit.clone(),
+            dialect: self.dialect.clone(),
+            op,
+        }
+    }
+
     pub fn is_selected_in(&self, rt: &AppRuntime) -> bool {
         self.pid == rt.selected_pid && self.unit == rt.selected_unit
             && self.dialect == rt.selected_dialect
@@ -546,9 +613,53 @@ pub struct FeelApplyResult {
     pub actual_polling: Option<u32>,
 }
 
+/// Coalescing key for latest-wins device I/O operations. Operations sharing the same
+/// `(pid, unit, dialect, op)` overwrite any pending queued job in place instead of failing with
+/// `"device I/O is busy"`, while unkeyed jobs (`None`) preserve strict bounded FIFO semantics.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DeviceIoKey {
+    pub pid: u16,
+    pub unit: String,
+    pub dialect: String,
+    pub op: OpKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum OpKind {
+    ApplyFeel,
+    ApplyEffect,
+    Fan,
+    WakeRecovery,
+    Dpi,
+    Polling,
+    Brightness,
+    DpiStages,
+    ScrollStage,
+    ScrollStages,
+    Idle,
+    Lod,
+    IngamePolling,
+    SnapTap,
+}
+
 type DeviceJob = Box<dyn FnOnce() + Send>;
 const DEVICE_IO_CAPACITY: usize = 16;
 static DEVICE_IO: DeviceIo = DeviceIo::new();
+
+struct QueueSlot {
+    key: Option<DeviceIoKey>,
+    job: DeviceJob,
+}
+
+struct QueueState {
+    closed: bool,
+    slots: std::collections::VecDeque<QueueSlot>,
+}
+
+struct SharedQueue {
+    state: Mutex<QueueState>,
+    wake: std::sync::Condvar,
+}
 
 struct DeviceIo(Mutex<DeviceIoState>);
 
@@ -558,8 +669,7 @@ struct DeviceIoState {
 }
 
 struct DeviceIoWorker {
-    sender: std::sync::mpsc::SyncSender<DeviceJob>,
-    stop: Arc<AtomicBool>,
+    shared: Arc<SharedQueue>,
     handle: std::thread::JoinHandle<()>,
 }
 
@@ -569,38 +679,93 @@ impl DeviceIo {
     }
 
     fn enqueue(&self, job: DeviceJob) -> Result<(), String> {
-        use std::sync::mpsc::{sync_channel, TrySendError};
+        self.enqueue_keyed(None, job)
+    }
+
+    fn enqueue_keyed(&self, key: Option<DeviceIoKey>, job: DeviceJob) -> Result<(), String> {
         let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.closed {
             return Err("device I/O is shutting down".into());
         }
         if state.worker.as_ref().is_none_or(|w| w.handle.is_finished()) {
-            let (sender, receiver) = sync_channel::<DeviceJob>(DEVICE_IO_CAPACITY);
-            let stop = Arc::new(AtomicBool::new(false));
-            let stopping = stop.clone();
+            let shared = Arc::new(SharedQueue {
+                state: Mutex::new(QueueState {
+                    closed: false,
+                    slots: std::collections::VecDeque::with_capacity(DEVICE_IO_CAPACITY),
+                }),
+                wake: std::sync::Condvar::new(),
+            });
+            let worker_shared = Arc::clone(&shared);
             let handle = crate::worker::spawn_named("neuron-device-io", move || {
-                for job in receiver {
-                    if stopping.load(Ordering::Acquire) {
-                        break;
-                    }
+                loop {
+                    let job = {
+                        let mut qs = worker_shared
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        loop {
+                            if qs.closed {
+                                qs.slots.clear();
+                                return;
+                            }
+                            if let Some(slot) = qs.slots.pop_front() {
+                                break slot.job;
+                            }
+                            qs = worker_shared
+                                .wake
+                                .wait(qs)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                    };
                     job();
                 }
             }).map_err(|e| format!("couldn't start device I/O: {e}"))?;
-            state.worker = Some(DeviceIoWorker { sender, stop, handle });
+            state.worker = Some(DeviceIoWorker { shared, handle });
         }
         let worker = state.worker.as_ref().ok_or("device I/O worker unavailable")?;
-        worker.sender.try_send(job).map_err(|e| match e {
-            TrySendError::Full(_) => "device I/O is busy",
-            TrySendError::Disconnected(_) => "device I/O worker stopped",
-        }.into())
+        let mut qs = worker
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if qs.closed {
+            return Err("device I/O is shutting down".into());
+        }
+        if let Some(ref k) = key {
+            // Barrier-scoped latest-wins coalescing: scan backward from the tail and stop at the
+            // first unkeyed FIFO barrier (`slot.key.is_none()` — profile save, backup, or RMW
+            // toggle). A keyed update submitted AFTER a barrier must never overwrite a slot BEFORE
+            // that barrier and jump ahead of it.
+            for existing in qs.slots.iter_mut().rev() {
+                if existing.key.is_none() {
+                    break;
+                }
+                if existing.key.as_ref() == Some(k) {
+                    existing.job = job;
+                    return Ok(());
+                }
+            }
+        }
+        if qs.slots.len() >= DEVICE_IO_CAPACITY {
+            return Err("device I/O is busy".into());
+        }
+        qs.slots.push_back(QueueSlot { key, job });
+        worker.shared.wake.notify_one();
+        Ok(())
     }
 
     fn close(&self) -> Option<std::thread::JoinHandle<()>> {
         let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         state.closed = true;
-        let DeviceIoWorker { sender, stop, handle } = state.worker.take()?;
-        stop.store(true, Ordering::Release);
-        drop(sender);
+        let DeviceIoWorker { shared, handle } = state.worker.take()?;
+        let mut qs = shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        qs.closed = true;
+        qs.slots.clear();
+        shared.wake.notify_all();
+        drop(qs);
         Some(handle)
     }
 }
@@ -610,25 +775,45 @@ pub fn close_device_io() -> Option<std::thread::JoinHandle<()>> {
     DEVICE_IO.close()
 }
 
-/// Queue device work that has no UI completion callback.
-pub(crate) fn queue_device_io(work: impl FnOnce() + Send + 'static) -> Result<(), String> {
-    DEVICE_IO.enqueue(Box::new(move || {
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
-            eprintln!("[device I/O] background job panicked");
-        }
-    }))
+/// Queue device work that has no UI completion callback (coalescing when `key` is `Some`).
+pub(crate) fn queue_device_io_keyed(
+    key: Option<DeviceIoKey>,
+    work: impl FnOnce() + Send + 'static,
+) -> Result<(), String> {
+    DEVICE_IO.enqueue_keyed(
+        key,
+        Box::new(move || {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
+                eprintln!("[device I/O] background job panicked");
+            }
+        }),
+    )
 }
 
 /// Run device I/O on a serialized background worker and post `complete` back to the Slint event loop.
+/// When `key` is `Some`, a newer submission for the same `(pid, unit, dialect, op)` overwrites any
+/// still-queued older submission in place rather than returning `"device I/O is busy"`.
+pub(crate) fn submit_device_io_keyed<T: Send + 'static>(
+    key: Option<DeviceIoKey>,
+    work: impl FnOnce() -> T + Send + 'static,
+    complete: impl FnOnce(Result<T, &'static str>) + Send + 'static,
+) -> Result<(), String> {
+    DEVICE_IO.enqueue_keyed(
+        key,
+        Box::new(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                .map_err(|_| "device I/O failed unexpectedly");
+            let _ = slint::invoke_from_event_loop(move || complete(result));
+        }),
+    )
+}
+
+/// Run unkeyed FIFO device I/O on the serialized background worker.
 pub fn submit_device_io<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
     complete: impl FnOnce(Result<T, &'static str>) + Send + 'static,
 ) -> Result<(), String> {
-    DEVICE_IO.enqueue(Box::new(move || {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-            .map_err(|_| "device I/O failed unexpectedly");
-        let _ = slint::invoke_from_event_loop(move || complete(result));
-    }))
+    submit_device_io_keyed(None, work, complete)
 }
 
 /// Parse a `800/1600/3200` DPI stage string and clamp `active` into range.
@@ -1312,7 +1497,19 @@ impl AppRuntime {
     }
 
     /// The def of the selected device, if known/connected.
+    /// Fast-paths directly from the in-memory registry by `(pid, dialect)` so UI-thread queries
+    /// (`grid_dims`, `grid_kind`, `light_fps_default`, `refresh_effects`) never block on a
+    /// synchronous OS HID enumeration (`transport::enumerate()`).
     pub fn selected_def(&self) -> Option<DeviceDef> {
+        if self.selected_pid == 0 {
+            return None;
+        }
+        if let Some(def) = self.registry.devices.iter().find(|d| {
+            d.product_ids().any(|p| p == self.selected_pid)
+                && (self.selected_dialect.is_empty() || d.dialect == self.selected_dialect)
+        }) {
+            return Some(def.clone());
+        }
         let infos = transport::enumerate().ok()?;
         self.registry.resolve_control(
             &infos,
@@ -3958,4 +4155,312 @@ mod tests {
         ));
         assert_eq!(icon_for(&matrix), "keyboard");
     }
+
+    #[derive(Clone, Debug)]
+    enum DeviceIoPropOp {
+        Coalesce { pid_idx: u8, unit_idx: u8, op_idx: u8, seq: u32 },
+        NonCoalesce { seq: u32 },
+        Close,
+    }
+
+    fn device_io_op_strategy() -> proptest::strategy::BoxedStrategy<DeviceIoPropOp> {
+        use proptest::prelude::*;
+        prop_oneof![
+            10 => (0u8..2, 0u8..2, 0u8..3, 1u32..10_000).prop_map(|(pid_idx, unit_idx, op_idx, seq)| {
+                DeviceIoPropOp::Coalesce { pid_idx, unit_idx, op_idx, seq }
+            }),
+            3 => (1u32..10_000).prop_map(|seq| DeviceIoPropOp::NonCoalesce { seq }),
+            1 => Just(DeviceIoPropOp::Close),
+        ]
+        .boxed()
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+        #[test]
+        fn device_io_keyed_latest_wins_proptest(
+            ops in proptest::collection::vec(device_io_op_strategy(), 1..40)
+        ) {
+            use std::collections::HashMap;
+            use std::sync::mpsc;
+            use std::time::{Duration, Instant};
+
+            let io = DeviceIo::new();
+            let (started_tx, started_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            #[derive(Clone, Debug, PartialEq, Eq)]
+            enum TraceEvent {
+                Keyed(DeviceIoKey, u32),
+                Barrier(u32),
+            }
+            let trace: Arc<Mutex<Vec<TraceEvent>>> = Arc::new(Mutex::new(Vec::new()));
+
+            // Hold the single worker on a deterministic gate so the full burst queues up.
+            io.enqueue(Box::new(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            }))
+            .expect("initial gate job enqueues");
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker enters gate");
+
+            let pids = [0x00a7u16, 0x00a8u16];
+            let units = ["u0", "u1"];
+            let op_kinds = [OpKind::Dpi, OpKind::Brightness, OpKind::Fan];
+
+            let mut closed = false;
+            let mut close_handle: Option<std::thread::JoinHandle<()>> = None;
+            // Barrier-scoped model: each unkeyed FIFO job opens a new segment so post-barrier
+            // keyed writes can never overwrite pre-barrier slots.
+            let mut expected_segments: Vec<HashMap<DeviceIoKey, u32>> = vec![HashMap::new()];
+            let mut expected_barriers: Vec<u32> = Vec::new();
+            let mut used_slots = 0usize;
+
+            for op in ops {
+                match op {
+                    DeviceIoPropOp::Coalesce { pid_idx, unit_idx, op_idx, seq } => {
+                        let key = DeviceIoKey {
+                            pid: pids[usize::from(pid_idx)],
+                            unit: units[usize::from(unit_idx)].to_string(),
+                            dialect: "razer".into(),
+                            op: op_kinds[usize::from(op_idx)],
+                        };
+                        let k_run = key.clone();
+                        let log = Arc::clone(&trace);
+                        let res = io.enqueue_keyed(
+                            Some(key.clone()),
+                            Box::new(move || {
+                                log.lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .push(TraceEvent::Keyed(k_run, seq));
+                            }),
+                        );
+                        if closed {
+                            proptest::prop_assert_eq!(res.unwrap_err(), "device I/O is shutting down");
+                        } else {
+                            let tail = expected_segments.last_mut().expect("at least one segment");
+                            match tail.entry(key) {
+                                std::collections::hash_map::Entry::Occupied(mut e) => {
+                                    // Overwriting a key in the current post-barrier segment MUST NEVER fail with "busy".
+                                    proptest::prop_assert!(res.is_ok(), "coalesce overwrite must succeed even at capacity");
+                                    e.insert(seq);
+                                }
+                                std::collections::hash_map::Entry::Vacant(e) => {
+                                    if used_slots < DEVICE_IO_CAPACITY {
+                                        proptest::prop_assert!(res.is_ok());
+                                        e.insert(seq);
+                                        used_slots += 1;
+                                    } else {
+                                        proptest::prop_assert_eq!(res.unwrap_err(), "device I/O is busy");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    DeviceIoPropOp::NonCoalesce { seq } => {
+                        let log = Arc::clone(&trace);
+                        let res = io.enqueue(Box::new(move || {
+                            log.lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(TraceEvent::Barrier(seq));
+                        }));
+                        if closed {
+                            proptest::prop_assert_eq!(res.unwrap_err(), "device I/O is shutting down");
+                        } else if used_slots < DEVICE_IO_CAPACITY {
+                            proptest::prop_assert!(res.is_ok());
+                            expected_barriers.push(seq);
+                            expected_segments.push(HashMap::new());
+                            used_slots += 1;
+                        } else {
+                            proptest::prop_assert_eq!(res.unwrap_err(), "device I/O is busy");
+                        }
+                    }
+                    DeviceIoPropOp::Close => {
+                        let h = io.close();
+                        if closed {
+                            proptest::prop_assert!(h.is_none());
+                        } else {
+                            proptest::prop_assert!(h.is_some());
+                            close_handle = h;
+                            closed = true;
+                        }
+                    }
+                }
+            }
+
+            // Release the gate job.
+            let _ = release_tx.send(());
+
+            if closed {
+                // Waiting jobs must have been dropped before handoff; zero queued jobs run.
+                let h = close_handle.expect("close handle present");
+                proptest::prop_assert!(
+                    neuron_host::worker::join_bounded(h, Duration::from_secs(2), "device-io-prop").is_some()
+                );
+                proptest::prop_assert!(trace.lock().unwrap().is_empty());
+            } else {
+                // Drain via a final barrier job, then close cleanly.
+                let (done_tx, done_rx) = mpsc::channel();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let tx = done_tx.clone();
+                    if io.enqueue(Box::new(move || { let _ = tx.send(()); })).is_ok() {
+                        break;
+                    }
+                    proptest::prop_assert!(Instant::now() < deadline, "queue did not drain");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                proptest::prop_assert!(done_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+                if let Some(h) = io.close() {
+                    proptest::prop_assert!(
+                        neuron_host::worker::join_bounded(h, Duration::from_secs(2), "device-io-prop").is_some()
+                    );
+                }
+
+                // Partition the observed execution trace by barriers and verify each segment's
+                // keyed ops ran strictly on their side of every barrier with exact latest seq.
+                let events = trace.lock().unwrap().clone();
+                let mut observed_segments: Vec<HashMap<DeviceIoKey, u32>> = vec![HashMap::new()];
+                let mut observed_barriers: Vec<u32> = Vec::new();
+                for ev in events {
+                    match ev {
+                        TraceEvent::Keyed(k, seq) => {
+                            let prev = observed_segments
+                                .last_mut()
+                                .expect("segment present")
+                                .insert(k, seq);
+                            proptest::prop_assert!(prev.is_none(), "duplicate key ran in same barrier segment");
+                        }
+                        TraceEvent::Barrier(seq) => {
+                            observed_barriers.push(seq);
+                            observed_segments.push(HashMap::new());
+                        }
+                    }
+                }
+                proptest::prop_assert_eq!(observed_barriers, expected_barriers);
+                proptest::prop_assert_eq!(observed_segments, expected_segments);
+            }
+        }
+    }
+
+    #[test]
+    fn device_io_keyed_coalescing_never_crosses_fifo_barrier() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let io = DeviceIo::new();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let trace: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+
+        io.enqueue(Box::new(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        }))
+        .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let bright_key = DeviceIoKey {
+            pid: 0x00a7,
+            unit: "u0".into(),
+            dialect: "razer".into(),
+            op: OpKind::Brightness,
+        };
+
+        // Pre-barrier brightness updates coalesce (20% -> 40%).
+        for label in ["bright-20", "bright-40"] {
+            let t = Arc::clone(&trace);
+            io.enqueue_keyed(Some(bright_key.clone()), Box::new(move || {
+                t.lock().unwrap().push(label);
+            }))
+            .unwrap();
+        }
+        // Unkeyed FIFO barrier (e.g. profile save).
+        {
+            let t = Arc::clone(&trace);
+            io.enqueue(Box::new(move || {
+                t.lock().unwrap().push("save-profile");
+            }))
+            .unwrap();
+        }
+        // Post-barrier brightness updates coalesce with EACH OTHER (80% -> 90%) without jumping
+        // ahead of `save-profile` or clobbering `bright-40`.
+        for label in ["bright-80", "bright-90"] {
+            let t = Arc::clone(&trace);
+            io.enqueue_keyed(Some(bright_key.clone()), Box::new(move || {
+                t.lock().unwrap().push(label);
+            }))
+            .unwrap();
+        }
+
+        let (done_tx, done_rx) = mpsc::channel();
+        io.enqueue(Box::new(move || { let _ = done_tx.send(()); })).unwrap();
+        let _ = release_tx.send(());
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        if let Some(h) = io.close() {
+            assert!(neuron_host::worker::join_bounded(h, Duration::from_secs(2), "barrier").is_some());
+        }
+
+        assert_eq!(
+            *trace.lock().unwrap(),
+            vec!["bright-40", "save-profile", "bright-90"]
+        );
+    }
+
+    #[test]
+    #[ignore = "latency microbenchmark; run with --ignored --nocapture"]
+    fn neurspresso_part2_latency_bench() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        // 1. DeviceIo keyed coalescing vs simulated 2ms HID writes (200 rapid slider events).
+        let io = DeviceIo::new();
+        let executed = Arc::new(AtomicUsize::new(0));
+        let last_val = Arc::new(AtomicUsize::new(0));
+        let key = DeviceIoKey {
+            pid: 0x00a7,
+            unit: "bench".into(),
+            dialect: "razer".into(),
+            op: OpKind::Brightness,
+        };
+        let t0 = Instant::now();
+        let mut accepted = 0usize;
+        let mut max_enq_us = 0u128;
+        for v in 1..=200usize {
+            let ex = Arc::clone(&executed);
+            let lv = Arc::clone(&last_val);
+            let e0 = Instant::now();
+            if io
+                .enqueue_keyed(
+                    Some(key.clone()),
+                    Box::new(move || {
+                        std::thread::sleep(Duration::from_millis(2));
+                        ex.fetch_add(1, Ordering::Relaxed);
+                        lv.store(v, Ordering::Release);
+                    }),
+                )
+                .is_ok()
+            {
+                accepted += 1;
+            }
+            max_enq_us = max_enq_us.max(e0.elapsed().as_micros());
+        }
+        let burst_us = t0.elapsed().as_micros();
+        let (done_tx, done_rx) = mpsc::channel();
+        io.enqueue(Box::new(move || { let _ = done_tx.send(()); })).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        if let Some(h) = io.close() {
+            let _ = neuron_host::worker::join_bounded(h, Duration::from_secs(2), "bench-io");
+        }
+        eprintln!(
+            "[bench] DeviceIo 200 slider writes: accepted={accepted}/200, ui_total={burst_us}us, ui_max={max_enq_us}us, hw_writes={}, final_val={}",
+            executed.load(Ordering::Relaxed),
+            last_val.load(Ordering::Acquire),
+        );
+        assert_eq!(accepted, 200);
+        assert_eq!(last_val.load(Ordering::Acquire), 200);
+    }
+
 }
