@@ -75,7 +75,13 @@ pub(super) fn queue_recovery(container: &str) {
         return;
     }
     let unit = container.to_owned();
-    match crate::runtime::queue_device_io(move || {
+    let key = crate::runtime::DeviceIoKey {
+        pid: PID,
+        unit: unit.clone(),
+        dialect: "razer".into(),
+        op: crate::runtime::OpKind::WakeRecovery,
+    };
+    match crate::runtime::queue_device_io_keyed(Some(key), move || {
         if now.elapsed() < WAKE_WINDOW {
             match recover(&unit) {
                 Ok(true) => crate::flight::trace("custody", "Basilisk Driver Mode verified", u64::from(PID)),

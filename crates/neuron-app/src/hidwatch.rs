@@ -1457,12 +1457,13 @@ impl Batch {
     const EMPTY: Batch = Batch { dpi: None, scroll: None, plate: None };
 }
 
-/// One device's batch plus its settle generation. Every push for THAT device bumps the generation; a
-/// flush acts only if it still holds the latest (a newer push extends the window). Per-pid, so device
-/// A's burst can't cancel device B's pending flush, and a burst is judged within ONE device's window.
+/// One device's batch plus its settle generation and active deadline. Every push for THAT device
+/// bumps the generation and pushes its deadline forward; a single persistent `Condvar`-driven
+/// scheduler wakes at the earliest deadline and pops due batches without spawning a thread per event.
 struct BatchState {
     batch: Batch,
     generation: u64,
+    deadline: Option<Instant>,
 }
 
 /// The per-pid pending batches, lazily created (a `HashMap` can't initialize a `const` static).
@@ -1471,11 +1472,19 @@ fn batches() -> &'static Mutex<HashMap<(u16, String), BatchState>> {
     B.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Settle workers currently in flight — incremented before each spawn, decremented when the worker
-/// exits (panic-safe, via drop guard). Zero is PROVABLE pipeline quiescence: every card a flush was
-/// going to emit has been emitted. Tests wait on this instead of sleeping a fixed span, because a
-/// loaded runner can starve a detached worker past any fixed sleep — the starved worker's card then
-/// lands in a LATER test's process-global confirm sink as a phantom.
+fn batch_cv() -> &'static std::sync::Condvar {
+    static CV: OnceLock<std::sync::Condvar> = OnceLock::new();
+    CV.get_or_init(std::sync::Condvar::new)
+}
+
+static BATCH_THREAD_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static BATCH_SCHEDULER_SPAWNS: AtomicUsize = AtomicUsize::new(0);
+
+/// Armed deadlines + in-flight `flush_batch` calls — incremented when a `(pid, unit)` transitions
+/// from idle to armed, transferred to a panic-safe drop guard when popped, and decremented once
+/// `flush_batch` finishes. Zero is PROVABLE pipeline quiescence: every card a flush was going to
+/// emit has been emitted.
 static PENDING_FLUSHES: AtomicUsize = AtomicUsize::new(0);
 
 /// Add a pushed report to `pid`'s batch and (re)arm its settle window. Same-kind repeats overwrite the
@@ -1502,59 +1511,105 @@ fn batch_push_at(pid: u16, ev: Push, now: Instant) {
 }
 
 fn batch_push_at_unit(pid: u16, unit: &str, ev: Push, now: Instant) {
-    let my_gen = {
-        let mut map = batches().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (pid, unit.to_owned());
-        let st = map
-            .entry(key)
-            .or_insert_with(|| BatchState { batch: Batch::EMPTY, generation: 0 });
-        match ev {
-            Push::Dpi(v) => {
-                let t = st.batch.dpi.map_or(now, |(t, _)| t);
-                st.batch.dpi = Some((t, v));
-            }
-            Push::Scroll(v) => {
-                let t = st.batch.scroll.map_or(now, |(t, _)| t);
-                st.batch.scroll = Some((t, v));
-            }
-            Push::Plate(id, label) => {
-                let t = st.batch.plate.as_ref().map_or(now, |(t, _, _)| *t);
-                st.batch.plate = Some((t, id, label));
-            }
+    batch_push_at_unit_with_settle(pid, unit, ev, now, BATCH_SETTLE, PLATE_SETTLE);
+}
+
+fn batch_push_at_unit_with_settle(
+    pid: u16,
+    unit: &str,
+    ev: Push,
+    now: Instant,
+    base_settle: Duration,
+    plate_settle: Duration,
+) {
+    let key = (pid, unit.to_owned());
+    let mut map = batches().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !BATCH_THREAD_STARTED.load(Ordering::Acquire) {
+        if crate::worker::spawn_detached("neuron-hidwatch-batch", batch_scheduler_loop) {
+            BATCH_THREAD_STARTED.store(true, Ordering::Release);
+            #[cfg(test)]
+            BATCH_SCHEDULER_SPAWNS.fetch_add(1, Ordering::SeqCst);
+        } else {
+            return;
         }
-        st.generation += 1;
-        let wait = if st.batch.plate.is_some() { PLATE_SETTLE } else { BATCH_SETTLE };
-        (st.generation, wait)
-    };
-    let (my_gen, wait) = my_gen;
-    PENDING_FLUSHES.fetch_add(1, Ordering::SeqCst);
-    let unit = unit.to_owned();
-    if !crate::worker::spawn_detached("neuron-hidwatch-batch", move || {
-        // decrement on EVERY exit path (bow-out, missing pid, panic) — a leaked count would wedge
-        // the tests' quiescence wait forever.
-        struct FlushDone;
-        impl Drop for FlushDone {
-            fn drop(&mut self) {
-                PENDING_FLUSHES.fetch_sub(1, Ordering::SeqCst);
-            }
+    }
+    let st = map.entry(key).or_insert_with(|| BatchState {
+        batch: Batch::EMPTY,
+        generation: 0,
+        deadline: None,
+    });
+    match ev {
+        Push::Dpi(v) => {
+            let t = st.batch.dpi.map_or(now, |(t, _)| t);
+            st.batch.dpi = Some((t, v));
         }
-        let _done = FlushDone;
-        thread::sleep(wait);
-        // Take + decide under the lock so a report landing in the gap can't be lost: if a newer
-        // push for THIS pid bumped its generation, a later flush owns the batch — this one bows out.
-        let batch = {
+        Push::Scroll(v) => {
+            let t = st.batch.scroll.map_or(now, |(t, _)| t);
+            st.batch.scroll = Some((t, v));
+        }
+        Push::Plate(id, label) => {
+            let t = st.batch.plate.as_ref().map_or(now, |(t, _, _)| *t);
+            st.batch.plate = Some((t, id, label));
+        }
+    }
+    st.generation = st.generation.wrapping_add(1);
+    let wait = if st.batch.plate.is_some() { plate_settle } else { base_settle };
+    let was_armed = st.deadline.is_some();
+    st.deadline = Some(Instant::now() + wait);
+    if !was_armed {
+        PENDING_FLUSHES.fetch_add(1, Ordering::SeqCst);
+    }
+    batch_cv().notify_one();
+}
+
+/// Single persistent deadline scheduler for all HID batch settles. Parks in `Condvar::wait` with
+/// zero polling overhead when idle, wakes at the earliest pending deadline, pops due batches
+/// under the `batches()` lock, and runs `flush_batch` outside the lock with panic recovery.
+fn batch_scheduler_loop() {
+    struct FlushDone;
+    impl Drop for FlushDone {
+        fn drop(&mut self) {
+            PENDING_FLUSHES.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let cv = batch_cv();
+    loop {
+        let mut due: Vec<(Instant, u16, String, Batch)> = Vec::new();
+        {
             let mut map = batches().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(st) = map.get_mut(&(pid, unit.clone())) else {
-                return;
-            };
-            if st.generation != my_gen {
-                return;
+            loop {
+                let earliest = map.values().filter_map(|st| st.deadline).min();
+                let Some(next_deadline) = earliest else {
+                    map = cv.wait(map).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    continue;
+                };
+                let now = Instant::now();
+                if next_deadline > now {
+                    let (guard, _) = cv
+                        .wait_timeout(map, next_deadline - now)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    map = guard;
+                    continue;
+                }
+                for ((pid, unit), st) in map.iter_mut() {
+                    if let Some(dl) = st.deadline {
+                        if dl <= now {
+                            st.deadline = None;
+                            let batch = std::mem::replace(&mut st.batch, Batch::EMPTY);
+                            due.push((dl, *pid, unit.clone(), batch));
+                        }
+                    }
+                }
+                break;
             }
-            std::mem::replace(&mut st.batch, Batch::EMPTY)
-        };
-        flush_batch(pid, &unit, batch);
-    }) {
-        PENDING_FLUSHES.fetch_sub(1, Ordering::SeqCst);
+        }
+        due.sort_by_key(|(dl, _, _, _)| *dl);
+        for (_, pid, unit, batch) in due {
+            let _done = FlushDone;
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                flush_batch(pid, &unit, batch);
+            }));
+        }
     }
 }
 
@@ -2866,4 +2921,87 @@ mod tests {
         assert!(rel_b.2.is_empty());
         assert_eq!(r.primary_for_unit(twin_b), None);
     }
+
+    #[derive(Clone, Debug)]
+    enum BatchPropStep {
+        PushDpi { unit_idx: u8, dpi: u32 },
+        PushScroll { unit_idx: u8, stage: u32 },
+        PushPlate { unit_idx: u8, plate_id: u8 },
+        PauseMs(u8),
+    }
+
+    fn batch_step_strategy() -> proptest::strategy::BoxedStrategy<BatchPropStep> {
+        use proptest::prelude::*;
+        prop_oneof![
+            4 => (0u8..3, 400u32..3200u32).prop_map(|(unit_idx, dpi)| BatchPropStep::PushDpi { unit_idx, dpi }),
+            3 => (0u8..3, 1u32..4u32).prop_map(|(unit_idx, stage)| BatchPropStep::PushScroll { unit_idx, stage }),
+            3 => (0u8..3, 0u8..4u8).prop_map(|(unit_idx, plate_id)| BatchPropStep::PushPlate { unit_idx, plate_id }),
+            2 => (1u8..6u8).prop_map(BatchPropStep::PauseMs),
+        ]
+        .boxed()
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(20))]
+        #[test]
+        fn hidwatch_deadline_scheduler_proptest(
+            steps in proptest::collection::vec(batch_step_strategy(), 1..25)
+        ) {
+            let _lock = BATCH_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let test_pid: u16 = 0xE777;
+            let units = ["prop-u0", "prop-u1", "prop-u2"];
+            let base_settle = Duration::from_millis(5);
+            let plate_settle = Duration::from_millis(14);
+            let mut touched: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
+            for step in steps {
+                match step {
+                    BatchPropStep::PushDpi { unit_idx, dpi } => {
+                        let u = units[usize::from(unit_idx)];
+                        touched.insert(u);
+                        batch_push_at_unit_with_settle(test_pid, u, Push::Dpi(dpi), Instant::now(), base_settle, plate_settle);
+                    }
+                    BatchPropStep::PushScroll { unit_idx, stage } => {
+                        let u = units[usize::from(unit_idx)];
+                        touched.insert(u);
+                        batch_push_at_unit_with_settle(test_pid, u, Push::Scroll(stage), Instant::now(), base_settle, plate_settle);
+                    }
+                    BatchPropStep::PushPlate { unit_idx, plate_id } => {
+                        let u = units[usize::from(unit_idx)];
+                        touched.insert(u);
+                        let label = format!("plate-{plate_id}");
+                        batch_push_at_unit_with_settle(test_pid, u, Push::Plate(plate_id, label), Instant::now(), base_settle, plate_settle);
+                    }
+                    BatchPropStep::PauseMs(ms) => {
+                        thread::sleep(Duration::from_millis(u64::from(ms)));
+                    }
+                }
+            }
+
+            // Bounded quiescence wait: PENDING_FLUSHES MUST drop to 0 without leaking.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while PENDING_FLUSHES.load(Ordering::SeqCst) > 0 {
+                proptest::prop_assert!(Instant::now() < deadline, "hidwatch scheduler wedged with PENDING_FLUSHES > 0");
+                thread::sleep(Duration::from_millis(2));
+            }
+            proptest::prop_assert_eq!(PENDING_FLUSHES.load(Ordering::SeqCst), 0);
+
+            // Single persistent scheduler thread across all pushes & cases.
+            proptest::prop_assert!(
+                BATCH_SCHEDULER_SPAWNS.load(Ordering::SeqCst) <= 1,
+                "expected at most 1 persistent hidwatch scheduler thread"
+            );
+
+            // Every touched (pid, unit) must be drained back to Batch::EMPTY with no pending deadline.
+            let map = batches().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for u in touched {
+                let st = map.get(&(test_pid, u.to_owned())).expect("touched key remains in map");
+                proptest::prop_assert!(st.deadline.is_none());
+                proptest::prop_assert!(st.batch.dpi.is_none());
+                proptest::prop_assert!(st.batch.scroll.is_none());
+                proptest::prop_assert!(st.batch.plate.is_none());
+            }
+        }
+    }
+
 }

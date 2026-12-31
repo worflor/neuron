@@ -323,7 +323,8 @@ pub(crate) fn dispatch_dpi_flash(
     unit: &str,
     dpi: u16,
     stages: &[u16],
-) -> Option<(neuron::lighting::Rgb, u32)> {
+    on_static_done: Option<Box<dyn FnOnce(bool, neuron::lighting::Rgb, u32) + Send>>,
+) -> Option<(neuron::lighting::Rgb, u32, crate::runtime::DpiFlashOutcome)> {
     if neuron::writes::writes_paused() {
         return None;
     }
@@ -342,12 +343,26 @@ pub(crate) fn dispatch_dpi_flash(
     let dur = Duration::from_millis(u64::from(ms));
     let all = crate::prefs::dpi_flash_scope() == "all";
     let host_handled = crate::host::flash_dpi_cue(pid, unit, (rgb.r, rgb.g, rgb.b), dur, all);
-    let local_handled = if all || (!host_handled && !crate::host::owns_surface(pid, unit)) {
-        crate::runtime::flash_dpi_cue_local(pid, unit, rgb, dur, all)
+    let local_cb: Option<Box<dyn FnOnce(bool) + Send>> = if host_handled {
+        None
     } else {
-        false
+        on_static_done.map(|cb| -> Box<dyn FnOnce(bool) + Send> {
+            Box::new(move |painted| cb(painted, rgb, ms))
+        })
     };
-    (host_handled || local_handled).then_some((rgb, ms))
+    let local_outcome = if all || (!host_handled && !crate::host::owns_surface(pid, unit)) {
+        crate::runtime::flash_dpi_cue_local_with_callback(pid, unit, rgb, dur, all, local_cb)
+    } else {
+        crate::runtime::DpiFlashOutcome::NoSurface
+    };
+    let outcome = if host_handled || local_outcome == crate::runtime::DpiFlashOutcome::AppliedNow {
+        crate::runtime::DpiFlashOutcome::AppliedNow
+    } else if local_outcome == crate::runtime::DpiFlashOutcome::QueuedAsync {
+        crate::runtime::DpiFlashOutcome::QueuedAsync
+    } else {
+        return None;
+    };
+    Some((rgb, ms, outcome))
 }
 
 fn dpi_flash_request(c: &Confirmation) -> Option<(u16, String, u16, Vec<u16>)> {
@@ -373,7 +388,7 @@ fn trigger_dpi_flash(c: &Confirmation) {
     let Some((pid, unit, dpi, stages)) = dpi_flash_request(c) else {
         return;
     };
-    let _ = dispatch_dpi_flash(pid, &unit, dpi, &stages);
+    let _ = dispatch_dpi_flash(pid, &unit, dpi, &stages, None);
 }
 
 /// Apply one [`Note`] to the live set: gate + audio + ingest a confirmation, post/coalesce a

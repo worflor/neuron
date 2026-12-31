@@ -29,10 +29,18 @@ enum Chip {
     Library(palettes::Palette),
 }
 
-fn chips() -> Vec<Chip> {
-    let mut out: Vec<Chip> = palettes::built_in().into_iter().enumerate().map(|(i, (n, s))| Chip::BuiltIn(i, n, s)).collect();
-    out.extend(palettes::list().into_iter().map(Chip::Library));
+fn chips_with_library(lib: Vec<palettes::Palette>) -> Vec<Chip> {
+    let mut out: Vec<Chip> = palettes::built_in()
+        .into_iter()
+        .enumerate()
+        .map(|(i, (n, s))| Chip::BuiltIn(i, n, s))
+        .collect();
+    out.extend(lib.into_iter().map(Chip::Library));
     out
+}
+
+fn chips() -> Vec<Chip> {
+    chips_with_library(palettes::list())
 }
 
 fn chip_at(i: i32) -> Option<Chip> {
@@ -59,7 +67,11 @@ fn shown_chip(app: &AppWindow, i: i32) -> Option<Chip> {
 
 /// Rebuild the shelf's model in place, so rows keep their identity and hover.
 pub(crate) fn refresh_palettes(app: &AppWindow) {
-    let rows: Vec<PaletteChip> = chips()
+    refresh_palettes_with(app, palettes::list());
+}
+
+fn refresh_palettes_with(app: &AppWindow, lib: Vec<palettes::Palette>) {
+    let rows: Vec<PaletteChip> = chips_with_library(lib)
         .into_iter()
         .map(|c| match c {
             Chip::BuiltIn(_, name, s) => PaletteChip {
@@ -279,12 +291,30 @@ pub(super) fn install(app: &AppWindow, sh: &SharedRt) {
                 s.light_layers.get(s.selected_layer).map(|l| l.spectrum.clone())
             };
             let Some(spectrum) = spectrum else { return };
-            match palettes::add(&current_name(&sh), &spectrum, Origin::Mine, None) {
-                Ok(Added::Saved { name, .. }) => status(&app, format!("kept '{name}' in your palettes")),
-                Ok(Added::AlreadyHave { name, .. }) => status(&app, format!("already in your palettes, as '{name}'")),
-                Err(e) => status(&app, e),
+            let name = current_name(&sh);
+            let w2 = w.clone();
+            if let Err(e) = crate::light_metadata::submit(
+                move || {
+                    let res = palettes::add(&name, &spectrum, Origin::Mine, None);
+                    (res, palettes::list())
+                },
+                move |res| {
+                    let Some(app) = w2.upgrade() else { return };
+                    let (res, lib) = res;
+                    match res {
+                        Ok(Added::Saved { name, .. }) => {
+                            status(&app, format!("kept '{name}' in your palettes"));
+                        }
+                        Ok(Added::AlreadyHave { name, .. }) => {
+                            status(&app, format!("already in your palettes, as '{name}'"));
+                        }
+                        Err(e) => status(&app, e),
+                    }
+                    refresh_palettes_with(&app, lib);
+                },
+            ) {
+                status(&app, format!("palette save not accepted: {e}"));
             }
-            refresh_palettes(&app);
         });
     }
     {
@@ -304,28 +334,89 @@ pub(super) fn install(app: &AppWindow, sh: &SharedRt) {
                     copy_share(&app, &chip_share(chip, None), how == "share");
                 }
                 (_, "note") => st.set_palette_noting(i),
-                (Chip::BuiltIn(_, name, spectrum), "copy") => match palettes::add(&format!("my {name}"), &spectrum, Origin::Mine, None) {
-                    Ok(Added::Saved { name, .. }) => status(&app, format!("saved '{name}': right-click it to rename")),
-                    Ok(Added::AlreadyHave { name, .. }) => status(&app, format!("already in your palettes, as '{name}'")),
-                    Err(e) => status(&app, e),
-                },
+                (Chip::BuiltIn(_, name, spectrum), "copy") => {
+                    let w2 = w.clone();
+                    if let Err(e) = crate::light_metadata::submit(
+                        move || {
+                            let res = palettes::add(&format!("my {name}"), &spectrum, Origin::Mine, None);
+                            (res, palettes::list())
+                        },
+                        move |res| {
+                            let Some(app) = w2.upgrade() else { return };
+                            let (res, lib) = res;
+                            match res {
+                                Ok(Added::Saved { name, .. }) => {
+                                    status(&app, format!("saved '{name}': right-click it to rename"));
+                                }
+                                Ok(Added::AlreadyHave { name, .. }) => {
+                                    status(&app, format!("already in your palettes, as '{name}'"));
+                                }
+                                Err(e) => status(&app, e),
+                            }
+                            refresh_palettes_with(&app, lib);
+                        },
+                    ) {
+                        status(&app, format!("palette copy not accepted: {e}"));
+                    }
+                    return;
+                }
                 (Chip::Library(_), "rename") => st.set_palette_renaming(i),
                 (Chip::Library(p), dir @ ("earlier" | "later" | "first")) => {
-                    let lib = palettes::list();
-                    let at = lib.iter().position(|q| q.name == p.name).unwrap_or(0);
-                    let to = match dir {
-                        "earlier" => at.saturating_sub(1),
-                        "later" => at + 1,
-                        _ => 0,
-                    };
-                    if let Err(e) = palettes::move_to(&p.name, to) {
-                        status(&app, e);
+                    let dir = dir.to_string();
+                    let name = p.name;
+                    let w2 = w.clone();
+                    if let Err(e) = crate::light_metadata::submit(
+                        move || {
+                            let lib = palettes::list();
+                            let at = lib.iter().position(|q| q.name == name).unwrap_or(0);
+                            let to = match dir.as_str() {
+                                "earlier" => at.saturating_sub(1),
+                                "later" => at + 1,
+                                _ => 0,
+                            };
+                            let res = palettes::move_to(&name, to);
+                            (res, palettes::list())
+                        },
+                        move |res| {
+                            let Some(app) = w2.upgrade() else { return };
+                            let (res, lib) = res;
+                            if let Err(e) = res {
+                                status(&app, e);
+                            }
+                            refresh_palettes_with(&app, lib);
+                        },
+                    ) {
+                        status(&app, format!("palette move not accepted: {e}"));
                     }
+                    return;
                 }
-                (Chip::Library(p), "delete") => match palettes::delete(&p.name) {
-                    Ok(gone) => status(&app, format!("deleted '{}'; layers that used it keep their copy", gone.name)),
-                    Err(e) => status(&app, e),
-                },
+                (Chip::Library(p), "delete") => {
+                    let name = p.name;
+                    let w2 = w.clone();
+                    if let Err(e) = crate::light_metadata::submit(
+                        move || {
+                            let res = palettes::delete(&name);
+                            (res, palettes::list())
+                        },
+                        move |res| {
+                            let Some(app) = w2.upgrade() else { return };
+                            let (res, lib) = res;
+                            match res {
+                                Ok(gone) => {
+                                    status(
+                                        &app,
+                                        format!("deleted '{}'; layers that used it keep their copy", gone.name),
+                                    );
+                                }
+                                Err(e) => status(&app, e),
+                            }
+                            refresh_palettes_with(&app, lib);
+                        },
+                    ) {
+                        status(&app, format!("palette delete not accepted: {e}"));
+                    }
+                    return;
+                }
                 _ => {}
             }
             refresh_palettes(&app);
@@ -362,15 +453,34 @@ pub(super) fn install(app: &AppWindow, sh: &SharedRt) {
         st.on_rename_palette(move |i, to| {
             let Some(app) = w.upgrade() else { return };
             app.global::<State>().set_palette_renaming(-1);
-            if let Some(Chip::Library(p)) = shown_chip(&app, i) {
-                if to.trim() != p.name {
-                    match palettes::rename(&p.name, &to) {
+            let Some(Chip::Library(p)) = shown_chip(&app, i) else {
+                refresh_palettes(&app);
+                return;
+            };
+            if to.trim() == p.name {
+                refresh_palettes(&app);
+                return;
+            }
+            let from = p.name;
+            let to = to.to_string();
+            let w2 = w.clone();
+            if let Err(e) = crate::light_metadata::submit(
+                move || {
+                    let res = palettes::rename(&from, &to);
+                    (res, palettes::list())
+                },
+                move |res| {
+                    let Some(app) = w2.upgrade() else { return };
+                    let (res, lib) = res;
+                    match res {
                         Ok(name) => status(&app, format!("renamed to '{name}'")),
                         Err(e) => status(&app, e),
                     }
-                }
+                    refresh_palettes_with(&app, lib);
+                },
+            ) {
+                status(&app, format!("palette rename not accepted: {e}"));
             }
-            refresh_palettes(&app);
         });
     }
     {

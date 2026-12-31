@@ -1237,6 +1237,7 @@ fn main() {
     glue::flush_lighting_save();
     light_render::shutdown();
     light_metadata::shutdown();
+    glue::shutdown_colour_journal();
     let device_io_finished = device_io.is_none_or(|worker| {
         neuron_host::worker::join_bounded(worker, Duration::from_secs(2), "device I/O").is_some()
     });

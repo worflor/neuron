@@ -1604,6 +1604,7 @@ fn the_palette_shelf_and_tile_rename_draw() {
     st.set_palette_noting(-1);
     // a palette action through the same callback the menu uses: move the imported one to the front
     st.invoke_palette_action(builtins as i32 + 1, "first".into());
+    pump(150);
     assert_eq!(neuron::palettes::list()[0].name, "kept");
 }
 

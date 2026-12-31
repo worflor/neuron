@@ -2324,6 +2324,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
             submit_status_io(
                 &w,
                 &sh,
+                Some(runtime::OpKind::Dpi),
                 move |t| runtime::apply_dpi_target(&t, v as u16),
                 |_app, _sh, _target, msg| msg,
             );
@@ -2338,6 +2339,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
             submit_status_io(
                 &w,
                 &sh,
+                Some(runtime::OpKind::Polling),
                 move |t| runtime::apply_polling_target(&t, v as u32),
                 move |app, sh, target, (msg, actual)| {
                     let st = app.global::<State>();
@@ -2358,6 +2360,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
             submit_status_io(
                 &w,
                 &sh,
+                Some(runtime::OpKind::Brightness),
                 move |t| runtime::apply_brightness_target(&t, v as u8),
                 |_app, _sh, _target, msg| msg,
             );
@@ -2418,8 +2421,10 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 s.rt.target()
             };
             let applied = target.clone();
+            let key = target.io_key(runtime::OpKind::ApplyFeel);
             let w2 = w.clone();
-            if let Err(e) = runtime::submit_device_io(
+            if let Err(e) = runtime::submit_device_io_keyed(
+                Some(key),
                 move || runtime::apply_feel_target(&target, req),
                 move |result| {
                     if let Some(app) = w2.upgrade() {
@@ -2589,6 +2594,9 @@ pub fn install(app: &AppWindow) -> SharedRt {
         });
     });
     bind(app, &shared, |app, sh| {
+        static EFFECT_GENS: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<(u16, String, String), u64>>,
+        > = std::sync::OnceLock::new();
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_apply_effect(move |idx| {
@@ -2612,52 +2620,116 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 .ok()
                 .and_then(|i| st.get_effects().row_data(i))
                 .map(|e| e.name.to_string());
-            let (target, name) = {
+            let (target, name, tokens) = {
                 let mut s = sh.borrow_mut();
                 s.rt.persist = persist;
                 let name = model_name
                     .or_else(|| s.rt.effects().get(idx as usize).map(|e| e.0.clone()));
-                (s.rt.target(), name)
+                let target = s.rt.target();
+                let tokens = if name.is_some() {
+                    s.rt.stop_animation(target.pid, &target.unit);
+                    s.rt.lighting_stop_tokens_for(&target.unit)
+                } else {
+                    Vec::new()
+                };
+                (target, name, tokens)
             };
             let Some(name) = name else {
                 st.set_status_line("no effect".into());
                 return;
             };
-            let applied = target.clone();
-            let selected = target.clone();
-            let (release, stopped) = std::sync::mpsc::channel::<Vec<_>>();
-            let w2 = w.clone();
-            match runtime::submit_device_io(
-                move || {
-                    let Ok(tokens) = stopped.recv() else {
-                        return ("effect canceled before lighting stopped".into(), false);
-                    };
-                    if let Err(e) = runtime::await_lighting_stop(&tokens) {
-                        return (e, false);
-                    }
-                    runtime::apply_effect_target(&target, &name, col)
-                },
-                move |result| {
-                    if let Some(app) = w2.upgrade() {
-                        let st = app.global::<State>();
-                        let (msg, ok) = result.unwrap_or_else(|e| (e.into(), false));
-                        // the accent marks what the device is ACTUALLY running — only on success.
-                        if ok && UI_SHARED.with(|s| s.borrow().as_ref()
-                            .is_some_and(|sh| applied.is_selected_in(&sh.borrow().rt)))
-                        {
-                            st.set_applied_effect(idx);
-                        }
-                        st.set_status_line(msg.into());
-                    }
-                },
-            ) {
-                Ok(()) => {
-                    // Stop only this board, and only once the queue has accepted the replacement.
-                    let mut s = sh.borrow_mut();
-                    s.rt.stop_animation(selected.pid, &selected.unit);
-                    let _ = release.send(s.rt.lighting_stop_tokens_for(&selected.unit));
+            let gen_key = (target.pid, target.unit.clone(), target.dialect.clone());
+            let gen = {
+                let mut map = EFFECT_GENS
+                    .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if map.len() >= 64 && !map.contains_key(&gen_key) {
+                    map.clear();
                 }
-                Err(e) => st.set_status_line(e.into()),
+                let next = map.get(&gen_key).copied().unwrap_or(0).wrapping_add(1);
+                map.insert(gen_key.clone(), next);
+                next
+            };
+            let is_latest = |k: &(u16, String, String), g: u64| -> bool {
+                EFFECT_GENS
+                    .get()
+                    .is_some_and(|m| {
+                        m.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get(k)
+                            .copied()
+                            == Some(g)
+                    })
+            };
+            let submit_effect = move |target: runtime::DeviceTarget,
+                                      name: String,
+                                      w_done: slint::Weak<AppWindow>,
+                                      gen_key: (u16, String, String),
+                                      gen: u64|
+                  -> Result<(), String> {
+                let applied = target.clone();
+                let io_key = target.io_key(runtime::OpKind::ApplyEffect);
+                runtime::submit_device_io_keyed(
+                    Some(io_key),
+                    move || runtime::apply_effect_target(&target, &name, col),
+                    move |result| {
+                        if !is_latest(&gen_key, gen) {
+                            return;
+                        }
+                        if let Some(app) = w_done.upgrade() {
+                            let st = app.global::<State>();
+                            let (msg, ok) = result.unwrap_or_else(|e| (e.into(), false));
+                            // the accent marks what the device is ACTUALLY running — only on success.
+                            if ok
+                                && UI_SHARED.with(|s| {
+                                    s.borrow()
+                                        .as_ref()
+                                        .is_some_and(|sh| applied.is_selected_in(&sh.borrow().rt))
+                                })
+                            {
+                                st.set_applied_effect(idx);
+                            }
+                            st.set_status_line(msg.into());
+                        }
+                    },
+                )
+            };
+            // Fast path: no active retiring animation thread — submit directly without stalling or spawning.
+            if tokens.iter().all(|done| done.load(std::sync::atomic::Ordering::Acquire)) {
+                if let Err(e) = submit_effect(target, name, w.clone(), gen_key, gen) {
+                    st.set_status_line(e.into());
+                }
+                return;
+            }
+            // Slow path: wait for the retiring lighting thread OFF `neuron-device-io` so unrelated
+            // DPI/polling/fan/backup jobs are never stalled behind a 3s animation stop wait.
+            let w_wait = w.clone();
+            if !crate::worker::spawn_detached("neuron-effect-wait", move || {
+                if let Err(e) = runtime::await_lighting_stop(&tokens) {
+                    if is_latest(&gen_key, gen) {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(app) = w_wait.upgrade() {
+                                app.global::<State>().set_status_line(e.into());
+                            }
+                        });
+                    }
+                    return;
+                }
+                if !is_latest(&gen_key, gen) {
+                    return;
+                }
+                if let Err(e) = submit_effect(target, name, w_wait.clone(), gen_key.clone(), gen) {
+                    if is_latest(&gen_key, gen) {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(app) = w_wait.upgrade() {
+                                app.global::<State>().set_status_line(e.into());
+                            }
+                        });
+                    }
+                }
+            }) {
+                st.set_status_line("couldn't start lighting handoff worker".into());
             }
         });
     });
@@ -2674,8 +2746,10 @@ pub fn install(app: &AppWindow) -> SharedRt {
             let gen = FAN_RPM_GEN
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
                 .wrapping_add(1);
+            let key = target.io_key(runtime::OpKind::Fan);
             let w2 = w.clone();
-            if let Err(e) = runtime::submit_device_io(
+            if let Err(e) = runtime::submit_device_io_keyed(
+                Some(key),
                 move || runtime::apply_fan_rpm_target(&target, target_rpm),
                 move |res| {
                     if FAN_RPM_GEN.load(std::sync::atomic::Ordering::Acquire) != gen {
@@ -2706,8 +2780,10 @@ pub fn install(app: &AppWindow) -> SharedRt {
             let Some(app) = w.upgrade() else { return };
             let st = app.global::<State>();
             let target = sh.borrow().rt.target();
+            let key = target.io_key(runtime::OpKind::Fan);
             let w2 = w.clone();
-            if let Err(e) = runtime::submit_device_io(
+            if let Err(e) = runtime::submit_device_io_keyed(
+                Some(key),
                 move || runtime::apply_fan_off_target(&target),
                 move |res| {
                     if let Some(app) = w2.upgrade() {
@@ -4284,17 +4360,32 @@ pub fn install(app: &AppWindow) -> SharedRt {
     });
     // A DEVICE BADGE edit: set (or return to automatic) a device's emblem and name; every surface
     // that names the device redraws.
-    bind(app, &shared, |app, sh| {
+    bind(app, &shared, |app, _sh| {
         let w = app.as_weak();
-        let sh = sh.clone();
         app.global::<State>().on_badge_set(move |pid, emblem, name| {
             let Some(app) = w.upgrade() else { return };
             let Ok(raw) = u16::from_str_radix(pid.as_str(), 16) else { return };
             let emblem = neuron::badge::Emblem::parse(emblem.as_str());
-            let name = Some(name.as_str()).filter(|n| !n.trim().is_empty());
-            match neuron::badge::set(neuron::registry::CanonicalPid::of(raw), emblem, name) {
-                Ok(()) => refresh_badges(&app, &sh),
-                Err(e) => app.global::<State>().set_status_line(format!("couldn't save the device badge: {e}").into()),
+            let name = (!name.trim().is_empty()).then(|| name.to_string());
+            let w2 = w.clone();
+            if let Err(e) = crate::light_metadata::submit(
+                move || neuron::badge::set(neuron::registry::CanonicalPid::of(raw), emblem, name.as_deref()),
+                move |res| {
+                    let Some(app) = w2.upgrade() else { return };
+                    match res {
+                        Ok(()) => {
+                            if let Some(sh) = UI_SHARED.with(|s| s.borrow().clone()) {
+                                refresh_badges(&app, &sh);
+                            }
+                        }
+                        Err(e) => app
+                            .global::<State>()
+                            .set_status_line(format!("couldn't save the device badge: {e}").into()),
+                    }
+                },
+            ) {
+                app.global::<State>()
+                    .set_status_line(format!("couldn't save the device badge: {e}").into());
             }
         });
     });
@@ -5135,49 +5226,77 @@ pub fn install(app: &AppWindow) -> SharedRt {
     });
 
     // ── Import wizard ────────────────────────────────────────────────────
-    bind(app, &shared, |app, sh| {
+    bind(app, &shared, |app, _sh| {
+        static IMPORT_PARSE_GEN: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
         let w = app.as_weak();
-        let sh = sh.clone();
         app.global::<State>().on_parse_import(move |path| {
-            if let Some(app) = w.upgrade() {
-                let res = migrate::parse(path.as_str());
-                let map = |l: &migrate::PreviewLine| ImportLine {
-                    label: l.label.clone().into(),
-                    detail: l.detail.clone().into(),
-                    ok: l.ok,
-                    category: l.category.into(),
-                };
-                let all: Vec<ImportLine> = res.lines.iter().map(map).collect();
-                let perf: Vec<ImportLine> = res
-                    .lines
-                    .iter()
-                    .filter(|l| l.category == "perf" || l.category == "lighting")
-                    .map(map)
-                    .collect();
-                let binds: Vec<ImportLine> = res
-                    .lines
-                    .iter()
-                    .filter(|l| l.category == "binding")
-                    .map(map)
-                    .collect();
-                let notes: Vec<ImportLine> = res
-                    .lines
-                    .iter()
-                    .filter(|l| l.category == "note")
-                    .map(map)
-                    .collect();
-                let st = app.global::<State>();
-                st.set_import_preview(ModelRc::new(VecModel::from(all)));
-                st.set_import_perf(ModelRc::new(VecModel::from(perf)));
-                st.set_import_bindings(ModelRc::new(VecModel::from(binds)));
-                st.set_import_notes(ModelRc::new(VecModel::from(notes)));
-                st.set_import_status(res.status.into());
-                st.set_import_ready(res.ready);
-                // an ATTEMPT just ran: it failed iff it produced nothing to apply. This (not "a path is
-                // present") is what earns the danger hint — the untried hint stays neutral.
-                st.set_import_parse_failed(!res.ready);
-                sh.borrow_mut().pending_import = res.imported;
-            }
+            let Some(app) = w.upgrade() else { return };
+            let gen = IMPORT_PARSE_GEN
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                .wrapping_add(1);
+            let st = app.global::<State>();
+            st.set_import_ready(false);
+            st.set_import_parse_failed(false);
+            st.set_import_status("parsing export\u{2026}".into());
+            let path_str = path.to_string();
+            let back = w.clone();
+            crate::worker::spawn_notify(
+                "neuron-import-parse",
+                move || migrate::parse(&path_str),
+                move |maybe| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if IMPORT_PARSE_GEN.load(std::sync::atomic::Ordering::Acquire) != gen {
+                            return;
+                        }
+                        let Some(app) = back.upgrade() else { return };
+                        let st = app.global::<State>();
+                        let Some(res) = maybe else {
+                            st.set_import_status("import parser failed to start".into());
+                            st.set_import_ready(false);
+                            st.set_import_parse_failed(true);
+                            return;
+                        };
+                        let map = |l: &migrate::PreviewLine| ImportLine {
+                            label: l.label.clone().into(),
+                            detail: l.detail.clone().into(),
+                            ok: l.ok,
+                            category: l.category.into(),
+                        };
+                        let all: Vec<ImportLine> = res.lines.iter().map(map).collect();
+                        let perf: Vec<ImportLine> = res
+                            .lines
+                            .iter()
+                            .filter(|l| l.category == "perf" || l.category == "lighting")
+                            .map(map)
+                            .collect();
+                        let binds: Vec<ImportLine> = res
+                            .lines
+                            .iter()
+                            .filter(|l| l.category == "binding")
+                            .map(map)
+                            .collect();
+                        let notes: Vec<ImportLine> = res
+                            .lines
+                            .iter()
+                            .filter(|l| l.category == "note")
+                            .map(map)
+                            .collect();
+                        st.set_import_preview(ModelRc::new(VecModel::from(all)));
+                        st.set_import_perf(ModelRc::new(VecModel::from(perf)));
+                        st.set_import_bindings(ModelRc::new(VecModel::from(binds)));
+                        st.set_import_notes(ModelRc::new(VecModel::from(notes)));
+                        st.set_import_status(res.status.into());
+                        st.set_import_ready(res.ready);
+                        // an ATTEMPT just ran: it failed iff it produced nothing to apply. This (not "a path is
+                        // present") is what earns the danger hint — the untried hint stays neutral.
+                        st.set_import_parse_failed(!res.ready);
+                        if let Some(sh) = UI_SHARED.with(|s| s.borrow().clone()) {
+                            sh.borrow_mut().pending_import = res.imported;
+                        }
+                    });
+                },
+            );
         });
     });
     bind(app, &shared, |app, _sh| {
@@ -5206,53 +5325,83 @@ pub fn install(app: &AppWindow) -> SharedRt {
         });
     });
     bind(app, &shared, |app, sh| {
+        static IMPORT_APPLYING: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
         let w = app.as_weak();
         let sh = sh.clone();
         app.global::<State>().on_apply_import(move || {
-            if let Some(app) = w.upgrade() {
-                let res = {
-                    let s = sh.borrow();
-                    match &s.pending_import {
-                        Some(imp) => migrate::apply(imp),
-                        None => Err("nothing parsed".to_string()),
-                    }
-                };
-                let st = app.global::<State>();
-                match res {
-                    Ok(msg) => {
-                        {
-                            let mut s = sh.borrow_mut();
-                            s.rt.reload_profiles(); // apply wrote profiles/*.toml straight to disk
-                            s.pending_import = None; // the one-time flow is consumed
-                        }
-                        refresh_profiles(&app, &sh);
-                        refresh_rules(&app, &sh);
-                        crate::dispatch::request_reload(); // imported sidecar binds go live now
-                        st.set_import_ready(false);
-                        st.set_import_preview(ModelRc::new(VecModel::<ImportLine>::default()));
-                        st.set_import_perf(ModelRc::new(VecModel::<ImportLine>::default()));
-                        st.set_import_bindings(ModelRc::new(VecModel::<ImportLine>::default()));
-                        st.set_import_notes(ModelRc::new(VecModel::<ImportLine>::default()));
-                        st.set_import_path("".into());
-                        st.set_import_status(
-                            "Pick a Synapse export (.synapse3 / .ChromaEffects).".into(),
-                        );
-                        st.set_status_line(
-                            format!("{msg} · press apply on the profile to make it live").into(),
-                        );
-                        st.set_import_open(false);
-                        // land the user ON the imported profile, where the next press is obvious
-                        // — profiles are a SHEET now (a global affordance), so open it.
-                        st.set_profile_sheet_open(true);
-                    }
-                    Err(msg) => {
-                        // failure keeps the wizard open and armed so the user can see + retry;
-                        // the error lives on the wizard's OWN line, not just the global strip.
-                        st.set_import_status(msg.clone().into());
-                        st.set_status_line(msg.into());
-                    }
-                }
+            let Some(app) = w.upgrade() else { return };
+            let st = app.global::<State>();
+            let Some(imp) = sh.borrow().pending_import.clone() else {
+                let msg = "nothing parsed";
+                st.set_import_status(msg.into());
+                st.set_status_line(msg.into());
+                return;
+            };
+            if IMPORT_APPLYING
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_err()
+            {
+                return;
             }
+            st.set_import_status("importing profile\u{2026}".into());
+            let back = w.clone();
+            crate::worker::spawn_notify(
+                "neuron-import-apply",
+                move || migrate::apply(&imp),
+                move |maybe| {
+                    // Release before event-loop dispatch so closing the window can never leak `true`.
+                    IMPORT_APPLYING.store(false, std::sync::atomic::Ordering::Release);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(app) = back.upgrade() else { return };
+                        let st = app.global::<State>();
+                        let res = maybe.unwrap_or_else(|| {
+                            Err("import apply worker failed to start".to_string())
+                        });
+                        match res {
+                            Ok(msg) => {
+                                if let Some(sh) = UI_SHARED.with(|s| s.borrow().clone()) {
+                                    {
+                                        let mut s = sh.borrow_mut();
+                                        s.rt.reload_profiles(); // apply wrote profiles/*.toml straight to disk
+                                        s.pending_import = None; // the one-time flow is consumed
+                                    }
+                                    refresh_profiles(&app, &sh);
+                                    refresh_rules(&app, &sh);
+                                }
+                                crate::dispatch::request_reload(); // imported sidecar binds go live now
+                                st.set_import_ready(false);
+                                st.set_import_preview(ModelRc::new(VecModel::<ImportLine>::default()));
+                                st.set_import_perf(ModelRc::new(VecModel::<ImportLine>::default()));
+                                st.set_import_bindings(ModelRc::new(VecModel::<ImportLine>::default()));
+                                st.set_import_notes(ModelRc::new(VecModel::<ImportLine>::default()));
+                                st.set_import_path("".into());
+                                st.set_import_status(
+                                    "Pick a Synapse export (.synapse3 / .ChromaEffects).".into(),
+                                );
+                                st.set_status_line(
+                                    format!("{msg} · press apply on the profile to make it live").into(),
+                                );
+                                st.set_import_open(false);
+                                // land the user ON the imported profile, where the next press is obvious
+                                // — profiles are a SHEET now (a global affordance), so open it.
+                                st.set_profile_sheet_open(true);
+                            }
+                            Err(msg) => {
+                                // failure keeps the wizard open and armed so the user can see + retry;
+                                // the error lives on the wizard's OWN line, not just the global strip.
+                                st.set_import_status(msg.clone().into());
+                                st.set_status_line(msg.into());
+                            }
+                        }
+                    });
+                },
+            );
         });
     });
 
@@ -5728,19 +5877,34 @@ pub fn install(app: &AppWindow) -> SharedRt {
             if id.is_empty() {
                 return;
             }
-            if let Some(app) = w.upgrade() {
-                let st = app.global::<State>();
-                match neuron::macros::macro_host::delete_macro(&id) {
-                    Ok(()) => {
-                        refresh_macro_catalog(&app);
-                        refresh_beacon_macros(&app);
-                        st.set_macro_status(format!("deleted macro {id}").into());
-                    }
-                    Err(e) => {
-                        st.set_macro_status(format!("delete failed: {e}").into());
-                    }
-                }
-            }
+            let Some(app) = w.upgrade() else { return };
+            app.global::<State>()
+                .set_macro_status(format!("deleting macro {id}\u{2026}").into());
+            let back = w.clone();
+            let id_done = id.clone();
+            crate::worker::spawn_notify(
+                "neuron-glue-macrodel",
+                move || neuron::macros::macro_host::delete_macro(&id),
+                move |maybe| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(app) = back.upgrade() else { return };
+                        let st = app.global::<State>();
+                        match maybe {
+                            Some(Ok(())) => {
+                                refresh_macro_catalog(&app);
+                                refresh_beacon_macros(&app);
+                                st.set_macro_status(format!("deleted macro {id_done}").into());
+                            }
+                            Some(Err(e)) => {
+                                st.set_macro_status(format!("delete failed: {e}").into());
+                            }
+                            None => {
+                                st.set_macro_status("delete failed: worker failed to start".into());
+                            }
+                        }
+                    });
+                },
+            );
         });
     });
     // RELOAD from disk — the "no janky live-update; press reload" path. Re-scans macros/scripts/,
@@ -5808,19 +5972,34 @@ pub fn install(app: &AppWindow) -> SharedRt {
             if id.is_empty() {
                 return;
             }
-            if let Some(app) = w.upgrade() {
-                let st = app.global::<State>();
-                match neuron::macros::macro_host::delete_macro(&id) {
-                    Ok(()) => {
-                        refresh_beacon_macros(&app);
-                        refresh_macro_catalog(&app);
-                        st.set_status_line(format!("deleted macro {id}").into());
-                    }
-                    Err(e) => {
-                        st.set_status_line(format!("delete failed: {e}").into());
-                    }
-                }
-            }
+            let Some(app) = w.upgrade() else { return };
+            app.global::<State>()
+                .set_status_line(format!("deleting macro {id}\u{2026}").into());
+            let back = w.clone();
+            let id_done = id.clone();
+            crate::worker::spawn_notify(
+                "neuron-glue-macrodel",
+                move || neuron::macros::macro_host::delete_macro(&id),
+                move |maybe| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(app) = back.upgrade() else { return };
+                        let st = app.global::<State>();
+                        match maybe {
+                            Some(Ok(())) => {
+                                refresh_beacon_macros(&app);
+                                refresh_macro_catalog(&app);
+                                st.set_status_line(format!("deleted macro {id_done}").into());
+                            }
+                            Some(Err(e)) => {
+                                st.set_status_line(format!("delete failed: {e}").into());
+                            }
+                            None => {
+                                st.set_status_line("delete failed: worker failed to start".into());
+                            }
+                        }
+                    });
+                },
+            );
         });
     });
     // TEST: run the editor source ONCE against the live context without saving or registering it.
@@ -5991,13 +6170,13 @@ pub fn install(app: &AppWindow) -> SharedRt {
         crate::worker::service_sender(&STANCE_SVC, "neuron-stance", |rx| {
             crate::worker::drain(rx, "neuron-stance", |cmd| match cmd {
                 StanceCmd::WritesPaused { gen, paused, stopped_anim, back } => {
-                    let _guard = InFlightGuard(&PAUSED_IN_FLIGHT);
+                    let guard = InFlightGuard(&PAUSED_IN_FLIGHT);
                     let transition_error =
                         crate::buttonfw::set_stance(neuron::action::input_armed(), paused).err();
                     let armed = neuron::action::input_armed();
                     let actual_paused = neuron::writes::writes_paused();
                     neuron::macros::macro_host().set_armed(armed);
-                    drop(_guard);
+                    drop(guard);
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(app) = back.upgrade() {
                             let st = app.global::<State>();
@@ -6029,7 +6208,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     });
                 }
                 StanceCmd::InputArmed { gen, armed: want_armed, back } => {
-                    let _guard = InFlightGuard(&ARMED_IN_FLIGHT);
+                    let guard = InFlightGuard(&ARMED_IN_FLIGHT);
                     let restore_error =
                         crate::buttonfw::set_stance(want_armed, neuron::writes::writes_paused()).err();
                     let armed = neuron::action::input_armed();
@@ -6039,7 +6218,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                             let _ = neuron::macros::macro_host().ensure_warm();
                         });
                     }
-                    drop(_guard);
+                    drop(guard);
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(app) = back.upgrade() {
                             let st = app.global::<State>();
@@ -8266,6 +8445,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
                     submit_perf_io(
                         &w,
                         &sh,
+                        Some(runtime::OpKind::DpiStages),
                         move |t| runtime::apply_dpi_stages_target(&t, &stages, active),
                         |_app, _sh, _t, msg| msg,
                     );
@@ -8288,6 +8468,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
             submit_perf_io(
                 &w,
                 &sh,
+                Some(runtime::OpKind::ScrollStage),
                 move |t| runtime::apply_scroll_stage_target(&t, stage),
                 |app, _sh, _t, (got, msg)| {
                     if let Some(s) = got {
@@ -8320,6 +8501,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
                 submit_perf_io(
                     &w,
                     &sh,
+                    Some(runtime::OpKind::ScrollStages),
                     move |t| runtime::apply_scroll_stages_target(&t, &modes),
                     |_app, _sh, _t, msg| msg,
                 );
@@ -8341,6 +8523,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
             submit_perf_io(
                 &w,
                 &sh,
+                Some(runtime::OpKind::Idle),
                 move |t| runtime::apply_idle_target(&t, secs as u32),
                 |app, sh, target, (msg, readout)| {
                     if target.is_selected_in(&sh.borrow().rt) {
@@ -8367,6 +8550,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
             submit_perf_io(
                 &w,
                 &sh,
+                Some(runtime::OpKind::Lod),
                 move |t| runtime::apply_lod_target(&t, lvl.max(0) as u8),
                 |app, sh, target, (msg, readout)| {
                     if target.is_selected_in(&sh.borrow().rt) {
@@ -8384,6 +8568,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
             submit_perf_io(
                 &w,
                 &sh,
+                Some(runtime::OpKind::Lod),
                 move |t| runtime::apply_lod_async_target(&t, lift.max(0) as u8, land.max(0) as u8),
                 |app, sh, target, (msg, readout)| {
                     if target.is_selected_in(&sh.borrow().rt) {
@@ -8402,6 +8587,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
                 submit_perf_io(
                     &w,
                     &sh,
+                    Some(runtime::OpKind::IngamePolling),
                     move |t| {
                         let msg = runtime::apply_ingame_polling_target(&t, hz as u32);
                         let known = neuron::writes::verified_in_game_polling(t.pid).unwrap_or(0);
@@ -8429,6 +8615,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
             submit_perf_io(
                 &w,
                 &sh,
+                Some(runtime::OpKind::SnapTap),
                 move |t| runtime::apply_snap_tap_target(&t, enable),
                 move |app, sh, t, (verified, msg)| {
                     if SNAP_TAP_GEN.load(std::sync::atomic::Ordering::Acquire) == gen
@@ -8487,6 +8674,7 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
             submit_perf_io(
                 &w,
                 &sh,
+                None,
                 move |t| runtime::toggle_game_mode_target(&t),
                 |app, sh, target, (now, msg)| {
                     if target.is_selected_in(&sh.borrow().rt) {
@@ -8683,17 +8871,40 @@ fn install_perf_callbacks(app: &AppWindow, shared: &SharedRt) {
                         .map(|v| v.clamp(100, 30_000) as u16)
                         .collect();
                 }
+                let w_cb = w.clone();
+                let on_static_done: Box<dyn FnOnce(bool, neuron::lighting::Rgb, u32) + Send> =
+                    Box::new(move |painted, rgb, ms| {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(app) = w_cb.upgrade() {
+                                let msg = if painted {
+                                    format!(
+                                        "DPI flash → #{:02x}{:02x}{:02x} ({ms} ms)",
+                                        rgb.r, rgb.g, rgb.b
+                                    )
+                                } else {
+                                    "DPI flash: no active lit surface".to_string()
+                                };
+                                app.global::<State>().set_status_line(msg.into());
+                            }
+                        });
+                    });
                 let msg = match crate::notifs::dispatch_dpi_flash(
                     target.pid,
                     &target.unit,
                     dpi,
                     &stages,
+                    Some(on_static_done),
                 ) {
-                    Some((rgb, ms)) => format!(
+                    Some((rgb, ms, runtime::DpiFlashOutcome::AppliedNow)) => format!(
                         "DPI flash → #{:02x}{:02x}{:02x} ({ms} ms)",
                         rgb.r, rgb.g, rgb.b
                     ),
-                    None => "DPI flash: no active lit surface".to_string(),
+                    Some((_, _, runtime::DpiFlashOutcome::QueuedAsync)) => {
+                        "DPI flash queued…".to_string()
+                    }
+                    Some((_, _, runtime::DpiFlashOutcome::NoSurface)) | None => {
+                        "DPI flash: no active lit surface".to_string()
+                    }
                 };
                 st.set_status_line(msg.into());
             }
@@ -8712,10 +8923,11 @@ fn snapshot_write_target(app: &AppWindow, sh: &SharedRt) -> runtime::DeviceTarge
 fn submit_perf_io<T: Send + 'static>(
     w: &slint::Weak<AppWindow>,
     sh: &SharedRt,
+    op: Option<runtime::OpKind>,
     work: impl FnOnce(runtime::DeviceTarget) -> T + Send + 'static,
     on_done: impl FnOnce(&AppWindow, &SharedRt, &runtime::DeviceTarget, T) -> String + Send + 'static,
 ) {
-    submit_target_io(w, sh, true, work, on_done);
+    submit_target_io(w, sh, true, op, work, on_done);
 }
 
 /// Small helper: register a callback against the app + shared runtime.
@@ -8727,16 +8939,18 @@ fn bind(app: &AppWindow, shared: &SharedRt, f: impl FnOnce(&AppWindow, &SharedRt
 fn submit_status_io<T: Send + 'static>(
     w: &slint::Weak<AppWindow>,
     sh: &SharedRt,
+    op: Option<runtime::OpKind>,
     work: impl FnOnce(runtime::DeviceTarget) -> T + Send + 'static,
     on_done: impl FnOnce(&AppWindow, &SharedRt, &runtime::DeviceTarget, T) -> String + Send + 'static,
 ) {
-    submit_target_io(w, sh, false, work, on_done);
+    submit_target_io(w, sh, false, op, work, on_done);
 }
 
 fn submit_target_io<T: Send + 'static>(
     w: &slint::Weak<AppWindow>,
     sh: &SharedRt,
     perf_status: bool,
+    op: Option<runtime::OpKind>,
     work: impl FnOnce(runtime::DeviceTarget) -> T + Send + 'static,
     on_done: impl FnOnce(&AppWindow, &SharedRt, &runtime::DeviceTarget, T) -> String + Send + 'static,
 ) {
@@ -8754,8 +8968,10 @@ fn submit_target_io<T: Send + 'static>(
     }
     let target = snapshot_write_target(&app, sh);
     let applied = target.clone();
+    let key = op.map(|kind| target.io_key(kind));
     let w2 = w.clone();
-    if let Err(e) = runtime::submit_device_io(
+    if let Err(e) = runtime::submit_device_io_keyed(
+        key,
         move || work(target),
         move |result| {
             let Some(app) = w2.upgrade() else { return };
@@ -11334,6 +11550,10 @@ pub fn reset_lighting_cache() { LIGHT_DESIRED.with(|p| p.borrow_mut().clear()); 
 
 /// Cancel the UI debounce and enqueue each pending device snapshot for durable serial persistence.
 /// Shutdown joins the metadata service after this UI-thread snapshot has been flushed.
+pub fn shutdown_colour_journal() {
+    colorsense::shutdown();
+}
+
 pub fn flush_lighting_save() {
     LIGHT_SAVE_TIMER.with(slint::Timer::stop);
     let pending = LIGHT_PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
