@@ -1379,7 +1379,12 @@ pub fn save_rules_in(store: &BindStore, rules: &[Rule]) -> Result<(), String> {
         rules: rules.to_vec(),
     };
     let body = toml::to_string_pretty(&doc).map_err(|e| e.to_string())?;
-    crate::salvage::atomic_write(&store.path(), body.as_bytes()).map_err(|e| e.to_string())
+    match store {
+        BindStore::Profile(name) => crate::profile::Profile::write_rules(name, body.as_bytes(), true),
+        BindStore::Every => {
+            crate::salvage::atomic_write(&store.path(), body.as_bytes()).map_err(|e| e.to_string())
+        }
+    }
 }
 
 /// Load the every-profile rules (`gui.rules.toml`) for reading.

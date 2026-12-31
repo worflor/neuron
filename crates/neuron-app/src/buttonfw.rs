@@ -309,7 +309,9 @@ fn sync() {
         }
         if live && !neuron::action::input_armed() { break; }
     }
-    if whole_stock_verified && !SHUTTING_DOWN.load(Ordering::SeqCst) {
+    let can_clear_hold =
+        !capturing && !neuron::writes::writes_paused() && (!groups.is_empty() || arm_hold().is_none());
+    if whole_stock_verified && can_clear_hold && !SHUTTING_DOWN.load(Ordering::SeqCst) {
         neuron::buttons::clear_private_pool_quarantine();
         // Every device verified stock: a stance that was waiting on custody arms now.
         if arm_hold().is_some() && !neuron::action::input_armed() && arm_if_running() {

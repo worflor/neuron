@@ -14201,7 +14201,9 @@ fn refresh_host_paint_devices_with(app: &AppWindow, status: &crate::host::Status
             })
             .collect()
     };
-    st.set_host_paint_devices(ModelRc::new(VecModel::from(out)));
+    update_value_model(st.get_host_paint_devices(), out, |m| {
+        st.set_host_paint_devices(m);
+    });
 }
 
 pub fn refresh_host_status(app: &AppWindow) {
@@ -14371,7 +14373,9 @@ fn refresh_host_status_from(app: &AppWindow, s: &crate::host::Status) {
         })
     };
     st.set_host_chroma_status(chroma_status.into());
-    st.set_host_chroma_streams(ModelRc::new(VecModel::from(chroma_streams)));
+    update_value_model(st.get_host_chroma_streams(), chroma_streams, |m| {
+        st.set_host_chroma_streams(m);
+    });
     st.set_host_openrgb_status(
         client_line(&s.openrgb_clients)
             .unwrap_or_else(|| line(crate::prefs::host_openrgb(), s.openrgb_serving, 6742, None))
@@ -14611,12 +14615,14 @@ fn refresh_host_status_from(app: &AppWindow, s: &crate::host::Status) {
         }
         .into(),
     );
-    st.set_host_openrgb_devices(ModelRc::new(VecModel::from(
-        s.openrgb_remote_devices
-            .iter()
-            .map(|d| d.clone().into())
-            .collect::<Vec<slint::SharedString>>(),
-    )));
+    let remote_rows: Vec<slint::SharedString> = s
+        .openrgb_remote_devices
+        .iter()
+        .map(|d| d.clone().into())
+        .collect();
+    update_value_model(st.get_host_openrgb_devices(), remote_rows, |m| {
+        st.set_host_openrgb_devices(m);
+    });
     st.set_host_openrgb_mirror_note(
         if s.openrgb_remote_devices.is_empty() {
             ""
@@ -14682,7 +14688,8 @@ fn safety_notice_line() -> String {
 }
 
 pub fn refresh_reliability(app: &AppWindow) {
-    let respawned = std::env::args().any(|a| a == "--respawned");
+    static RESPAWNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let respawned = *RESPAWNED.get_or_init(|| std::env::args().any(|a| a == "--respawned"));
     let st = app.global::<State>();
     st.set_safety_notice(safety_notice_line().into());
     st.set_uptime(fmt_uptime(crate::flight::uptime_ms()).into());
@@ -14702,7 +14709,7 @@ pub fn refresh_reliability(app: &AppWindow) {
             }
         })
         .collect();
-    st.set_organs(ModelRc::new(VecModel::from(rows)));
+    update_value_model(st.get_organs(), rows, |m| st.set_organs(m));
     let dumps = crate::flight::crash_dump_count();
     let (summary, present) = if respawned {
         (

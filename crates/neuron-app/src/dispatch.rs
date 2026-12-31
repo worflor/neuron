@@ -1042,11 +1042,10 @@ fn live_edge(ctx: &mut LiveCtx, ev: &ControlEvent) {
             continue;
         }
         // The remap SHIM owns this trigger at the input layer (it swallows the original + injects
-        // the target key). Do NOT also dispatch it host-side — that would double-send.
-        let edge_trigger = match &edge {
-            InputEdge::Down(t) | InputEdge::Up(t) => t,
-        };
-        if interceptor_owns(edge_trigger) {
+        // the target key). Do NOT also dispatch Down host-side — that would double-send. Let Up
+        // through (mirroring `capturing` above) so held layers/keys/mic/sniper engaged before
+        // ownership flipped are never stranded.
+        if matches!(&edge, InputEdge::Down(t) if interceptor_owns(t)) {
             continue;
         }
         match edge {
