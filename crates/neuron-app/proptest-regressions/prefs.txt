@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ef8a78a75c9bb8ca76ea18d53021ced7e0c54f560aedc73177ce429918c04806 # shrinks to ops = [StallMs(2), SetAccent(0), FlushMs(1), SetAccent(18), SetChromaStrength(69), SaveSnapshot(87), SetAccent(28619), InvalidateCache, SetAccent(12594112)]
+cc 3b9528d22edb32f99876aa5468c86e4a30806c0a4979a0f39756a18a4e3bc8f3 # shrinks to ops = [SetAccent(40683), InvalidateCache]

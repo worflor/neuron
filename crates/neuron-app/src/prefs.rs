@@ -626,7 +626,7 @@ fn ensure_store_loaded() -> Arc<Prefs> {
     loaded
 }
 
-fn persist_snapshot_to_disk(path: &std::path::Path, gen: u64, snapshot: &Prefs) -> Result<(), String> {
+fn persist_snapshot_to_disk(path: &std::path::Path, gen: u64, snapshot: &Prefs) -> Result<bool, String> {
     #[cfg(test)]
     {
         let delay = TEST_PERSIST_DELAY_MS.load(Ordering::Acquire);
@@ -637,10 +637,12 @@ fn persist_snapshot_to_disk(path: &std::path::Path, gen: u64, snapshot: &Prefs) 
     }
     let _tx = PREFS_TRANSACTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if PREFS_GEN.load(Ordering::Acquire) != gen {
-        return Ok(());
+        return Ok(false);
     }
     let body = toml::to_string_pretty(snapshot).map_err(|e| e.to_string())?;
-    neuron::salvage::atomic_write(path, body.as_bytes()).map_err(|e| e.to_string())
+    neuron::salvage::atomic_write(path, body.as_bytes())
+        .map(|()| true)
+        .map_err(|e| e.to_string())
 }
 
 fn prefs_persist_worker_loop() {
@@ -662,16 +664,23 @@ fn prefs_persist_worker_loop() {
             Err(_) => Err("background preferences writer panicked".into()),
         };
         let mut store = store_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if store.path == job.path {
-            if job.rev > store.persisted_rev {
-                store.persisted_rev = job.rev;
-            }
+        if store.path == job.path
+            && store.gen == job.gen
+            && PREFS_GEN.load(Ordering::Acquire) == job.gen
+        {
             match res {
-                Ok(()) => {
+                Ok(true) => {
+                    if job.rev > store.persisted_rev {
+                        store.persisted_rev = job.rev;
+                    }
                     store.on_disk = true;
                     store.last_error = None;
                 }
+                Ok(false) => {}
                 Err(e) => {
+                    if job.rev > store.persisted_rev {
+                        store.persisted_rev = job.rev;
+                    }
                     eprintln!("neuron: app.toml background save failed: {e}");
                     store.last_error = Some(e);
                 }
@@ -740,8 +749,13 @@ pub fn flush_blocking(timeout: Duration) -> bool {
     let cv = prefs_cv();
     let mut store = store_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let target_path = store.path.clone();
+    let target_gen = store.gen;
     let target_rev = store.desired_rev;
-    while store.path == target_path && store.persisted_rev < target_rev {
+    while store.path == target_path
+        && store.gen == target_gen
+        && PREFS_GEN.load(Ordering::Acquire) == target_gen
+        && store.persisted_rev < target_rev
+    {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return false;
         };
@@ -749,7 +763,12 @@ pub fn flush_blocking(timeout: Duration) -> bool {
             .wait_timeout(store, remaining)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         store = next_store;
-        if wait_res.timed_out() && store.path == target_path && store.persisted_rev < target_rev {
+        if wait_res.timed_out()
+            && store.path == target_path
+            && store.gen == target_gen
+            && PREFS_GEN.load(Ordering::Acquire) == target_gen
+            && store.persisted_rev < target_rev
+        {
             return false;
         }
     }
@@ -2004,6 +2023,7 @@ pub fn refresh_lighting_snapshot() {
 /// Mark the in-memory prefs cache stale so the next cached read reloads `app.toml` from disk.
 pub fn invalidate_cache() {
     PREFS_GEN.fetch_add(1, Ordering::AcqRel);
+    prefs_cv().notify_all();
 }
 
 /// Persist a device's lighting state (upsert by pid), preserving every sibling pref. Pid `0` is a
@@ -2711,4 +2731,93 @@ mod tests {
         assert!(!on_disk.phoenix);
         assert_eq!(on_disk.host_chroma_paint_strength, 39);
     }
+
+    #[derive(Clone, Debug)]
+    enum PrefsPropOp {
+        SetAccent(u32),
+        SetPhoenix(bool),
+        SetChromaStrength(u8),
+        SaveSnapshot(u8),
+        InvalidateCache,
+        StallMs(u64),
+        FlushMs(u64),
+    }
+
+    fn prefs_op_strategy() -> proptest::strategy::BoxedStrategy<PrefsPropOp> {
+        use proptest::prelude::*;
+        prop_oneof![
+            5 => (0u32..0xFF_FFFF).prop_map(PrefsPropOp::SetAccent),
+            4 => any::<bool>().prop_map(PrefsPropOp::SetPhoenix),
+            4 => (0u8..=100).prop_map(PrefsPropOp::SetChromaStrength),
+            2 => (0u8..=100).prop_map(PrefsPropOp::SaveSnapshot),
+            1 => Just(PrefsPropOp::InvalidateCache),
+            2 => prop_oneof![Just(0u64), Just(2u64), Just(5u64), Just(10u64)].prop_map(PrefsPropOp::StallMs),
+            2 => prop_oneof![Just(1u64), Just(30u64)].prop_map(PrefsPropOp::FlushMs),
+        ]
+        .boxed()
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(20))]
+        #[test]
+        fn prefs_async_persistence_proptest(
+            ops in proptest::collection::vec(prefs_op_strategy(), 1..30)
+        ) {
+            struct ResetTestPersist;
+            impl Drop for ResetTestPersist {
+                fn drop(&mut self) {
+                    TEST_PERSIST_DELAY_MS.store(0, Ordering::Release);
+                    let _ = flush_blocking(Duration::from_secs(2));
+                }
+            }
+            let _cwd = crate::testsupport::cwd_guard("prefs_async_persistence_proptest");
+            let _reset = ResetTestPersist;
+            TEST_PERSIST_DELAY_MS.store(0, Ordering::Release);
+            TEST_PERSIST_WRITES.store(0, Ordering::Release);
+
+            for op in ops {
+                match op {
+                    PrefsPropOp::SetAccent(rgb) => {
+                        let hex = format!("{rgb:06x}");
+                        set_ui_accent(&hex);
+                        // Authoritative in-memory read must reflect mutation immediately, zero disk wait.
+                        proptest::prop_assert_eq!(ui_accent(), hex);
+                    }
+                    PrefsPropOp::SetPhoenix(v) => {
+                        set_phoenix(v);
+                        proptest::prop_assert_eq!(phoenix(), v);
+                    }
+                    PrefsPropOp::SetChromaStrength(v) => {
+                        set_host_chroma_paint_strength(v);
+                        proptest::prop_assert_eq!(host_chroma_paint_strength(), v);
+                    }
+                    PrefsPropOp::SaveSnapshot(v) => {
+                        let mut snap = Prefs::load_cached();
+                        snap.host_chroma_paint_strength = v;
+                        let _ = snap.save();
+                    }
+                    PrefsPropOp::InvalidateCache => {
+                        invalidate_cache();
+                    }
+                    PrefsPropOp::StallMs(ms) => {
+                        TEST_PERSIST_DELAY_MS.store(ms, Ordering::Release);
+                    }
+                    PrefsPropOp::FlushMs(ms) => {
+                        let _ = flush_blocking(Duration::from_millis(ms));
+                    }
+                }
+            }
+
+            // Clear artificial stall and verify clean quiescence + on-disk agreement with cache.
+            TEST_PERSIST_DELAY_MS.store(0, Ordering::Release);
+            proptest::prop_assert!(flush_blocking(Duration::from_secs(2)), "flush_blocking timed out");
+            proptest::prop_assert!(last_persist_error().is_none(), "unexpected persist error");
+            let cached = Prefs::load_cached();
+            let on_disk = Prefs::load();
+            proptest::prop_assert_eq!(on_disk.ui_accent, cached.ui_accent);
+            proptest::prop_assert_eq!(on_disk.phoenix, cached.phoenix);
+            proptest::prop_assert_eq!(on_disk.host_chroma_paint_strength, cached.host_chroma_paint_strength);
+        }
+    }
+
 }
