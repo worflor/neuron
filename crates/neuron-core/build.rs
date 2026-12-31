@@ -251,19 +251,33 @@ fn slim_tarball(src: &Path, dest: &Path) {
 ///   * `<stdlib>/config-*/*`    — the unix build config (Makefile, `libpython*.a`); only ever used
 ///     to COMPILE against this interpreter, and nothing we ship compiles C extensions
 ///   * `python/include/*`       — the C headers, same reason
+///   * `python/libs/*`          — Windows MSVC import libs (`.lib`), same reason
+///   * `python/tcl/**/*.lib`    — Tcl/Tk/Tix import libs (`.lib`), same reason
+///   * `python/DLLs/_test*.pyd` / `_ctypes_test.*` — CPython regression-suite test extensions
 ///   * `*/site-packages/{pip,setuptools,pkg_resources,_distutils_hack}*` — packaging machinery
 ///     (the prefix also catches the matching `*.dist-info` dirs, e.g. `pip-26.1.2.dist-info`)
 fn should_prune(raw_path: &str) -> bool {
     let p = raw_path.replace('\\', "/");
 
-    if p.to_ascii_lowercase().ends_with(".pdb") {
+    let lower = p.to_ascii_lowercase();
+    if lower.ends_with(".pdb") {
         return true;
     }
     if p.contains("/__pycache__/") {
         return true;
     }
-    if p.starts_with("python/include/") {
+    if p.starts_with("python/include/") || p.starts_with("python/libs/") {
         return true;
+    }
+    if p.starts_with("python/tcl/") && lower.ends_with(".lib") {
+        return true;
+    }
+    if let Some(name) = lower.strip_prefix("python/dlls/") {
+        if (name.starts_with("_test") && name.ends_with(".pyd"))
+            || name.starts_with("_ctypes_test.")
+        {
+            return true;
+        }
     }
     if let Some(rel) = stdlib_rel(&p) {
         const STDLIB_DROP: [&str; 6] = [
@@ -571,6 +585,14 @@ mod tests {
         assert!(should_prune("python/python312.pdb"));
         assert!(should_prune("python/Lib/asyncio/__pycache__/base_events.cpython-312.pyc"));
         assert!(should_prune("python/include/python3.12/Python.h"));
+        assert!(should_prune("python/libs/python312.lib"));
+        assert!(should_prune("python/tcl/tcl86t.lib"));
+        assert!(should_prune("python/tcl/tix8.4.3/tix84.lib"));
+        assert!(should_prune("python/DLLs/_testcapi.pyd"));
+        assert!(should_prune("python/DLLs/_ctypes_test.pyd"));
+        assert!(!should_prune("python/DLLs/unicodedata.pyd"));
+        assert!(!should_prune("python/DLLs/tcl86t.dll"));
+        assert!(!should_prune("python/tcl/tcl8.6/init.tcl"));
         assert!(should_prune("python/lib/python3.12/site-packages/pip/__init__.py"));
         assert!(should_prune("python/lib/python3.12/site-packages/pip-25.0.1.dist-info/RECORD"));
         // The interpreter itself and its shared library are the whole point of the bundle.
