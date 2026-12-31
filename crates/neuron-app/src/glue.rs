@@ -6283,7 +6283,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
     // 20ms–5s+. Keep Desired vs. Applied strictly separated: show pending feedback immediately on
     // the UI thread, and only flip the authoritative safety toggles once the worker confirms.
     enum StanceCmd {
-        WritesPaused { gen: u64, paused: bool, stopped_anim: bool, back: slint::Weak<AppWindow> },
+        WritesPaused { gen: u64, pause_seq: u64, paused: bool, stopped_anim: bool, back: slint::Weak<AppWindow> },
         InputArmed { gen: u64, armed: bool, back: slint::Weak<AppWindow> },
     }
     struct InFlightGuard(&'static std::sync::atomic::AtomicUsize);
@@ -6302,10 +6302,10 @@ pub fn install(app: &AppWindow) -> SharedRt {
     fn stance_tx() -> Option<std::sync::mpsc::Sender<StanceCmd>> {
         crate::worker::service_sender(&STANCE_SVC, "neuron-stance", |rx| {
             crate::worker::drain(rx, "neuron-stance", |cmd| match cmd {
-                StanceCmd::WritesPaused { gen, paused, stopped_anim, back } => {
+                StanceCmd::WritesPaused { gen, pause_seq, paused, stopped_anim, back } => {
                     let guard = InFlightGuard(&PAUSED_IN_FLIGHT);
                     let transition_error =
-                        crate::buttonfw::set_stance(neuron::action::input_armed(), paused).err();
+                        crate::buttonfw::set_stance_with_seq(neuron::action::input_armed(), Some((pause_seq, paused))).err();
                     let armed = neuron::action::input_armed();
                     let actual_paused = neuron::writes::writes_paused();
                     neuron::macros::macro_host().set_armed(armed);
@@ -6313,14 +6313,15 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(app) = back.upgrade() {
                             let st = app.global::<State>();
-                            st.set_writes_paused(actual_paused);
+                            let live_paused = neuron::writes::writes_paused();
+                            st.set_writes_paused(live_paused);
                             st.set_input_armed(armed);
                             let latest = STANCE_GEN.load(std::sync::atomic::Ordering::Acquire) == gen;
                             if stopped_anim && latest {
                                 st.set_applied_effect(-1);
                                 st.set_compositing(false);
                             }
-                            if !actual_paused && latest {
+                            if !actual_paused && !live_paused && latest {
                                 with_shared(|sh| {
                                     reapply_all_boards(&app, sh);
                                 });
@@ -6343,7 +6344,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 StanceCmd::InputArmed { gen, armed: want_armed, back } => {
                     let guard = InFlightGuard(&ARMED_IN_FLIGHT);
                     let restore_error =
-                        crate::buttonfw::set_stance(want_armed, neuron::writes::writes_paused()).err();
+                        crate::buttonfw::set_stance_with_seq(want_armed, None).err();
                     let armed = neuron::action::input_armed();
                     neuron::macros::macro_host().set_armed(armed);
                     if armed {
@@ -6384,6 +6385,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     neuron::writes::writes_paused()
                 };
                 let paused = !current_paused;
+                let pause_seq = crate::buttonfw::request_writes_paused(paused);
                 STANCE_DESIRED_PAUSED.store(paused, std::sync::atomic::Ordering::Release);
                 let stopped_anim = {
                     let mut s = sh.borrow_mut();
@@ -6395,15 +6397,18 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     stopped
                 };
                 let st = app.global::<State>();
+                if paused {
+                    st.set_writes_paused(true);
+                }
                 if stopped_anim {
                     st.set_applied_effect(-1);
                     st.set_compositing(false);
                 }
                 st.set_status_line(
                     if paused {
-                        "pausing writes — restoring stock buttons…"
+                        "writes PAUSED — confirming stock buttons…"
                     } else {
-                        "arming writes…"
+                        "resuming writes…"
                     }
                     .into(),
                 );
@@ -6414,6 +6419,7 @@ pub fn install(app: &AppWindow) -> SharedRt {
                 if stance_tx()
                     .and_then(|tx| tx.send(StanceCmd::WritesPaused {
                         gen,
+                        pause_seq,
                         paused,
                         stopped_anim,
                         back: app.as_weak(),
@@ -6421,7 +6427,14 @@ pub fn install(app: &AppWindow) -> SharedRt {
                     .is_none()
                 {
                     PAUSED_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                    st.set_status_line("safety worker unavailable".into());
+                    st.set_status_line(
+                        if paused {
+                            "writes PAUSED — safety worker unavailable"
+                        } else {
+                            "safety worker unavailable"
+                        }
+                        .into(),
+                    );
                 }
             }
         });

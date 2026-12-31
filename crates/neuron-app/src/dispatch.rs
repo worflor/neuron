@@ -561,7 +561,7 @@ impl LiveRuntime {
         // A normal worker exit restores stock in `run_worker`. Cover only spawn failure or a
         // teardown that unwound before that footer; repeated `stop`/Drop calls stay idempotent.
         if deadline.is_none() && neuron::action::input_armed() {
-            if let Err(e) = crate::buttonfw::set_stance(false, neuron::writes::writes_paused()) {
+            if let Err(e) = crate::buttonfw::set_stance_with_seq(false, None) {
                 eprintln!("[buttons] teardown stock restore failed: {e}");
             }
         }
