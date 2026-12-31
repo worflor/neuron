@@ -2165,63 +2165,35 @@ mod tests {
     // ── ROW-LEVEL FRAME DEDUP: `changed_rows` ────────────────────────────────────────────
 
     #[test]
-    fn changed_rows_first_frame_sends_all() {
-        // prev = None (a fresh/(re)started stream) → every row the frame spans is "changed".
-        let cur = vec![Rgb::BLACK; 3 * 4]; // 3 rows × 4 cols
-        assert_eq!(changed_rows(None, &cur, 4), vec![0, 1, 2]);
-    }
+    fn changed_rows_contract_covers_first_diff_mismatch_zero_cols_and_buffer_reuse() {
+        // First frame sends all rows; identical frames send none; zero cols is empty.
+        let base = vec![Rgb::BLACK; 3 * 4];
+        assert_eq!(changed_rows(None, &base, 4), vec![0, 1, 2]);
+        assert!(changed_rows(Some(&base), &base, 4).is_empty());
+        assert!(changed_rows(None, &base[..6], 0).is_empty());
 
-    #[test]
-    fn changed_rows_identical_frames_send_none() {
-        let a = vec![Rgb::new(7, 7, 7); 3 * 4];
-        let b = a.clone();
-        assert!(changed_rows(Some(&a), &b, 4).is_empty(), "no change → no rows");
-    }
+        // Single-cell and multi-row diffs report only dirty row indices.
+        let mut one = base.clone();
+        one[4 + 2] = Rgb::new(1, 2, 3);
+        assert_eq!(changed_rows(Some(&base), &one, 4), vec![1]);
 
-    #[test]
-    fn changed_rows_one_cell_change_sends_exactly_that_row() {
-        let prev = vec![Rgb::BLACK; 3 * 4];
-        let mut cur = prev.clone();
-        cur[4 + 2] = Rgb::new(1, 2, 3); // a single cell in row 1
-        assert_eq!(changed_rows(Some(&prev), &cur, 4), vec![1]);
-    }
+        let prev4 = vec![Rgb::BLACK; 4 * 3];
+        let mut multi = prev4.clone();
+        multi[0] = Rgb::new(9, 0, 0);
+        multi[3 * 3 + 1] = Rgb::new(0, 9, 0);
+        assert_eq!(changed_rows(Some(&prev4), &multi, 3), vec![0, 3]);
 
-    #[test]
-    fn changed_rows_multi_row_change() {
-        let prev = vec![Rgb::BLACK; 4 * 3];
-        let mut cur = prev.clone();
-        cur[0] = Rgb::new(9, 0, 0); // row 0
-        cur[3 * 3 + 1] = Rgb::new(0, 9, 0); // row 3
-        assert_eq!(changed_rows(Some(&prev), &cur, 3), vec![0, 3]);
-    }
+        // Length mismatch resends every row.
+        assert_eq!(changed_rows(Some(&base[..2 * 4]), &base, 4), vec![0, 1, 2]);
 
-    #[test]
-    fn changed_rows_length_mismatch_resends_all() {
-        // a dimension change mid-stream (prev.len() != cur.len()) can't be diffed → resend every row.
-        let prev = vec![Rgb::BLACK; 2 * 4];
-        let cur = vec![Rgb::BLACK; 3 * 4];
-        assert_eq!(changed_rows(Some(&prev), &cur, 4), vec![0, 1, 2]);
-    }
-
-    #[test]
-    fn changed_rows_zero_cols_is_empty() {
-        let cur = vec![Rgb::BLACK; 6];
-        assert!(changed_rows(None, &cur, 0).is_empty());
-    }
-
-    #[test]
-    fn changed_rows_into_reuses_its_buffer() {
-        // the hot loop reuses one Vec across ticks — `_into` must `clear()` first so stale indices
-        // from a busy frame never leak into a later quiet one.
+        // `_into` clears reused buffers between ticks so stale indices never leak.
         let mut out = Vec::new();
-        let prev = vec![Rgb::BLACK; 2 * 2];
-        let mut cur = prev.clone();
-        cur[0] = Rgb::new(1, 1, 1); // row 0 changes
-        changed_rows_into(Some(&prev), &cur, 2, &mut out);
+        let prev2 = vec![Rgb::BLACK; 2 * 2];
+        let mut cur2 = prev2.clone();
+        cur2[0] = Rgb::new(1, 1, 1);
+        changed_rows_into(Some(&prev2), &cur2, 2, &mut out);
         assert_eq!(out, vec![0]);
-        // now an identical frame must empty the buffer, not append to it.
-        let same = cur.clone();
-        changed_rows_into(Some(&cur), &same, 2, &mut out);
+        changed_rows_into(Some(&cur2), &cur2, 2, &mut out);
         assert!(out.is_empty(), "reused buffer must be cleared when nothing changed");
     }
 
