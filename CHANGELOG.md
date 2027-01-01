@@ -1,34 +1,33 @@
 # changelog
 
-## Unreleased
-tell your friends.
+## 0.3.0 · 2027-01-01
+tell your friends. Nintendo controllers, game lighting and vibration, a smoother whiteboard, and a more responsive app.
 
-### controllers and game lighting
+### new
 
-- **controllers on Windows.** `DEVICE` shows battery and stick positions, with a rumble test and a shortcut to button bindings. Switch Pro has calibrated sticks and motion and supports HD Rumble over USB and Bluetooth. it wakes over USB without Steam. Wii U Pro connects over Bluetooth and supports rumble. PowerA input and rumble were also verified on Windows. [Controller support](docs/STATUS.md#feature-status)
-- **game lighting and vibration.** compatible WYVRN games can light your devices and vibrate your controllers, and several Chroma apps can share your gear. download the game catalogue under `SYSTEM → CONNECTIONS` and adjust vibration per device under `LIGHTING → VISITORS`. tested with **Marvel Rivals** on Windows 11. setup uses the standalone Razer Chroma App. play needs no Razer account, Synapse 4, or running Razer services. other WYVRN games remain experimental. [WYVRN setup](docs/reference/PROTOCOL-HOST.md#wyvrn-runtime-and-catalog)
+- **controllers on Windows.** connected controllers appear on `DEVICE` with battery level, live sticks, a rumble test, and quick button binding. Switch Pro wakes over USB without Steam, with calibrated sticks and motion plus HD Rumble over USB and Bluetooth (Bluetooth auto-reconnect after power-off is still experimental). Wii U Pro connects over Bluetooth with rumble, and PowerA input and rumble are verified on Windows. Joy-Con, Balance Board, and Linux/macOS support remain experimental.
+- **native WYVRN and multi-client Chroma.** compatible WYVRN games can light your devices and drive controller vibration, while several Chroma apps share your gear. download the game catalogue under `SYSTEM → CONNECTIONS` and set per-device vibration under `LIGHTING → VISITORS`. tested with **Marvel Rivals** on Windows 11; setup uses the standalone Razer Chroma App, and playing needs no Razer account, Synapse 4, or running Razer services. other WYVRN games remain experimental. (#47, #52)
+  - **upgrading the Chroma broker.** normal installs and updates upgrade the broker automatically. on portable copies, click **upgrade broker** under `SYSTEM → CONNECTIONS` so WYVRN events come through.
+- **experimental hardware support.** lighting on supported OEM devices, lighting and gated fan controls for the Razer Laptop Cooling Pad (#53, #54), and Sensa vibration on the Kraken V4 Pro, alongside continued experimental support for Logitech HID++, QMK/VIA, and Windows Dynamic Lighting. none of these are verified on physical hardware yet.
+- **workplace policies.** organisations can lock down macros, hardware writes, lighting, allowed USB vendors, and unsigned bundles. active restrictions appear under `STARTUP & SAFETY`. (#46)
 
-**upgrading for WYVRN?** the installer and updater upgrade the Chroma broker automatically. if you run a portable copy and see **upgrade broker** under `SYSTEM → CONNECTIONS`, click it.
+### better
 
-### everyday improvements
+- **snappier and lighter.** settings, sliders, lighting saves, and device controls stay responsive under load. neuron does less background work when idle, frees whiteboard memory when hidden, and shuts down faster. (#50, #60, #61)
+- **whiteboard.** smoother curves, 64-step undo/redo, and clipboard copy for the annotated screen or your selection. pause or draw `~` to snap strokes into lines, arrows, boxes, and ovals. Luma-T shades ink accents and tidies clashing swatches. ink stays in memory for the session. (#51)
+- **device controls.** Snap Tap, extended polling rates, lift-off distance, and idle timeout work on more supported mice without extra setup, and scroll-stage mice let you choose the active stage directly. (#52)
+- **command line.** `neuron universal doctor` checks USB and Bluetooth health, `neuron universal forensics` inspects hardware, and `neuron universal pair-wiimote` pairs a Wii U Pro. `neuron lighting --json` emits valid JSON, and `neuron brightness` and `neuron feel brightness` accept `--pid`.
 
-- **whiteboard.** draw smoother curves and pause or draw `~` to snap a stroke into a line, arrow, box, or oval. undo or redo up to 64 steps and copy the annotated screen or just your selection. Luma-T shades ink accents and tidies clashing swatches. ink lasts for the session.
-- **a more responsive app.** settings and sliders keep responding while lighting saves and device updates run. neuron does less work in the background, frees whiteboard memory when hidden, and shuts down faster.
-- **mouse settings and macros.** choose the active scroll stage directly on supported mice. DPI stages save with your profile, and on the Basilisk V3 X, saved lift-off distance returns after a battery swap. active HyperShift bindings take priority. Python keyboard macros work in more games, and pressing a bound macro again restarts it.
-- **pause and workplace settings.** pausing device writes takes effect immediately. organisations can restrict macros, device writes, and lighting. see active restrictions under `STARTUP & SAFETY`.
+### fixed
 
-### more hardware to try
-
-experimental support covers Logitech HID++, QMK/VIA, Windows Dynamic Lighting, lighting on supported OEM devices, lighting and fan controls for the Razer Laptop Cooling Pad, and Sensa vibration on the Kraken V4 Pro. [Hardware status](docs/STATUS.md)
-
-### command line
-
-- Check USB and Bluetooth with `neuron universal doctor`, inspect hardware with `neuron universal forensics`, or pair a Wii U Pro with `neuron universal pair-wiimote`.
-- `neuron lighting --json` returns valid JSON. `brightness` and `feel brightness` accept a product ID with `--pid`.
+- **profiles, layers, and macros.** applied DPI stages save to the active profile, saved lift-off distance returns after a battery swap on the Basilisk V3 X, and active HyperShift bindings take priority. Python keyboard macros work in more games, and pressing a live macro trigger again restarts it. (#38, #59)
+- **pause, holds, and Audio Meter.** pausing device writes takes effect immediately, held controls release when bindings change, cancelled press-to-bind captures stay cancelled, and bad audio samples stop breaking the Audio Meter. (#60, #61)
+- **non-mouse devices and stale readouts.** cooling pads, headsets, and lighting-only gear skip mouse-only settings and keep USB mics off the audio card. unread mouse settings clear on device switch or read failure so old values aren't written back. (#52, #53, #54)
+- **WYVRN and Wii U Pro disconnects.** game-exit cleanup and slow controller updates stay off the main lighting loop, and Wii U Pro lights player LED 1 cleanly on reconnect.
 
 ### thanks
 
-thanks to @NYCDrifter for the cooling pad report (#53) and @bettmitkasten-cell for the Basilisk V3 X testing and fixes (#38, #59).
+thanks to @NYCDrifter (#53) for the Razer Laptop Cooling Pad report and non-mouse fixes, and @bettmitkasten-cell (#38, #59) for testing and fixing Basilisk V3 X profiles, layers, and macros.
 
 ## 0.2.5 · 2026-12-21
 cleaner clicks, sharper Audio Meter, steadier whiteboard. HyperShift swallows mouse buttons and wheel properly, macros stop looping back into Raw Input, Audio Meter gets a 24-band overhaul, and whiteboard drops its cursor/lifecycle freezes.

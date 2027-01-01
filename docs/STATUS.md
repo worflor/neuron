@@ -8,7 +8,7 @@
 - **Linux:** the app and CLI build from source and haven't run on real hardware yet. **macOS:** no backend.
 - **Got different hardware?** press **check** on its row, then **report**, or [collect evidence yourself](reference/COMPATIBILITY-LAB.md#try-it-yourself).
 
-The current downloadable release is [v0.2.5](https://github.com/worflor/neuron/releases/tag/v0.2.5), published 2026-12-21 (CI, checksums, signed manifest and provenance verified before publishing). This page tracks v0.2.5 / current `main`; release history lives in [`CHANGELOG.md`](../CHANGELOG.md).
+The current downloadable release is [v0.3.0](https://github.com/worflor/neuron/releases/tag/v0.3.0), published 2027-01-01 (CI, checksums, signed manifest and provenance verified before publishing). This page tracks v0.3.0 / current `main`; release history lives in [`CHANGELOG.md`](../CHANGELOG.md).
 
 The Compatibility Lab inventories a machine's HID collections into a report you can read before sharing; it was checked against 30 collections across six Windows device groups. [How the Lab works](reference/COMPATIBILITY-LAB.md).
 
@@ -93,7 +93,7 @@ For device-write evidence and feature gates, see the [README ledger](../README.m
 
 **PR #47 WYVRN (merged to `main`):**
 - **Checks green:** Both `test (linux)` and `test (windows)` CI green with `--locked` and zero new dependencies (`Cargo.lock` unchanged); validated locally against Razer's live official `hapticFolders-v0.0.1.105` catalog (**260/260 games**, 4,712 `ExternalCommands`, 17,360 `.chroma`, 4,724 `.haps`, including full 1,150-command **Marvel Rivals** playback, Interhaptics v5+v6 `.haps` + `frequency_range`, lazy per-game indexing/eviction, and zero-alloc `RenderKey` 30 Hz fast path).
-- **Experimental live:** Physical Kraken V4 Pro HID writes under `NEURON_SENSA_WRITE=1`, `Razer Chroma App` uninstall survival for `System32\RzChromatic64.dll`, and WYVRN games beyond Marvel Rivals (Marvel Rivals PID `22856` verified live on 2026-12-31 with `RzChromatic64.dll 2.3.5.0` and zero Razer processes running).
+- **Experimental live:** Physical Kraken V4 Pro HID writes under `NEURON_SENSA_WRITE=1`, `Razer Chroma App` uninstall survival for `System32\RzChromatic64.dll`, and WYVRN games beyond Marvel Rivals (Marvel Rivals PID `22856` verified live on 2026-12-31 with `RzChromatic64.dll 2.3.5.0` and zero Razer processes running; Alt+F4 disconnect cleanup and on-demand 6,294-file asset indexing verified live on 2027-01-01 with zero stall alerts).
 
 **v0.2.5 (2026-12-21):**
 - **Included:** PR #48 (`#38` fixes: HyperShift Right Click + software-latch swallowing, synthetic Raw Input isolation and Python `SendInput` stamping, honest unread LOD readout + saved intent, DPI flash `ColorPicker`, atomic `deactivate()` latch clear), plus the `main` hardening since v0.2.4 (updated Audio Meter, whiteboard lifecycle/palette hardening, `engram::stability`, RAWINPUT bounds and HTTPS redirect checks).
