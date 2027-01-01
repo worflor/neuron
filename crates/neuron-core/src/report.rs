@@ -497,9 +497,10 @@ mod tests {
         assert!(crash.starts_with("line 600") && !crash.to_lowercase().contains("ada"));
         let flight = std::fs::read_to_string(report.dir.join("flight-recorder.txt")).unwrap();
         assert!(flight.contains("<pc>"));
-        let zip = zip::ZipArchive::new(std::fs::File::open(&report.zip).unwrap()).unwrap();
-        let names: Vec<&str> = zip.file_names().collect();
-        assert!(names.contains(&"report.md") && names.contains(&"crash-log.txt") && names.contains(&"flight-recorder.txt"));
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&report.zip).unwrap()).unwrap();
+        for name in ["report.md", "crash-log.txt", "flight-recorder.txt"] {
+            assert!(zip.by_name(name).is_ok(), "report ZIP missing {name}");
+        }
         assert!(report.issue_url.starts_with(NEW_ISSUE) && report.issue_url.contains("title=lighting%20froze%20after%20sleep&"));
         assert!(!report.issue_url.to_lowercase().contains("ada"));
         assert!(report.agent_prompt.contains("neuron-lazy-update") && report.agent_prompt.contains("bug-2025-11-13-130000"));

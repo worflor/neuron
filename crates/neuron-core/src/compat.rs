@@ -795,7 +795,7 @@ fn with_archive<T>(path: &Path, action: fn(&Path) -> Result<T>) -> Result<T> {
     let mut total = 0;
     for n in 0..archive.len() {
         let entry = archive.by_index(n)?;
-        let name = entry.name().to_string();
+        let name = entry.name()?.into_owned();
         ensure!(safe_name(&name) && (name == "manifest.json" || allowed_artifact(&name)), "unexpected archive entry");
         ensure!(!entry.is_dir() && entry.size() <= MAX_FILE, "invalid archive entry size or kind");
         ensure!(entry.unix_mode().is_none_or(|mode| mode & 0o170000 != 0o120000), "archive contains a symlink");

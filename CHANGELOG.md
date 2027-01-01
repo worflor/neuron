@@ -1,44 +1,34 @@
 # changelog
 
 ## Unreleased
-tell your friends. draft notes for 0.3.0 (not cut as a release yet): neuron grows beyond one brand's desk, brings native WYVRN and Nintendo controllers online, stays snappy under load, and gives the whiteboard a big pass.
+tell your friends.
 
-### note
-- **update the Chroma broker for WYVRN.** a normal install or update upgrades the broker automatically. on portable or older setups, Chroma lighting keeps working on the existing broker, though native WYVRN stays quiet until you click **upgrade broker** in `SYSTEM → CONNECTIONS` or reinstall `neuron-chroma-broker` (restarting the old one won't add WYVRN's new event ring).
+### controllers and game lighting
 
-### new
-- **Switch Pro and Wii U Pro controllers (Windows).** connected controllers show up right on `DEVICE` with battery, live sticks, haptics test, and quick bind links. **Switch Pro (USB)** wakes cold with Steam closed, loads stick and motion calibration, and supports HD Rumble and the Home ring LED (no opt-in flag). **Wii U Pro (Bluetooth)** pairs headlessly via `neuron universal pair-wiimote`, lights player LED 1, and drives rumble without disturbing Wii Remote Plus units sharing the same ID. tested on Windows 11; Switch Pro over Bluetooth, Joy-Con, Balance Board, live controller button tests in games, and Linux/macOS remain experimental. ([status](docs/STATUS.md))
-- **a foundation for more hardware.** neuron organises devices by what they can do, beyond one maker. Razer remains the hardware daily-driven on real desks, while Logitech HID++, QMK/VIA, and Windows Dynamic Lighting (LampArray) build on shared discovery. `neuron universal` adds `list --live`, `forensics`, `doctor` (checks USB/Bluetooth ghost ports and capture filters), `light`, `protocols`, `midi`, `watch`, `capture`, `pair-wiimote`, and `pair-ds3`. non-Razer RGB and other protocol backends are mostly experimental and haven't run on real hardware yet (PowerA pad input/rumble and read-only `0x1532:0x0529` checks ran on Windows). (#46, #52)
-- **native WYVRN and multi-client Chroma.** games speaking native WYVRN project lighting across devices of different shapes and drive vibration on connected controllers, sharing devices cleanly across clients without leaving lights stuck when a game crashes. verified live with **Marvel Rivals** on Windows 11 using the standalone Razer Chroma App (`Continue as Guest`, no Synapse 4, account, or Cortex needed) with all Razer services stopped. broader game support beyond Marvel Rivals remains experimental. (#47, #52)
-  - **guided setup and controls.** `SYSTEM → CONNECTIONS` splits HTTP, SHM (`N/15`), and WYVRN lamps with an inline install/upgrade broker button, signed-runtime check, opt-in game catalogue download, and a step-by-step setup drawer (with a **preview missing** button). `LIGHTING → VISITORS` shows who owns each surface plus per-device vibration toggles and strength sliders.
-  - **Kraken V4 Pro Sensa (experimental).** wired into live hotplug and sleep/wake teardown behind `NEURON_SENSA_WRITE=1`; hasn't run on real hardware yet.
-- **Razer Laptop Cooling Pad (`1532:0F43`, experimental).** native lighting effects, brightness, and a compact `LIGHTING` strip suited to non-mouse/keyboard gear, plus fan controls in `DEVICE` and `neuron fan` behind `NEURON_COOLING_PAD_FAN_WRITE=1` (no tachometer; not yet run on real hardware). (#53, #54)
-- **device blueprints and `FAIR-PLAY` badges.** `DEVICE` draws a procedural blueprint with finish, size, and zone count. `INPUT` marks feedback-only game rules with `FAIR-PLAY`. (#52)
-- **workplace policies.** organisations can lock down macros, hardware writes, lighting, allowed USB vendors, and unsigned bundles in ways a normal user can't weaken. `STARTUP & SAFETY` shows active restrictions and open experimental gates. (#46)
-- **Connections drawer and guides.** `openrgb · drive devices` opens inline to list remote devices and whether local edits mirror or override them. `STARTUP & SAFETY` and `CONNECTIONS` each have a `?` guide.
+- **controllers on Windows.** `DEVICE` shows battery and stick positions, with a rumble test and a shortcut to button bindings. Switch Pro has calibrated sticks and motion and supports HD Rumble over USB and Bluetooth. it wakes over USB without Steam. Wii U Pro connects over Bluetooth and supports rumble. PowerA input and rumble were also verified on Windows. [Controller support](docs/STATUS.md#feature-status)
+- **game lighting and vibration.** compatible WYVRN games can light your devices and vibrate your controllers, and several Chroma apps can share your gear. download the game catalogue under `SYSTEM → CONNECTIONS` and adjust vibration per device under `LIGHTING → VISITORS`. tested with **Marvel Rivals** on Windows 11. setup uses the standalone Razer Chroma App. play needs no Razer account, Synapse 4, or running Razer services. other WYVRN games remain experimental. [WYVRN setup](docs/reference/PROTOCOL-HOST.md#wyvrn-runtime-and-catalog)
 
-### better
-- **snappier everywhere.** settings toggles, host controls, autostart, audio sliders, catalogue scans, and lighting saves no longer stall the window waiting on disk, devices, or external tools. rapid slider drags collapse cleanly to the latest value, idle background churn is down, and shutting down wakes parked workers cleanly instead of stalling. (#60, #61)
-- **whiteboard.** a big pass over drawing on your desk (live desktop feel is still experimental, and ink isn't saved to disk yet). (#51)
-  - **the ink.** your marker stays the exact colour you picked, while Luma-T quietly shades rims, laser tails, pings, and directed ink with companion colours tuned to your palettes, and can tidy clashing swatches around the pen.
-  - **the stroke & undo.** fast curves smooth out, pausing or drawing `~` snaps loose marks into lines, arrows, boxes, and ovals, selections wear a faint CRT fringe, and undo/redo (up to 64 steps) covers clearing, deleting, moving, tidying, and preset swaps.
-  - **taking it with you.** copy the annotated patch of screen (or just your selection) straight to the clipboard.
-- **fewer opt-in gates.** Snap Tap, extended HyperPolling, selector-verified lift-off distance, idle timeout, descriptor-bounded gamepad haptics, volatile OEM RGB, and Switch Pro USB wake now run automatically under bounds checks, pre-flight checks, and read-back verification. the old scroll-stage table editor is replaced with active stage selection (`0x15/0x00`), and hard opt-ins remain only for external relays, persistent flash commits, unverified cooling-pad fan control, and unverified Kraken V4 Pro headset actuators. (#52)
-- **lighter when idle.** `4.6 MB` less model RAM (not a full app-memory number), roughly `40/s` fewer idle listener wakeups, `8×` fewer volatile reads per keyboard frame, fewer idle worker threads, and canvas buffers released while the whiteboard is hidden. (#50)
-- **smoother upgrades and device controls.** upgrading from an older 14-slot Chroma broker activates WYVRN live without restarting neuron, Snap Tap reflects its real on/off state, HyperPolling probes `0x00/0xC0` automatically while keeping legacy 1000 Hz mice on the legacy path, and the haptics intensity slider drives connected gamepads too. (#47, #52)
+**upgrading for WYVRN?** the installer and updater upgrade the Chroma broker automatically. if you run a portable copy and see **upgrade broker** under `SYSTEM → CONNECTIONS`, click it.
 
-### fixed
-- **WYVRN disconnects and stalls.** closing or Alt+F4-ing a game checks exit immediately, accepts JSON `load`/`unload` targets, and keeps vibration and runtime checks off the event loop so a slow or disconnecting controller can't stall WYVRN for 20+ seconds or hold lighting hostage. broker upgrades also release the old Chroma lock cleanly during handoff. (unit/mock-tested; live Marvel Rivals Alt+F4 retest pending.)
-- **emergency pause, holds, and captures.** pausing writes stops new device writes immediately even if a device op is stuck, and a queued resume can never undo a newer pause. held keys, layers, mic, and sniper release properly when bindings change; cancelled press-to-bind captures stay cancelled; unknown macro IDs default safely to bounded mode; and bad audio samples can't poison the Audio Meter. (#60, #61)
-- **Wii U Pro reconnect.** lights player LED 1 and verifies continuous `0x34` reporting on reconnect instead of silently stalling with flashing indicators.
-- **non-mouse Razer devices.** @NYCDrifter's cooling pad report exposed places where neuron assumed Razer gear behaved like mice. cooling pads, headsets, and lighting-only gear now skip mouse-only settings and custom frames, keep `KEY GUARD` on keyboards, keypads, and game-mode devices, show `FAN` and `FEEL` cleanly, and keep USB mics off the Core Audio card. (#53, #54)
-- **Windows HID discovery.** stopped Windows from dropping button and LED capabilities on headsets and telephony devices (verified read-only on `0x1532:0x0529`). (#46)
-- **CLI fixes.** `neuron lighting --json` prints valid JSON, `neuron lighting list` stopped asking "Did you mean list?", missing subcommands under `--json` give a short error, and `brightness` / `feel brightness` accept `--pid`.
-- **stale device readouts and previews.** unread DPI stages, active stage, idle timer, lift-off, and game mode clear on device switch or read failure so old numbers can't get written back. effect catalogue previews render through the live pattern engine. (#52)
-- **Chroma, updater, and policies.** empty-body Chroma `PUT` requests succeed, update manifest cache writes stay atomic, pause-writes and workplace policies apply consistently across more paths (including held VIA brightness, Switch Pro setup, and outbound OpenRGB), and Windows tells you directly at launch when a broken policy blocks startup.
+### everyday improvements
+
+- **whiteboard.** draw smoother curves and pause or draw `~` to snap a stroke into a line, arrow, box, or oval. undo or redo up to 64 steps and copy the annotated screen or just your selection. Luma-T shades ink accents and tidies clashing swatches. ink lasts for the session.
+- **a more responsive app.** settings and sliders keep responding while lighting saves and device updates run. neuron does less work in the background, frees whiteboard memory when hidden, and shuts down faster.
+- **mouse settings and macros.** choose the active scroll stage directly on supported mice. DPI stages save with your profile, and on the Basilisk V3 X, saved lift-off distance returns after a battery swap. active HyperShift bindings take priority. Python keyboard macros work in more games, and pressing a bound macro again restarts it.
+- **pause and workplace settings.** pausing device writes takes effect immediately. organisations can restrict macros, device writes, and lighting. see active restrictions under `STARTUP & SAFETY`.
+
+### more hardware to try
+
+experimental support covers Logitech HID++, QMK/VIA, Windows Dynamic Lighting, lighting on supported OEM devices, lighting and fan controls for the Razer Laptop Cooling Pad, and Sensa vibration on the Kraken V4 Pro. [Hardware status](docs/STATUS.md)
+
+### command line
+
+- Check USB and Bluetooth with `neuron universal doctor`, inspect hardware with `neuron universal forensics`, or pair a Wii U Pro with `neuron universal pair-wiimote`.
+- `neuron lighting --json` returns valid JSON. `brightness` and `feel brightness` accept a product ID with `--pid`.
 
 ### thanks
-thanks to @NYCDrifter (#53) for the Razer Laptop Cooling Pad report, which brought both the pad support and the broader non-mouse Razer fixes.
+
+thanks to @NYCDrifter for the cooling pad report (#53) and @bettmitkasten-cell for the Basilisk V3 X testing and fixes (#38, #59).
 
 ## 0.2.5 · 2026-12-21
 cleaner clicks, sharper Audio Meter, steadier whiteboard. HyperShift swallows mouse buttons and wheel properly, macros stop looping back into Raw Input, Audio Meter gets a 24-band overhaul, and whiteboard drops its cursor/lifecycle freezes.
@@ -47,14 +37,14 @@ cleaner clicks, sharper Audio Meter, steadier whiteboard. HyperShift swallows mo
 - **Audio Meter 24-band overhaul.** adds 24-band spectrum and spectral-flux onset detection with EQ, mirror, bands, pulse, and peak-hold modes, plus gravity peak caps, pulse wavefronts, focus spotlight, and feathered bands (unit/CI-tested; live WASAPI loopback + keyboard output experimental).
 
 ### better
-- **hardening and performance.** tighter RAWINPUT bounds and wheel reads, blocked HTTPS redirect downgrades in the updater, hardened WebSocket/OBS/Chroma parsing and DNS concurrency bounds, `engram::stability` Schur-coordinate solver with NaN guards, `macro_host` poison recovery, non-finite shader guards, and reused `RenderScratch` / `WriterCore` buffers.
+- **hardening and performance.** tighter input, updater, and local-server checks, with less work per rendered frame.
 
 ### fixed
 - **HyperShift mouse and wheel swallowing.** Right Click now claims conditionally behind HyperShift, software-latched layers swallow mouse, wheel, and key binds like physical holds, and teardown clears latched state atomically. (#38, #48)
-- **duplicate macro keys.** stamped synthetic `SendInput` mouse events and Python macro outputs, and filtered `hdev == 0` / synthetic events out of Raw Input so macros no longer loop back or poison mouse attribution. (#38, #48)
+- **duplicate macro keys.** macro input no longer loops back and triggers twice. (#38, #48)
 - **lift-off distance readout.** unselected (`—`) when unread instead of showing `LOW`, with any saved intent beside the dash (`— (saved: medium)`), plus error logging on read failures. (#38, #48)
 - **DPI flash custom colour.** replaced the bare hex field with the shared colour picker (swatches, prism wheel, inline hex validation). (#38, #48)
-- **whiteboard.** prevents cursor lockup and stuck-hold freezes on activation, makes `WB_STATE` lifecycle and overlay teardown atomic, offloads `board.toml` saves off the mutex, pumps thread messages, syncs palette hover/active/veiled state, hoists ichor preview, and centers preset labels.
+- **whiteboard.** fixes cursor lockups, stuck holds, and freezes on open, with smoother saves and clearer palette states.
 
 ### thanks
 thanks to @bettmitkasten-cell (#38, #48) for testing v0.2.4 on the Basilisk V3 X HyperSpeed and reporting the HyperShift swallowing, duplicate macro key, lift-off readout, and colour picker bugs.

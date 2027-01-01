@@ -310,15 +310,15 @@ pub fn verify_and_extract_zip_with_progress(
             if entry.is_symlink() || entry.is_dir() {
                 continue;
             }
-            let Some(rel) = sanitize_archive_entry_path(entry.name())? else {
+            let Some(rel) = sanitize_archive_entry_path(&entry.name().context("read catalog ZIP entry name")?)? else {
                 continue;
             };
             if entry.size() > MAX_FILE_BYTES {
-                bail!("catalog entry exceeds {MAX_FILE_BYTES} bytes: {}", entry.name());
+                bail!("catalog entry exceeds {MAX_FILE_BYTES} bytes: {}", rel.display());
             }
             let dest = staging.join(&rel);
             if !dest.starts_with(&staging) {
-                bail!("catalog entry escaped staging directory: {}", entry.name());
+                bail!("catalog entry escaped staging directory: {}", rel.display());
             }
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).context("create catalog subdirectory")?;
@@ -336,7 +336,7 @@ pub fn verify_and_extract_zip_with_progress(
                 written_entry += n as u64;
                 total_written += n as u64;
                 if written_entry > MAX_FILE_BYTES {
-                    bail!("catalog entry expanded past {MAX_FILE_BYTES} bytes: {}", entry.name());
+                    bail!("catalog entry expanded past {MAX_FILE_BYTES} bytes: {}", rel.display());
                 }
                 if total_written > MAX_EXTRACTED_BYTES {
                     bail!("catalog expanded past {MAX_EXTRACTED_BYTES} bytes");

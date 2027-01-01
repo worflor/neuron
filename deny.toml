@@ -27,15 +27,25 @@ allow = [
     "BSL-1.0",
     "Unicode-3.0",
     "OpenSSL",
+    "GPL-3.0-only",
+    "MPL-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "CDLA-Permissive-2.0",
 ]
+
+# Unpublished workspace crates have custom work notices in their license files.
+# The license_boundary tests verify those files and source headers.
+[licenses.private]
+ignore = true
 
 # ── bans ───────────────────────────────────────────────────────────────────────────────
 [bans]
 # Warn (don't fail) on duplicate versions — common in the Rust ecosystem and sometimes
 # unavoidable (e.g. syn 1 vs syn 2 during a migration period).
 multiple-versions = "warn"
-# No wildcard path deps.
+# Only unpublished local path dependencies may omit a version.
 wildcards = "deny"
+allow-wildcard-paths = true
 # Highlight all duplicates in output for manual review.
 highlight = "all"
 # Specific crates that are known to cause issues or have better alternatives.

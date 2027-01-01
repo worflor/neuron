@@ -1,6 +1,6 @@
 # Nintendo Controllers — Hardware R&D & First-Party Architecture
 
-**Status:** live Windows 11 hardware verification completed for Switch Pro USB (`057E:2009`, including cold wake with Steam closed) and Wii U Pro Bluetooth (`057E:0330`) on 2026-12-30; Switch Pro Bluetooth, Joy-Con L/R, and Balance Board remain experimental. See [`docs/STATUS.md`](../STATUS.md) for what ships today.
+**Status:** Switch Pro USB (`057E:2009`, including cold wake with Steam closed) and Wii U Pro Bluetooth (`057E:0330`) ran live on Windows 11 on 2026-12-30. Switch Pro Bluetooth reported live input and accepted padded rumble reports on 2027-01-01. Switch Pro Bluetooth reconnect, Joy-Con L/R, and Balance Board remain experimental. See [`docs/STATUS.md`](../STATUS.md) for what ships today.
 
 ## 1. Nintendo's Controller Philosophy (20 Years of One Lineage)
 

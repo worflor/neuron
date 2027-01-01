@@ -42,7 +42,7 @@ pub fn package_payload(platform: Platform, package: &Path) -> std::io::Result<BT
             for i in 0..zip.len() {
                 let mut e = zip.by_index(i).map_err(std::io::Error::other)?;
                 if e.is_file() {
-                    let name = e.name().replace('\\', "/");
+                    let name = e.name().map_err(std::io::Error::other)?.replace('\\', "/");
                     add(&name, &mut e)?;
                 }
             }

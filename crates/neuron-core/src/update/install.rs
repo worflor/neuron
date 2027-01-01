@@ -189,7 +189,7 @@ pub fn extract_script(platform: Platform, package: &Path, work: &Path) -> std::i
         let mut zip = zip::ZipArchive::new(std::fs::File::open(package)?).map_err(std::io::Error::other)?;
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i).map_err(std::io::Error::other)?;
-            let name = entry.name().to_string();
+            let name = entry.name().map_err(std::io::Error::other)?.into_owned();
             take(&name, &mut entry)?;
         }
     } else {

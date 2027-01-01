@@ -115,6 +115,16 @@ pub const SWITCH_SPI_MAX_READ: u8 = 0x1D;
 pub const SWITCH_BT_SUBCMD_LEN: usize = 49;
 /// Official Switch USB HID subcommand output report length (`0x01` + 63 bytes).
 pub const SWITCH_USB_SUBCMD_LEN: usize = 64;
+// Windows reads need room for the collection's largest report, including the
+// 362-byte report declared by the Switch Pro Bluetooth collection.
+fn switch_input_buf(transport: &dyn Transport, report_id: u8) -> Vec<u8> {
+    let len = transport
+        .input_report_len(report_id)
+        .unwrap_or(0)
+        .max(transport.input_report_max_len())
+        .max(64);
+    vec![0u8; len]
+}
 
 /// Neutral 8-byte HD Rumble frame (left 320/160 Hz @ 0.0 + right 320/160 Hz @ 0.0).
 pub const SWITCH_NEUTRAL_RUMBLE: [u8; 8] = [0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40];
@@ -1860,7 +1870,7 @@ impl SwitchControllerBackend {
         let _wire = wire.as_ref().map(|w| w.acquire());
         let args = switch_spi_read_args(addr, len);
         self.write_subcommand_unlocked(SWITCH_SUBCMD_SPI_READ, &args)?;
-        let mut buf = [0u8; 64];
+        let mut buf = switch_input_buf(self.transport.as_ref(), SWITCH_IN_SUBCMD_REPLY);
         for _ in 0..12 {
             let n = self.transport.read_input(&mut buf, 40)?.min(buf.len());
             if let Some(payload) = parse_switch_spi_reply(&buf[..n], addr, len) {
@@ -1933,7 +1943,7 @@ impl SwitchControllerBackend {
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
         self.write_subcommand_unlocked(SWITCH_SUBCMD_REQ_DEV_INFO, &[])?;
-        let mut buf = [0u8; 64];
+        let mut buf = switch_input_buf(self.transport.as_ref(), SWITCH_IN_SUBCMD_REPLY);
         for _ in 0..12 {
             let n = self.transport.read_input(&mut buf, 40)?.min(buf.len());
             if let Some(info) = parse_switch_device_info(&buf[..n]) {
@@ -1975,7 +1985,7 @@ impl SwitchControllerBackend {
         crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(VID_NINTENDO))?;
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
-        let mut reply = [0u8; 64];
+        let mut reply = switch_input_buf(self.transport.as_ref(), SWITCH_IN_USB_REPLY);
         for pkt in SWITCH_USB_HANDSHAKE_SEQ {
             self.transport.write_output(&pkt)?;
             // `0x80 0x04` (ForceUSB) starts streaming and does not emit an `0x81` ACK.
@@ -2063,8 +2073,18 @@ impl SwitchControllerBackend {
         let r = encode_hd_rumble_side(right_hz, right_amp);
         let rumble = [l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]];
         let pkt = build_switch_rumble_only(self.next_counter(), rumble);
-        self.transport.write_output(&pkt)
+        write_switch_rumble(self.transport.as_ref(), &pkt)
     }
+}
+
+// Switch Pro Bluetooth rejects a short 0x10 report and accepts it padded to 49 bytes.
+fn write_switch_rumble(transport: &dyn Transport, pkt: &[u8; 10]) -> Result<()> {
+    let len = transport.output_report_len(SWITCH_OUT_RUMBLE).unwrap_or(pkt.len());
+    anyhow::ensure!((pkt.len()..=SWITCH_USB_SUBCMD_LEN).contains(&len),
+        "invalid Switch rumble report length {len}");
+    let mut buf = [0u8; SWITCH_USB_SUBCMD_LEN];
+    buf[..pkt.len()].copy_from_slice(pkt);
+    transport.write_output(&buf[..len])
 }
 
 type SwitchRumbleWriter = Box<dyn Fn(&[u8; 10]) -> bool + Send + Sync>;
@@ -2106,7 +2126,7 @@ impl SwitchHdRumbleSink {
             };
             let wire = tx.wire_lock();
             let _wire = wire.as_ref().map(|w| w.acquire());
-            tx.write_output(pkt).is_ok()
+            write_switch_rumble(tx.as_ref(), pkt).is_ok()
         })
     }
 
@@ -2204,7 +2224,7 @@ impl CapabilityBackend for SwitchControllerBackend {
     fn read_battery(&self) -> Option<BatteryInfo> {
         let wire = self.transport.wire_lock();
         let _wire = wire.as_ref().map(|w| w.acquire());
-        let mut buf = [0u8; 64];
+        let mut buf = switch_input_buf(self.transport.as_ref(), SWITCH_IN_STANDARD_FULL);
         for _ in 0..4 {
             let n = self.transport.read_input(&mut buf, 50).ok()?.min(buf.len());
             if let Some(rep) = parse_switch_standard_report(&buf[..n]) {
@@ -2581,7 +2601,7 @@ pub fn reconcile_connected_controllers() {
             };
             let tx: Arc<dyn Transport> = tx.into();
             let is_bt = crate::transport::is_bluetooth_path(&d.path);
-            let mut buf = [0u8; 64];
+            let mut buf = switch_input_buf(tx.as_ref(), SWITCH_IN_STANDARD_FULL);
             let mut streaming = tx
                 .read_input(&mut buf, 120)
                 .is_ok_and(|n| n > 0 && buf[0] == SWITCH_IN_STANDARD_FULL);
@@ -2643,6 +2663,8 @@ pub fn schedule_reconcile() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SWITCH_BT_INPUT_REPORT_LEN: usize = 362;
 
     #[test]
     fn wiimote_pin_reverses_host_or_device_mac_and_blocks_wiiu_guest_mode() {
@@ -2861,6 +2883,9 @@ mod tests {
             fn output_report_len(&self, report_id: u8) -> Option<usize> {
                 (report_id == SWITCH_OUT_SUBCMD).then_some(SWITCH_BT_SUBCMD_LEN)
             }
+            fn input_report_len(&self, _report_id: u8) -> Option<usize> {
+                Some(SWITCH_BT_INPUT_REPORT_LEN)
+            }
             fn set_feature(&self, _buf: &[u8]) -> Result<()> { Ok(()) }
             fn get_feature(&self, _buf: &mut [u8]) -> Result<usize> { Ok(0) }
             fn write_output(&self, buf: &[u8]) -> Result<()> {
@@ -2895,6 +2920,10 @@ mod tests {
                 Ok(())
             }
             fn read_input(&self, buf: &mut [u8], _timeout_ms: u32) -> Result<usize> {
+                // Windows fails a HID read whose buffer is smaller than the declared report.
+                if buf.len() < SWITCH_BT_INPUT_REPORT_LEN {
+                    bail!("ERROR_INVALID_PARAMETER: buffer {} < declared {SWITCH_BT_INPUT_REPORT_LEN}", buf.len());
+                }
                 if let Some(rep) = self.pending_reply.lock().unwrap().take() {
                     let n = rep.len().min(buf.len());
                     buf[..n].copy_from_slice(&rep[..n]);
@@ -2926,6 +2955,74 @@ mod tests {
         assert_eq!(cal.right_stick.unwrap().x_center, 1977);
         assert_eq!(cal.imu.unwrap().gyro_origin, [10, 20, 30]);
         assert_eq!(*tx.max_write_seen.lock().unwrap(), SWITCH_BT_SUBCMD_LEN);
+    }
+
+    #[test]
+    fn switch_bt_hid_rumble_and_reads_match_declared_collection_lengths() {
+        use std::sync::Mutex;
+        struct BtLengthTransport {
+            writes: Mutex<Vec<Vec<u8>>>,
+            reply: Mutex<Option<Vec<u8>>>,
+        }
+        impl Transport for BtLengthTransport {
+            fn input_report_max_len(&self) -> usize {
+                SWITCH_BT_INPUT_REPORT_LEN
+            }
+            fn input_report_len(&self, _report_id: u8) -> Option<usize> {
+                Some(SWITCH_BT_INPUT_REPORT_LEN)
+            }
+            fn output_report_len(&self, report_id: u8) -> Option<usize> {
+                (report_id == SWITCH_OUT_SUBCMD || report_id == SWITCH_OUT_RUMBLE)
+                    .then_some(SWITCH_BT_SUBCMD_LEN)
+            }
+            fn set_feature(&self, _buf: &[u8]) -> Result<()> { Ok(()) }
+            fn get_feature(&self, _buf: &mut [u8]) -> Result<usize> { Ok(0) }
+            fn write_output(&self, buf: &[u8]) -> Result<()> {
+                if buf.len() > SWITCH_BT_SUBCMD_LEN {
+                    bail!("oversized BT write: {}", buf.len());
+                }
+                if buf.first() == Some(&SWITCH_OUT_RUMBLE) && buf.len() < SWITCH_BT_SUBCMD_LEN {
+                    bail!("ERROR_INVALID_PARAMETER: 0x10 packet {} < 49", buf.len());
+                }
+                self.writes.lock().unwrap().push(buf.to_vec());
+                Ok(())
+            }
+            fn read_input(&self, buf: &mut [u8], _timeout_ms: u32) -> Result<usize> {
+                if buf.len() < SWITCH_BT_INPUT_REPORT_LEN {
+                    bail!("ERROR_INVALID_PARAMETER: buffer {} < declared", buf.len());
+                }
+                if let Some(rep) = self.reply.lock().unwrap().take() {
+                    let n = rep.len().min(buf.len());
+                    buf[..n].copy_from_slice(&rep[..n]);
+                    return Ok(n);
+                }
+                bail!("no reply")
+            }
+        }
+
+        let tx = Arc::new(BtLengthTransport {
+            writes: Mutex::new(Vec::new()),
+            reply: Mutex::new(None),
+        });
+        let backend = SwitchControllerBackend::new(tx.clone(), NintendoModel::SwitchPro);
+
+        backend.send_hd_rumble(160.0, 0.5, 160.0, 0.5).unwrap();
+        {
+            let writes = tx.writes.lock().unwrap();
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0][0], SWITCH_OUT_RUMBLE);
+            assert_eq!(writes[0].len(), SWITCH_BT_SUBCMD_LEN);
+        }
+
+        // A Bluetooth `0x21` device-info reply must be read into a declared-size buffer.
+        let mut info_rep = vec![0u8; SWITCH_BT_INPUT_REPORT_LEN];
+        info_rep[0] = SWITCH_IN_SUBCMD_REPLY;
+        info_rep[13] = 0x82;
+        info_rep[14] = SWITCH_SUBCMD_REQ_DEV_INFO;
+        info_rep[19..25].copy_from_slice(&[0x98, 0xB6, 0xE9, 0x11, 0x22, 0x33]);
+        *tx.reply.lock().unwrap() = Some(info_rep);
+        let info = backend.read_device_info().unwrap();
+        assert_eq!(info.bt_mac, [0x98, 0xB6, 0xE9, 0x11, 0x22, 0x33]);
     }
 
     #[test]
@@ -3269,11 +3366,11 @@ mod tests {
                 // Enable IMU (0x40 0x01) and verify live ~1.0G gravity + calibrated gyro.
                 sw.set_imu_enabled(true).expect("0x40 enable IMU");
                 std::thread::sleep(std::time::Duration::from_millis(60));
-                let mut buf = [0u8; 64];
+                let mut buf = switch_input_buf(sw.transport.as_ref(), SWITCH_IN_STANDARD_FULL);
                 let mut got_imu = false;
                 for _ in 0..16 {
                     if let Ok(n) = sw.transport.read_input(&mut buf, 40) {
-                        if let Some(rep) = parse_switch_standard_report(&buf[..n]) {
+                        if let Some(rep) = parse_switch_standard_report(&buf[..n.min(buf.len())]) {
                             let s0 = rep.imu_samples[0];
                             if s0.accel_x != 0 || s0.accel_y != 0 || s0.accel_z != 0 {
                                 let (ag, gd) = if let Some(im) = cal.imu {

@@ -361,7 +361,7 @@ fn key_name_for_usage(usage: u8) -> Option<String> {
 /// export kinds are ZIPs; we route by which member files are present.
 pub fn import_export_bytes(bytes: &[u8]) -> Result<Imported> {
     let archive = ImportArchive::open(bytes)?;
-    let has_device_info = archive.zip.file_names().any(|n| n.ends_with("DeviceInfo.xml"));
+    let has_device_info = archive.member_names().any(|n| n.ends_with("DeviceInfo.xml"));
     if has_device_info {
         parse_synapse3(archive)
     } else {
@@ -380,7 +380,7 @@ fn parse_synapse3(mut archive: ImportArchive<'_>) -> Result<Imported> {
     let mut out = Imported::default();
 
     // ── identity: DeviceInfo.xml + the profile name ──────────────────────────────────────────
-    let device_info = archive.zip.file_names().find(|n| n.ends_with("DeviceInfo.xml")).map(str::to_owned);
+    let device_info = archive.member_names().find(|n| n.ends_with("DeviceInfo.xml")).map(std::borrow::Cow::into_owned);
     if let Some(info) = archive.read_optional(device_info.as_deref())? {
         let name = scalar(&info, "Name");
         let pid = scalar(&info, "Product_ID");
@@ -392,10 +392,10 @@ fn parse_synapse3(mut archive: ImportArchive<'_>) -> Result<Imported> {
         }
     }
     // The profile name lives in Profiles/<guid>.xml; use it for the Neuron profile name.
-    let profile_member = archive.zip
-        .file_names()
+    let profile_member = archive
+        .member_names()
         .find(|n| n.contains("Profiles/") && n.ends_with(".xml"))
-        .map(std::string::ToString::to_string);
+        .map(std::borrow::Cow::into_owned);
     let profile_name = archive.read_optional(profile_member.as_deref())?
         .and_then(|xml| scalar(&xml, "Name"));
     out.profile.name = profile_name
@@ -403,10 +403,10 @@ fn parse_synapse3(mut archive: ImportArchive<'_>) -> Result<Imported> {
         .unwrap_or_else(|| "synapse-import".to_string());
 
     // ── features: dispatch each Features/<profile>/<guid>.xml on its stable GUID ──────────────
-    let feature_members: Vec<String> = archive.zip
-        .file_names()
+    let feature_members: Vec<String> = archive
+        .member_names()
         .filter(|n| n.contains("Features/") && n.ends_with(".xml"))
-        .map(std::string::ToString::to_string)
+        .map(std::borrow::Cow::into_owned)
         .collect();
 
     let mut total_mapping_blocks = 0usize;
@@ -464,10 +464,10 @@ fn parse_chroma_effects(mut archive: ImportArchive<'_>) -> Result<Imported> {
 
     // One or more lighting XMLs (named by GUID). Ingest each into the profile's lighting fields;
     // the last static frame wins (these exports are typically one effect file).
-    let members: Vec<String> = archive.zip
-        .file_names()
+    let members: Vec<String> = archive
+        .member_names()
         .filter(|n| n.ends_with(".xml"))
-        .map(std::string::ToString::to_string)
+        .map(std::borrow::Cow::into_owned)
         .collect();
     if members.is_empty() {
         anyhow::bail!("no XML inside .ChromaEffects archive");
@@ -1431,6 +1431,10 @@ impl<'a> ImportArchive<'a> {
         }
     }
 
+    fn member_names(&self) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
+        self.zip.file_names().filter_map(Result::ok)
+    }
+
     fn read_member(&mut self, name: &str) -> Result<Option<String>> {
         let Ok(file) = self.zip.by_name(name) else { return Ok(None) };
         if file.size() > MAX_MEMBER_BYTES {
@@ -1457,19 +1461,25 @@ fn scalar(xml: &str, tag: &str) -> Option<String> {
     use quick_xml::events::Event;
     use quick_xml::Reader;
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-    let mut buf = Vec::new();
     let mut in_tag = false;
+    let mut text = String::new();
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) if e.name().as_ref() == tag.as_bytes() => in_tag = true,
+        match reader.read_event() {
             Ok(Event::Text(t)) if in_tag => {
-                return t
-                    .unescape()
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
+                text.push_str(&t.decode().ok()?);
             }
+            Ok(Event::GeneralRef(reference)) if in_tag => {
+                if let Some(ch) = reference.resolve_char_ref().ok()? {
+                    text.push(ch);
+                } else {
+                    let name = reference.decode().ok()?;
+                    text.push_str(quick_xml::escape::resolve_xml_entity(&name)?);
+                }
+            }
+            Ok(_) if !text.trim().is_empty() => {
+                return Some(text.trim().to_owned());
+            }
+            Ok(Event::Start(e)) if e.name().as_ref() == tag.as_bytes() => in_tag = true,
             Ok(Event::End(e)) if e.name().as_ref() == tag.as_bytes() => {
                 // Start immediately followed by End (e.g. `<Active />` was Empty; an empty
                 // `<Tag></Tag>` lands here) -> no text.
@@ -1479,7 +1489,6 @@ fn scalar(xml: &str, tag: &str) -> Option<String> {
             Err(_) => return None,
             _ => {}
         }
-        buf.clear();
     }
 }
 
@@ -1578,6 +1587,13 @@ fn visit_blocks(
             Ok(Event::Text(t)) => {
                 if capture_depth.is_some()
                     && !push_captured(&mut current, &String::from_utf8_lossy(t.as_ref()), max_block_bytes)
+                {
+                    return Ok(ScanStop::BlockTooLarge);
+                }
+            }
+            Ok(Event::GeneralRef(reference)) => {
+                if capture_depth.is_some()
+                    && !push_tag(&mut current, "&", reference.as_ref(), ";", max_block_bytes)
                 {
                     return Ok(ScanStop::BlockTooLarge);
                 }
@@ -1727,6 +1743,13 @@ mod tests {
         assert_eq!(blocks.len(), 2);
         assert_eq!(scalar(&blocks[0], "X").as_deref(), Some("1"));
         assert_eq!(scalar(&blocks[1], "X").as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn scalar_preserves_escaped_text_through_block_scanning() {
+        let blocks = split_blocks("<S><Name>A &amp; B &#x2192; C</Name></S>", "S");
+        assert_eq!(scalar(&blocks[0], "Name").as_deref(), Some("A & B → C"));
+        assert_eq!(scalar("<Name>&unknown;</Name>", "Name"), None);
     }
 
     #[test]

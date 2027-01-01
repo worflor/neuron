@@ -3154,6 +3154,7 @@ devices = ["057e:2009"]
 grade = "live"
 evidence = [
   { kind = "live", date = "2026-12-30", what = "Switch Pro 057e:2009 USB on Windows 11 (fw 3.72, bt_mac DC:68:EB:F3:1A:8A): 0x02 device info, 0x10 read-only SPI colors (#323232/#FFFFFF), stick cal (L center 2058,2116; R center 1952,1987; deadzone 150, range_ratio 3891), IMU cal (gyro_sens 15335), 0x40 0x01 IMU enable (~0.855g first sample, <0.8 dps rest gyro), 0x48/0x10 HD Rumble pulse+stop, and 0x38 Home ring LED pulse+off all verified live; SPI calibration eliminated resting right-stick -0.1 drift." },
+  { kind = "live", date = "2027-01-01", what = "Switch Pro 057e:2009 Bluetooth on Windows 11 (fw 3.72): the HID collection declared 362-byte input and 49-byte output. A full-size read captured 0x30 input and 0x21 device-info and SPI replies. Windows rejected a short 0x10 output report. After a button wake, live_nintendo_hardware_probe read both stick calibrations and live IMU data and sent a padded 0x10 pulse and stop." },
   { kind = "live", date = "2026-09-30", what = "live resting report 30 A8 91 00 80 00 2E 78 7F B9 F7 7B unpacks to sticks (2094, 2039) and (1977, 1983) of 0..4095 with no button held; byte 4 bit 0x80 is the charging-grip flag" },
   { kind = "source", src = "sdl", at = "src/joystick/hidapi/SDL_hidapi_switch.c", what = "SwitchStatePacket layout and 12-bit stick unpacking" },
   { kind = "source", src = "linux-hid-nintendo", at = "drivers/hid/hid-nintendo.c", what = "same byte and bit positions" },
