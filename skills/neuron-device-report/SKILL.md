@@ -211,8 +211,10 @@ neuron compat pack "SHAREABLE_BUNDLE" --out "ATTACHMENT.zip" --json
 
 1. Read `issues/finding-ID.md` for the relevant finding, copy it **outside** the
    bundle (never edit files inside the bundle or its manifest hashes will fail),
-   and fill in the device model, connection mode, expected vs observed
-   behaviour, and any confirmed steps.
+   and fill in the **user-confirmed** retail model, hardware revision (if
+   known), and connection mode separately from OS/Neuron-detected VID/PID or
+   strings (VID/PID alone doesn't always distinguish revisions or shared IDs),
+   along with expected vs observed behaviour and any confirmed steps.
 2. Check existing GitHub issues for duplicates if internet access is available.
    An inventory by itself isn't a bug report; missing support for new hardware
    is usually an `enhancement`. Don't file every generated lead automatically.

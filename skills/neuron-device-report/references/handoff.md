@@ -38,7 +38,9 @@ this public input-capture recipe consequently refuses those Linux collections.
 
 Keep these facts in the ticket:
 
-- Model, VID/PID, hardware revision when observed, connection mode and Neuron/OS build.
+- User-confirmed retail model, hardware revision (when known), and connection
+  mode kept distinct from OS/Neuron-inferred names and VID/PID (shared PIDs and
+  silent hardware revisions exist), plus Neuron/OS build.
 - One expected behaviour and one reproduced discrepancy, or one specific unsupported capability.
 - Relevant dossier interface/finding IDs and descriptor fingerprints; no unique unit IDs.
 - Evidence link/attachment and verified manifest hash list. State if raw input was withheld.
