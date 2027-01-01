@@ -909,7 +909,7 @@ mod tests {
         use std::net::Shutdown;
 
         proptest! {
-            #![proptest_config(ProptestConfig::with_cases(32))]
+            #![proptest_config(ProptestConfig { cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(32), failure_persistence: None, ..ProptestConfig::default() })]
 
             /// Any valid UTF-8 message (including 2-, 3-, and 4-byte codepoints split mid-character
             /// across RFC 6455 fragments and TCP chunks, with optional interleaved Ping frames)
@@ -978,6 +978,19 @@ mod tests {
                         Ok(_) => {}
                     }
                 }
+            }
+        }
+
+        #[test]
+        fn reserved_opcodes_are_rejected_with_invalid_data() {
+            for opcode in [0x3u8, 0x4, 0x7, 0xB, 0xF] {
+                let (mut ws, mut srv) = ws_pair();
+                srv.write_all(&[0x80 | opcode, 0x00]).unwrap();
+                srv.shutdown(Shutdown::Write).unwrap();
+                let err = ws
+                    .poll(Duration::from_millis(200))
+                    .expect_err("reserved opcode must return InvalidData");
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "opcode {opcode:#x}");
             }
         }
     }

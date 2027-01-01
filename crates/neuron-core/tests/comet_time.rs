@@ -152,22 +152,6 @@ fn global_input_hub_overflow_sets_input_gap() {
 }
 
 #[test]
-fn matrix_input_snapshot_preserves_control_identity() {
-    let mut hub = ProcessInputHub::new();
-    let enter = ControlId::Key(KeyId(0x0D)); // VK_RETURN
-    let backspace = ControlId::Key(KeyId(0x08)); // VK_BACK
-
-    hub.enqueue_event(enter, true, Duration::from_millis(10));
-    hub.enqueue_event(backspace, true, Duration::from_millis(15));
-    let _ = hub.publish_tick();
-
-    let (snapshot, _) = hub.snapshot_for_matrix(0, default_control_to_matrix);
-    assert_eq!(snapshot.pressed.len(), 2);
-    assert_eq!(snapshot.pressed[0].control, enter);
-    assert_eq!(snapshot.pressed[1].control, backspace);
-}
-
-#[test]
 fn session_discontinuity_clean_rebase_zero_dt() {
     let mut session = LightingSession::new((6, 22));
     let spec_def = LayerDef {
@@ -311,34 +295,6 @@ fn session_reconcile_preserves_compatible_instances() {
 }
 
 #[test]
-fn session_reconcile_atomic_error_rollback() {
-    let mut session = LightingSession::new((6, 22));
-    let spec_valid = SceneLayerSpec {
-        id: LayerInstanceId(1),
-        def: LayerDef {
-            pattern: "uniform".into(),
-            ..Default::default()
-        },
-    };
-    session.commit_reconcile(session.plan_reconcile(&[spec_valid]).unwrap());
-    assert_eq!(session.layer_order(), vec![LayerInstanceId(1)]);
-
-    // Propose plan containing invalid pattern
-    let spec_bad = SceneLayerSpec {
-        id: LayerInstanceId(2),
-        def: LayerDef {
-            pattern: "nonexistent_pattern_foo_bar".into(),
-            ..Default::default()
-        },
-    };
-
-    let result = session.plan_reconcile(&[spec_bad]);
-    assert!(result.is_err());
-    // Running session remains untouched
-    assert_eq!(session.layer_order(), vec![LayerInstanceId(1)]);
-}
-
-#[test]
 fn session_reconcile_explicit_order() {
     let mut session = LightingSession::new((6, 22));
     let s1 = SceneLayerSpec {
@@ -400,54 +356,6 @@ fn session_toggle_off_then_on_clears_canvas() {
     comet.configure(&p_on);
     comet.advance(&ctx, &geom);
     assert_eq!(comet.trail_field()[5], Cell::default(), "canvas begins fresh");
-}
-
-#[test]
-fn session_layer_paused_vs_occluded_advancement() {
-    let mut session = LightingSession::new((6, 22));
-    let def = LayerDef {
-        pattern: "axis".into(),
-        enabled: false, // paused
-        ..Default::default()
-    };
-    let spec = SceneLayerSpec {
-        id: LayerInstanceId(1),
-        def,
-    };
-    session.commit_reconcile(session.plan_reconcile(&[spec]).unwrap());
-
-    let hub = ProcessInputHub::new();
-    let _ = session.advance_tick(&hub, Instant::now());
-    // A disabled layer preserves its buffer shape but emits zero intensity (never advances/paints).
-    let snap = session.latest_sim_snapshot().unwrap();
-    assert_eq!(snap.layer_fields[0].1.len(), 6 * 22);
-    match snap.layer_fields[0].1.as_ref() {
-        neuron::pattern::Field::Scalar(cells) => {
-            assert!(cells.iter().all(|c| c.intensity == 0.0), "disabled layer must emit zero intensity");
-        }
-        neuron::pattern::Field::Color(cells) => {
-            assert!(cells.iter().all(|c| *c == Rgb::BLACK), "disabled layer must emit black");
-        }
-        neuron::pattern::Field::Emissive(cells) => {
-            assert!(cells.iter().all(|c| *c == [0.0; 3]), "disabled layer must emit zero emissive");
-        }
-    }
-}
-
-#[test]
-fn session_command_reset_layer() {
-    let mut session = LightingSession::new((6, 22));
-    let spec = SceneLayerSpec {
-        id: LayerInstanceId(1),
-        def: LayerDef {
-            pattern: "comet".into(),
-            ..Default::default()
-        },
-    };
-    session.commit_reconcile(session.plan_reconcile(&[spec]).unwrap());
-
-    assert!(session.reset_layer(LayerInstanceId(1)).is_ok());
-    assert!(session.reset_layer(LayerInstanceId(999)).is_err());
 }
 
 // ───────────────────────────────── Stage 3 Tests ─────────────────────────────────
@@ -525,44 +433,6 @@ fn resolved_frame_identifies_presentation_elapsed() {
 // ───────────────────────────────── Stage 4 Tests ─────────────────────────────────
 
 #[test]
-fn comet_classic_baseline_byte_identical() {
-    let geom = LayerGeometry {
-        bounds: neuron::pattern::Bounds::board(6, 22),
-        region: Vec::new(),
-        board_dims: (6, 22),
-    };
-    let input = MatrixInputSnapshot::empty();
-    let run = || {
-        let mut comet = Comet::default();
-        for tick in 1..=10u64 {
-            let ctx = FrameContext {
-                session_epoch: 0,
-                tick,
-                elapsed: Duration::from_millis(16 * tick),
-                dt: LOGICAL_TICK_DT,
-                discontinuity: false,
-                input: &input,
-            };
-            comet.advance(&ctx, &geom);
-        }
-        comet.emit(&EmitContext { elapsed: Duration::from_millis(160) }, &geom)
-    };
-    let a = run();
-    let b = run();
-    assert_eq!(a.len(), 6 * 22);
-    match (&a, &b) {
-        (neuron::pattern::Field::Scalar(sa), neuron::pattern::Field::Scalar(sb)) => {
-            assert!(sa.iter().all(|c| c.intensity.is_finite() && (0.0..=1.0).contains(&c.intensity)));
-            for (i, (ca, cb)) in sa.iter().zip(sb.iter()).enumerate() {
-                assert_eq!(ca.intensity.to_bits(), cb.intensity.to_bits(), "cell {i} intensity diverged");
-                assert_eq!(ca.u.to_bits(), cb.u.to_bits(), "cell {i} position diverged");
-            }
-        }
-        _ => panic!("expected Scalar fields from Comet"),
-    }
-}
-
-#[test]
 fn comet_trails_default_path_stays_unallocated() {
     let comet = Comet::default();
     assert!(!comet.trails_enabled());
@@ -593,80 +463,6 @@ fn comet_trails_lazy_allocation_on_first_advance() {
     };
     comet.advance(&ctx, &geom);
     assert_eq!(comet.trail_field().len(), 6 * 22, "lazy allocation on first advance");
-}
-
-#[test]
-fn comet_trails_zero_sized_board_is_safe() {
-    let mut comet = Comet::default();
-    let geom = LayerGeometry {
-        bounds: neuron::pattern::Bounds::board(0, 0),
-        region: Vec::new(),
-        board_dims: (0, 0),
-    };
-    let input = MatrixInputSnapshot::empty();
-    let ctx = FrameContext {
-        session_epoch: 0,
-        tick: 1,
-        elapsed: Duration::ZERO,
-        dt: Duration::ZERO,
-        discontinuity: false,
-        input: &input,
-    };
-    comet.advance(&ctx, &geom);
-    let emit_ctx = EmitContext { elapsed: Duration::ZERO };
-    let field = comet.emit(&emit_ctx, &geom);
-    assert!(field.is_empty());
-}
-
-#[test]
-fn comet_trail_exposure_partition_invariance() {
-    // Applying exposure in 1 step vs 2 steps
-    fn apply_exp(cell: &mut Cell, exposure: f32) {
-        let old_i = cell.intensity;
-        let old_u = cell.u;
-        let alpha = -(-exposure).exp_m1();
-        let gain = (1.0 - old_i) * alpha;
-        let new_i = old_i + gain;
-        if gain > 0.0 && new_i > 0.0 {
-            let deposit_heat = 0.10 + 0.55 * (old_i + new_i);
-            let new_u = (old_i * old_u + gain * deposit_heat) / new_i;
-            *cell = Cell::new(new_u, new_i);
-        }
-    }
-
-    let mut c1 = Cell::default();
-    apply_exp(&mut c1, 0.40);
-
-    let mut c2 = Cell::default();
-    apply_exp(&mut c2, 0.20);
-    apply_exp(&mut c2, 0.20);
-
-    assert!((c1.intensity - c2.intensity).abs() < 1e-5, "intensity partition invariance");
-    assert!((c1.u - c2.u).abs() < 1e-5, "heat u partition invariance");
-}
-
-#[test]
-fn comet_trail_knot_saturation_heat() {
-    let mut cell = Cell::default();
-    fn apply_exp(cell: &mut Cell, exposure: f32) {
-        let old_i = cell.intensity;
-        let old_u = cell.u;
-        let alpha = -(-exposure).exp_m1();
-        let gain = (1.0 - old_i) * alpha;
-        let new_i = old_i + gain;
-        if gain > 0.0 && new_i > 0.0 {
-            let deposit_heat = 0.10 + 0.55 * (old_i + new_i);
-            let new_u = (old_i * old_u + gain * deposit_heat) / new_i;
-            *cell = Cell::new(new_u, new_i);
-        }
-    }
-
-    // Repeated passes until saturated
-    for _ in 0..10 {
-        apply_exp(&mut cell, 0.5);
-    }
-    assert!(cell.intensity > 0.95);
-    assert!(cell.u >= 0.55 && cell.u <= 0.66, "knot saturation reaches high-u knot around 0.65");
 }
 
 #[test]

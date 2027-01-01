@@ -3421,7 +3421,8 @@ mod tests {
 
     #[test]
     fn voltage_percent_is_monotone_and_bounded_0_to_100() {
-        for flags in [0x00u8, 0x10u8] {
+        // Non-full flags (neither 0x80 nor low-3-bit == 1 simultaneously) follow monotone mV curve.
+        for flags in [0x00u8, 0x80u8, 0x01u8] {
             let mut prev = 0u32;
             for mv in 2500u16..=5000u16 {
                 let pct = voltage_percent(mv, flags);
@@ -3429,6 +3430,10 @@ mod tests {
                 assert!(pct >= prev, "non-monotone at {mv}mV: {pct} < {prev}");
                 prev = pct;
             }
+        }
+        // Full-charge flag (bit 7 + status == 1 -> 0x81) reports 100% even at low mV.
+        for mv in [2500u16, 3600, 4200] {
+            assert_eq!(voltage_percent(mv, 0x81), 100, "full flag 0x81 must report 100% at {mv}mV");
         }
     }
 }

@@ -141,7 +141,7 @@ if ($Mode -eq 'lint') {
     # Supply-chain policy enforcement: cargo-deny checks licenses, advisories, bans, and
     # sources against the policy in deny.toml. Requires `cargo install cargo-deny`.
     if (Get-Command cargo-deny -ErrorAction SilentlyContinue) {
-        Invoke-Gate 'cargo deny' { cargo deny check }
+        Invoke-Gate 'cargo deny' { cargo deny @lock check }
     } else {
         Write-Host "skipped: cargo deny (cargo-deny not installed; cargo install cargo-deny)" -ForegroundColor DarkGray
     }

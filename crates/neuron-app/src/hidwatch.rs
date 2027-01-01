@@ -2431,7 +2431,7 @@ mod tests {
     #[test]
     fn a_partial_contact_while_seating_never_names_the_wrong_plate() {
         let _g = BATCH_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _fast = FastSettle::new(12, 80);
+        let _fast = FastSettle::new(10, 200);
         let (tx, rx) = std::sync::mpsc::channel();
         neuron::confirm::set_sink(Some(tx));
         neuron::confirm::prime_side_plate(NAGA_PID, 4, &plate_label(NAGA_PID, 4));

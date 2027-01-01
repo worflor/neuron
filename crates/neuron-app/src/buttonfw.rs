@@ -462,21 +462,6 @@ mod tests {
     }
 
     #[test]
-    fn arm_hold_and_capture_state_round_trip_with_raii_cleanup() {
-        let _guard = ButtonfwGuard::new();
-        set_hold(Some("test hold reason".into()));
-        assert_eq!(arm_hold().as_deref(), Some("test hold reason"));
-        set_hold(None);
-        assert!(arm_hold().is_none());
-
-        set_rules(Vec::new(), None);
-        capture_started();
-        assert!(want().as_ref().is_some_and(|w| w.capturing));
-        capture_ended();
-        assert!(!want().as_ref().is_some_and(|w| w.capturing));
-    }
-
-    #[test]
     fn set_stance_toggles_pause_gate_while_keeping_input_disarmed() {
         let _guard = ButtonfwGuard::new();
         // Per the input-safety rule, unit tests in the shared binary never arm input.

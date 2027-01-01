@@ -31,10 +31,20 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Count top-level / module-level `static` declarations outside `#[cfg(test)]` items/modules.
-/// Tracks brace depth for each `#[cfg(test)]` item so production statics appearing later in the
-/// same file are never silently skipped.
-fn count_non_test_statics(src_dir: &Path) -> usize {
+/// Count module-level mutable / interior-mutable `static` singletons outside `#[cfg(test)]`.
+/// Read-only `static` lookup tables and function-local statics are excluded so legitimate
+/// static data tables never trigger false-positive CI failures.
+fn count_non_test_mutable_statics(src_dir: &Path) -> usize {
+    const MUT_TOKENS: &[&str] = &[
+        "static mut ",
+        "Mutex",
+        "RwLock",
+        "OnceLock",
+        "LazyLock",
+        "Atomic",
+        "Once<",
+        "Condvar",
+    ];
     let mut files = Vec::new();
     collect_rs_files(src_dir, &mut files);
     let mut total = 0usize;
@@ -72,11 +82,11 @@ fn count_non_test_statics(src_dir: &Path) -> usize {
                 }
                 continue;
             }
-            if trimmed.starts_with("static ")
-                || trimmed.starts_with("pub static ")
-                || trimmed.starts_with("pub(crate) static ")
-                || trimmed.starts_with("pub(super) static ")
-            {
+            let is_module_static = line.starts_with("static ")
+                || line.starts_with("pub static ")
+                || line.starts_with("pub(crate) static ")
+                || line.starts_with("pub(super) static ");
+            if is_module_static && MUT_TOKENS.iter().any(|tok| line.contains(tok)) {
                 total += 1;
             }
         }
@@ -91,14 +101,14 @@ fn count_non_test_statics(src_dir: &Path) -> usize {
 #[test]
 fn integration_test_binary_budget_ratchet() {
     let root = repo_root();
-    let caps: &[(&str, usize)] = &[
-        ("crates/neuron-core/tests", 34),
-        ("crates/neuron-testkit/tests", 7),
-        ("crates/neuron-host/tests", 4),
-        ("crates/neuron-cli/tests", 1),
-        ("crates/engram/tests", 1),
+    let caps: &[(&str, usize, &str)] = &[
+        ("crates/neuron-core/tests", 34, "headless_contracts.rs"),
+        ("crates/neuron-testkit/tests", 7, "compat_adoption.rs"),
+        ("crates/neuron-host/tests", 4, "full_path.rs"),
+        ("crates/neuron-cli/tests", 1, "cli.rs"),
+        ("crates/engram/tests", 1, "integration.rs"),
     ];
-    for &(rel, max_bins) in caps {
+    for &(rel, max_bins, target_harness) in caps {
         let dir = root.join(rel);
         let count = fs::read_dir(&dir)
             .unwrap_or_else(|e| panic!("read {rel}: {e}"))
@@ -111,30 +121,30 @@ fn integration_test_binary_budget_ratchet() {
         assert!(
             count <= max_bins,
             "{rel} has {count} standalone integration test binaries (ratchet cap: {max_bins}); \
-             consolidate into a module inside an existing harness instead of adding another linked binary"
+             add a test module inside `{rel}/{target_harness}` instead of spawning another linked binary"
         );
     }
 }
 
-/// Keep `neuron-host` minimal in global state (<= 9 non-test module-level statics),
-/// and ratchet `neuron-core` and `neuron-app` so mutable singleton count can only go down.
+/// Keep `neuron-host` minimal in mutable global state (<= 2 non-test mutable statics),
+/// and ratchet `neuron-core` and `neuron-app` so mutable singleton count stays bounded.
 #[test]
 fn global_static_ratchet() {
     let root = repo_root();
-    let host_statics = count_non_test_statics(&root.join("crates/neuron-host/src"));
+    let host_statics = count_non_test_mutable_statics(&root.join("crates/neuron-host/src"));
     assert!(
-        host_statics <= 9,
-        "neuron-host must stay global-state-free (found {host_statics} non-test statics, cap 9)"
+        host_statics <= 2,
+        "neuron-host mutable global static ratchet exceeded ({host_statics} > 2); prefer owned state over process-global singletons"
     );
-    let core_statics = count_non_test_statics(&root.join("crates/neuron-core/src"));
+    let core_statics = count_non_test_mutable_statics(&root.join("crates/neuron-core/src"));
     assert!(
-        core_statics <= 260,
-        "neuron-core non-test static ratchet exceeded ({core_statics} > 260); prefer owned state over process-global statics"
+        core_statics <= 140,
+        "neuron-core mutable global static ratchet exceeded ({core_statics} > 140); prefer owned state over process-global singletons"
     );
-    let app_statics = count_non_test_statics(&root.join("crates/neuron-app/src"));
+    let app_statics = count_non_test_mutable_statics(&root.join("crates/neuron-app/src"));
     assert!(
-        app_statics <= 305,
-        "neuron-app non-test static ratchet exceeded ({app_statics} > 305); prefer owned state over process-global statics"
+        app_statics <= 135,
+        "neuron-app mutable global static ratchet exceeded ({app_statics} > 135); prefer owned state over process-global singletons"
     );
 }
 

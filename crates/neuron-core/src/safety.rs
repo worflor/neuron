@@ -363,54 +363,14 @@ mod tests {
     }
 
     #[test]
-    fn gate_write_enforces_pause_policy_and_unknown_vid() {
-        use crate::ambient_workplace::{
-            set_session_workplace_policy, VidPolicy, WorkplacePolicy,
-        };
-        let _r = Restore::acquire();
-        set_writes_paused(false);
-        set_session_workplace_policy(WorkplacePolicy::default());
-        assert!(gate_write(WriteClass::HardwareConfig, Some(0x1532)).is_ok());
-        assert!(gate_write(WriteClass::Lighting, None).is_ok());
-
-        set_writes_paused(true);
-        assert!(gate_write(WriteClass::Lighting, Some(0x1532)).is_err());
-        assert!(gate_write(WriteClass::BlackoutOrRelease, Some(0x1532)).is_err());
-        set_writes_paused(false);
-
-        let mut restricted = WorkplacePolicy::enterprise_restricted();
-        restricted.vid_policy = VidPolicy::AllowList(vec![0x1532]);
-        set_session_workplace_policy(restricted);
-        assert!(gate_write(WriteClass::HardwareConfig, Some(0x1532)).is_err());
-        assert!(gate_write(WriteClass::Lighting, Some(0x1532)).is_ok());
-        assert!(gate_write(WriteClass::BlackoutOrRelease, Some(0x1532)).is_ok());
-        assert!(gate_write(WriteClass::Assistive, Some(0x1532)).is_ok());
-        assert!(gate_write(WriteClass::Lighting, Some(0x046D)).is_err());
-        assert!(gate_write(WriteClass::Lighting, None).is_err());
-        assert!(gate_write(WriteClass::Assistive, None).is_err());
-        set_session_workplace_policy(WorkplacePolicy::default());
-    }
-
-    #[test]
-    fn experimental_hardware_write_gate_defaults_closed() {
-        let _r = Restore::acquire();
-        let saved = std::env::var_os(EXPERIMENTAL_HARDWARE_WRITE_ENV);
-        std::env::remove_var(EXPERIMENTAL_HARDWARE_WRITE_ENV);
-        assert!(gate_experimental_hardware_write("test-relay").is_err());
-        std::env::set_var(EXPERIMENTAL_HARDWARE_WRITE_ENV, "0");
-        assert!(gate_experimental_hardware_write("test-relay").is_err());
-        std::env::set_var(EXPERIMENTAL_HARDWARE_WRITE_ENV, "1");
-        assert!(gate_experimental_hardware_write("test-relay").is_ok());
-        match saved {
-            Some(v) => std::env::set_var(EXPERIMENTAL_HARDWARE_WRITE_ENV, v),
-            None => std::env::remove_var(EXPERIMENTAL_HARDWARE_WRITE_ENV),
-        }
-    }
-
-    #[test]
     fn experimental_hardware_write_rejects_blank_and_false_spellings() {
         let _r = Restore::acquire();
         let saved = std::env::var_os(EXPERIMENTAL_HARDWARE_WRITE_ENV);
+        std::env::remove_var(EXPERIMENTAL_HARDWARE_WRITE_ENV);
+        assert!(
+            gate_experimental_hardware_write("test-relay").is_err(),
+            "unset env must keep experimental hardware writes closed"
+        );
         for off in ["", "0", "false", "FALSE", "False"] {
             std::env::set_var(EXPERIMENTAL_HARDWARE_WRITE_ENV, off);
             assert!(

@@ -38,21 +38,13 @@ Neuron's hardware-safety invariants are verified across **public entry points** 
 
 ## 3. Concurrency & Soundness Verification
 
-Ordinary property tests explore operation sequences on a single thread; they do not systematically cover rare thread interleavings. Neuron combines three layers:
+Neuron combines two production-wired soundness and concurrency layers:
 
-1. **Deterministic Exhaustive Interleaving Explorer (`crates/neuron-testkit/src/interleave.rs`)**:
-   - Zero-dependency, offline-safe DFS schedule explorer that exhaustively walks feasible sequentially consistent thread interleavings, checks safety invariants after every modeled step and liveness invariants at completion, and prints the exact minimal schedule trace on failure.
-   - **Model boundary**: `interleave.rs` explores sequentially consistent operation schedules of modeled synchronization protocols; unlike Loom/CDSChecker, it does **not** simulate weak-memory reorderings permitted by Rust's C11 atomic memory orderings (`Relaxed`/`Acquire`/`Release`) on non-TSO architectures (e.g., ARM64).
-   - **Verified production synchronization models**:
-     - `audio_spectrum` lock-free seqlock (`PUBLISH_SEQ` + `Acquire`/`Release` fences) — proves zero torn multi-field snapshots (with a negative control proving the explorer catches unlocked tearing).
-     - `macro_host` `mark_dead()` vs `try_insert_pending()` (`state -> pending` lock ordering) — proves zero orphaned reply waiters past sidecar death.
-     - `prefs` generation/revision machine (`PREFS_GEN`, `desired_rev`, `persisted_rev`, `failed_rev`) — proves `flush_blocking` never lies on write failure, never hangs on error, and handles `PREFS_GEN` invalidation cleanly.
-     - `writer` pause/stop handshake — proves paused writers terminate on stop without deadlocking or writing after stop.
-2. **Miri Strict-Provenance & Soundness (Nightly CI)**:
+1. **Miri Strict-Provenance & Soundness (Nightly CI)**:
    - `engram` (0 `unsafe` lines) and `neuron-host --no-default-features` (0 `unsafe` lines on Linux) run under `cargo +nightly miri test` with `-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check` in `.github/workflows/nightly.yml`.
    - `crates/neuron-app/src/flight.rs` uses `AtomicPtr<u8>` (preserving pointer provenance) and an RAII `BusyGuard` so a mid-trace panic never permanently leaks a ring slot.
-3. **Failpoints (`crates/neuron-core/src/failpoint.rs`)**:
-   - Zero-cost in release builds; injects deterministic race windows into `macro_host` death-race tests (`macro_host_death_race_*`).
+2. **Failpoints (`crates/neuron-core/src/failpoint.rs`)**:
+   - Zero-cost in release builds; injects deterministic race windows into `macro_host` death-race tests (`macro_host_death_race_*`) against the real production sidecar host.
 
 ---
 
@@ -67,8 +59,7 @@ Individual subsystem tests do not prove compositional recovery when multiple fai
   - `compat_adoption::compositional_multi_fault_disconnect_obstruction_and_emergency_pause`: combines mid-command `ENODEV`, truncated reads, corrupt echo, obstructed disk persistence (directory at target path), and emergency write pause, verifying clean failure and clean recovery once cleared.
   - `prefs::tests::prefs_io_fault_injection_and_recovery`: obstructs `app.toml` with a directory, asserts prompt `flush_blocking() == false` + `last_persist_error().is_some()`, removes obstruction, and verifies full recovery.
 - **Accelerated Lifecycle & Endurance Harnesses**:
-  - `headless_contracts::accelerated_lifecycle_endurance_and_fault_recovery_500_cycles`: 500 rapid cycles of `Engine` layer holds/releases, `Interceptor` remap/press/release, and `salvage::atomic_write` + periodic filesystem obstruction — asserts zero leaked `.tmp` files, zero stuck keys, and intact persisted state.
-  - `full_path::accelerated_host_lifecycle_endurance_1000_cycles`: 1,000 rapid cycles of `Arbiter` surface attach/detach, external session claims, TTL expiry, stale-handle rejection, and sweeps — asserts zero leaked leases (`next_expiry() == None`).
+  - `headless_contracts::accelerated_lifecycle_endurance_and_fault_recovery`: rapid varied cycles of `Engine` layer holds/releases, `Interceptor` remap/press/release, and `salvage::atomic_write` + periodic filesystem obstruction — asserts zero leaked `.tmp` files, zero stuck keys, and intact persisted state.
 
 ---
 
@@ -76,11 +67,10 @@ Individual subsystem tests do not prove compositional recovery when multiple fai
 
 | Lane | Config | Purpose |
 |---|---|---|
-| **Local / Runner Policy** | `.config/nextest.toml`, `validate.ps1` | Process-per-test isolation (`[profile.ci]`: `slow-timeout = 10s`, hard kill `30s`, `leak-timeout = 500ms`, `retries = 0`), JUnit XML, `gui-display`/`py-sidecar` test groups. |
 | **PR Gate** | `.github/workflows/ci.yml` | Least-privilege `permissions: contents: read`; path-based `gate` job; Windows + Linux `validate.ps1` (Linux runs under `xvfb-run -a` with `NEURON_REQUIRE_GUI=1` so the full dual-theme GUI suite executes); PR `clippy` (`-D warnings`) + `cargo-deny`. |
 | **Nightly Deep Lane** | `.github/workflows/nightly.yml` | `PROPTEST_CASES=1000` across `engram`, `neuron-host --lib`, `neuron --lib`, and core contract suites; `cargo deny` + `cargo audit --deny warnings`; feature matrix checks; observational `nightly-miri` job. |
 | **Release Gate** | `.github/workflows/release.yml` | Full validation, signed updates, provenance attestation, and observational `budget_lane` resource-footprint checks. |
-| **Architectural Ratchets** | `crates/neuron-testkit/tests/architecture_invariants.rs` | Enforces `integration_test_binary_budget_ratchet`, `global_static_ratchet` (`neuron-host <= 9`, `neuron-core <= 260`, `neuron-app <= 305`), and `ci_workflows_declare_explicit_permissions`. |
+| **Architectural Ratchets** | `crates/neuron-testkit/tests/architecture_invariants.rs` | Enforces `integration_test_binary_budget_ratchet`, `global_static_ratchet` (`neuron-host <= 2`, `neuron-core <= 140`, `neuron-app <= 135` mutable singletons), and `ci_workflows_declare_explicit_permissions`. |
 
 ---
 
@@ -91,4 +81,4 @@ Honest accounting of what automated Linux/headless tests **do not** prove:
 1. **Windows-only FFI & OS integration**: Win32 HID (`windows_hid.rs`), WASAPI audio (`audio.rs`), `ReplaceFileW` atomic replacement (`salvage::publish_replace_windows`), Chroma shared-memory Win32 sections/events (`adapters/chroma_shm.rs`), Win32 GDI/DWM/overlay/tray/autostart (`neuron-app`), and installer/broker lifecycle scripts (`packaging/windows/test-*.ps1`) require native Windows execution (`./validate.ps1 -Mode full`).
 2. **Physical device firmware quirks**: Synchronous `FirmwareBackend` and `RecordedProtocol` tapes verify protocol framing, verification gates, and known device cohorts, but cannot substitute for live hardware soak testing when adding a brand-new USB PID or firmware revision.
 3. **Full GUI rendering & HiDPI visual checks**: `apptest::gui_tests_in_fresh_processes` requires a live display server (`xvfb-run` on Linux or native Windows desktop) to exercise the parallel worker pool and min-width layout sweeps.
-4. **Weak-memory atomics & full-workspace `cargo-mutants`**: Offline CI uses our built-in sequentially consistent interleaving explorer (`interleave.rs`) and targeted mutation killers. Exhaustive C11 weak-memory-ordering verification (Loom on ARM64-class reorderings) and periodic connected `cargo-mutants --in-diff` runs on `safety`/`writes`/`dialect`/`device`/`hidpp` remain outside the default offline CI lane.
+4. **Weak-memory atomics & full-workspace `cargo-mutants`**: Exhaustive C11 weak-memory-ordering verification (Loom on ARM64-class reorderings) and periodic connected `cargo-mutants --in-diff` runs on `safety`/`writes`/`dialect`/`device`/`hidpp` remain outside the default offline CI lane.

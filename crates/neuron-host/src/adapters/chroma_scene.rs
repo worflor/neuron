@@ -1203,5 +1203,11 @@ mod tests {
         assert!(d_aa.abs() < 1e-6, "d(a,a) must be 0, got {d_aa}");
         assert!((d_ab - d_ba).abs() < 1e-6, "distance must be symmetric: {d_ab} vs {d_ba}");
         assert!((0.0..=1.0).contains(&d_ab), "distance must be in [0,1], got {d_ab}");
+        // 4. Zero-cell scene must handle empty frames without panicking or emitting spurious output.
+        let mut empty_scene = Scene::new(0, SceneConfig::default());
+        let mut out = Vec::new();
+        empty_scene.push(0, &[], &mut out);
+        empty_scene.push(100, &[], &mut out);
+        assert!(out.is_empty());
     }
 }

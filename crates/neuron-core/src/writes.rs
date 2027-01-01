@@ -1981,40 +1981,12 @@ mod tests {
     }
 
     #[test]
-    fn dpi_stages_inverts_the_read_layout() {
-        // Round-trip: build a payload, then decode it with the EXACT read logic from the CLI
-        // (`profile capture`: count at [2], records stride 7 from offset 3) and recover the stages.
-        let stages = [
-            DpiStage::symmetric(400),
-            DpiStage::symmetric(3200),
-            DpiStage::symmetric(6400),
-        ];
-        let p = build_dpi_stages_payload(&stages, 0, Store::Volatile).unwrap();
-        let count = p[2] as usize;
-        let mut recovered = Vec::new();
-        for i in 0..count {
-            let off = 3 + i * 7;
-            let x = (u16::from(p[off + 1]) << 8) | u16::from(p[off + 2]);
-            recovered.push(x);
-        }
-        assert_eq!(recovered, vec![400, 3200, 6400]);
-    }
-
-    #[test]
-    fn dpi_stages_active_clamped_to_count() {
-        let stages = [DpiStage::symmetric(800)];
-        let p = build_dpi_stages_payload(&stages, 9, Store::Volatile).unwrap();
-        assert_eq!(p[1], 1, "active clamps to the last valid stage (wire 1-based: stage 1)");
-    }
-
-    #[test]
-    fn dpi_stages_rejects_empty() {
+    fn dpi_stages_rejects_empty_and_overflow() {
         assert!(build_dpi_stages_payload(&[], 0, Store::Volatile).is_err());
-    }
-
-    #[test]
-    fn dpi_stages_rejects_overflow() {
-        let many = vec![DpiStage::symmetric(800); 10]; // table holds (38-3)/7 = 5
+        // table holds (38-3)/7 = 5; reject both exact max+1 (6) and larger overflows (10).
+        let six = [DpiStage::symmetric(800); 6];
+        assert!(build_dpi_stages_payload(&six, 0, Store::Volatile).is_err());
+        let many = [DpiStage::symmetric(800); 10];
         assert!(build_dpi_stages_payload(&many, 0, Store::Volatile).is_err());
     }
 
@@ -2875,16 +2847,6 @@ mod tests {
         assert_eq!(&sent[0][7..12], &[0x0F, 0x04, 0x01, 0x00, 127]);
         // Read-back brightness: 0x0F/0x84, args=[0x01, 0x00]
         assert_eq!(&sent[1][7..11], &[0x0F, 0x84, 0x01, 0x00]);
-    }
-
-    #[test]
-    fn dpi_stages_rejects_empty_and_max_plus_one() {
-        assert!(build_dpi_stages_payload(&[], 0, Store::Volatile).is_err());
-        let six = [DpiStage::symmetric(800); 6];
-        assert!(
-            build_dpi_stages_payload(&six, 0, Store::Volatile).is_err(),
-            "6 stages (max + 1) must be rejected"
-        );
     }
 
     proptest::proptest! {

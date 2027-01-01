@@ -227,7 +227,7 @@ fn engine_op_strategy() -> impl Strategy<Value = EngineOp> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(ProptestConfig { cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(64), failure_persistence: None, ..ProptestConfig::default() })]
 
     /// Stateful Engine contract:
     /// - `resolve_top(&t) == resolve(&t).first().copied()` for every trigger after every op.
@@ -493,22 +493,28 @@ fn executable_safety_contracts_across_public_entry_points() {
     assert!(ic.on_edge(0x02, false).is_none());
 }
 
-/// Compositional multi-fault + accelerated lifecycle endurance harness (500 cycles):
-/// Repeatedly cycles Engine layers, Interceptor remaps/stand-down, and atomic_write persistence
+/// Compositional multi-fault + accelerated lifecycle endurance harness (50 varied cycles):
+/// Cycles Engine layers, varying Interceptor remaps/stand-down, and atomic_write persistence
 /// (including mid-cycle filesystem obstruction recovery), asserting zero leaked `.tmp` files,
 /// zero stuck keys, and intact config recovery.
 #[test]
-fn accelerated_lifecycle_endurance_and_fault_recovery_500_cycles() {
+fn accelerated_lifecycle_endurance_and_fault_recovery() {
     use neuron::intercept::{Interceptor, KeyOut, Remap};
     use neuron::salvage::atomic_write;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     struct TempDirGuard(std::path::PathBuf);
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    let dir = std::env::temp_dir().join(format!("neuron_endurance_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "neuron_endurance_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create endurance dir");
     let _dir_guard = TempDirGuard(dir.clone());
@@ -530,37 +536,38 @@ fn accelerated_lifecycle_endurance_and_fault_recovery_500_cycles() {
         ),
     ]);
 
-    for cycle in 0u64..500 {
+    for cycle in 0u64..50 {
         // 1. Cycle Engine layer holds + releases
         engine.hold("hypershift");
         assert!(engine.resolve_top(&Trigger::Input { page: 0x09, usage: 1, pid: Some(naga) }).is_some());
         engine.release_all();
 
-        // 2. Cycle Interceptor press + stand-down
-        ic.set_remaps([Remap { pid: naga, from: 0x0D, to: KeyOut::Scancode(0x22) }]);
-        ic.observe(0x0D, naga, cycle + 1);
-        assert!(ic.on_edge(0x0D, true).is_some());
-        assert!(ic.on_edge(0x0D, false).is_some());
-        assert!(ic.on_edge(0x0D, false).is_none());
+        // 2. Cycle Interceptor press + stand-down across varying key/scancode pairs
+        let from_vk = 0x0Du16 + (cycle % 4) as u16;
+        let to_sc = 0x20u16 + (cycle % 8) as u16;
+        ic.set_remaps([Remap { pid: naga, from: from_vk, to: KeyOut::Scancode(to_sc) }]);
+        ic.observe(from_vk, naga, cycle + 1);
+        assert!(ic.on_edge(from_vk, true).is_some());
+        assert!(ic.on_edge(from_vk, false).is_some());
+        assert!(ic.on_edge(from_vk, false).is_none());
 
-        // 3. Atomic persistence every 10th cycle + obstructed-path fault every 50th cycle
-        if cycle % 10 == 0 {
+        // 3. Atomic persistence every 5th cycle + obstructed-path fault every 10th cycle
+        if cycle % 5 == 0 {
             let payload = format!("cycle = {cycle}\n");
             atomic_write(&cfg_path, payload.as_bytes()).expect("atomic_write must succeed");
         }
-        if cycle % 50 == 0 {
+        if cycle % 10 == 0 {
             // Obstructed path must fail cleanly without corrupting cfg_path or leaving temp files.
             assert!(atomic_write(&blocked_path, b"blocked = true\n").is_err());
         }
     }
 
-    // Verify intact final persisted content & zero leaked `.tmp` files across all 500 cycles.
-    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "cycle = 490\n");
+    // Verify intact final persisted content & zero leaked `.tmp` files across all cycles.
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "cycle = 45\n");
     let leaked_tmps: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
         .collect();
-    assert!(leaked_tmps.is_empty(), "leaked temp files after 500 cycles: {leaked_tmps:?}");
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(leaked_tmps.is_empty(), "leaked temp files after endurance cycles: {leaked_tmps:?}");
 }

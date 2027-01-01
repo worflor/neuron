@@ -141,10 +141,20 @@ fn wire_roundtrip_all_articles() {
         assert_eq!(wire_packet.length, t);
         assert_eq!(wire_packet.blocks.len(), packet.blocks.len());
 
-        // K,G values survive wire roundtrip (f32 precision)
+        // Seeds, RMS, and decoded trajectory survive wire roundtrip (K/G stored at f32 precision)
         for (orig, wire) in packet.blocks.iter().zip(wire_packet.blocks.iter()) {
             assert_eq!(orig.mode, wire.mode);
             assert_eq!(orig.length, wire.length);
+            assert_eq!(orig.seed1, wire.seed1);
+            assert_eq!(orig.seed2, wire.seed2);
+            assert_eq!(orig.pair_rms, wire.pair_rms);
+        }
+        let orig_dec = decode(&packet);
+        let wire_dec = decode(&wire_packet);
+        assert_eq!(orig_dec.len(), wire_dec.len());
+        for (a, b) in orig_dec.iter().zip(wire_dec.iter()) {
+            let tol = 1e-3 + 2e-4 * a.abs().max(b.abs());
+            assert!((a - b).abs() < tol, "{name}: wire decode drift {a} vs {b}");
         }
 
         // Compact wire roundtrip

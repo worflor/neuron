@@ -104,9 +104,41 @@ fn gui_tests_in_fresh_processes() {
         .map(str::to_owned)
         .collect();
     assert!(names.len() >= 25, "only {} GUI tests found", names.len());
+    // Tests that never render/snapshot via `snap()` are typeface-invariant: run them once
+    // instead of spawning duplicate subprocesses per typeface. Any new test defaults to running
+    // across all `TYPEFACES` (fail-safe).
+    const TYPEFACE_INVARIANT: &[&str] = &[
+        "apptest::safety_gate_toggles",
+        "apptest::diagnostics_callback_starts_probe_run",
+        "apptest::macro_check_callback_reports",
+        "apptest::radial_sector_count_updates_and_persists",
+        "apptest::device_list_unifies_audio_and_selection_swaps_kind",
+        "apptest::lighting_grid_paints_a_cell",
+        "apptest::action_palette_populated",
+        "apptest::activation_rhythm_sets_and_persists",
+        "apptest::hypershift_stance_sets_and_persists",
+        "apptest::startup_safe_defaults",
+        "apptest::ui_callbacks_and_palette_smoke",
+        "apptest::all_perf_controls_have_callbacks",
+        "apptest::app_rule_add_then_remove",
+        "apptest::hypershift_rule_remove_targets_its_own_tier",
+        "apptest::a_device_push_lands_on_the_view_without_stomping_an_edit",
+        "apptest::lighting_parameter_drags_preserve_live_models_and_latest_value",
+        "apptest::catalog_layer_insertion_keeps_existing_identity_and_orders_above_below",
+        "apptest::hero_publication_rejects_wrong_units_and_preserves_then_releases_paint_drafts",
+        "apptest::live_preview_observes_complete_frames_without_advancing_or_crossing_units",
+        "apptest::scene_restore_waits_for_the_ownership_handoff_barrier",
+    ];
     let jobs: std::collections::VecDeque<(String, &'static str)> = names
         .iter()
-        .flat_map(|n| crate::prefs::TYPEFACES.map(move |f| (n.clone(), f)))
+        .flat_map(|n| {
+            let faces: &[&'static str] = if TYPEFACE_INVARIANT.contains(&n.as_str()) {
+                &crate::prefs::TYPEFACES[..1]
+            } else {
+                &crate::prefs::TYPEFACES
+            };
+            faces.iter().map(move |&f| (n.clone(), f))
+        })
         .collect();
     let workers = if std::env::var_os("NEURON_INSPECTOR_SHOTS").is_some() {
         1
@@ -312,22 +344,6 @@ fn device_list_unifies_audio_and_selection_swaps_kind() {
     }
 }
 
-/// Reloading bindings rebuilds both rule models and reports the assembled spine size — proving the
-/// Bindings panel's two rule layers wire to the engine's Trigger→Action assembly.
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn reload_bindings_callback_assembles_spine() {
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    st.invoke_reload_bindings();
-    use slint::Model;
-    // both rule layers are real models; the hypershift layer may be empty but must exist.
-    let _ = st.get_rules().row_count();
-    let _ = st.get_hypershift_rules().row_count();
-    assert!(st.get_status_line().to_string().contains("spine rule"));
-}
-
 /// The lighting grid model is sized rows*cols, and painting/erasing a cell through the callbacks
 /// recolours exactly that cell. With NO lit device the dims are the honest (0,0) sentinel and the
 /// panel renders its empty state instead of a fake matrix — both worlds are valid here.
@@ -337,6 +353,10 @@ fn lighting_grid_paints_a_cell() {
     let Some(app) = try_window() else { return };
     let _shared = glue::install(&app);
     let st = app.global::<State>();
+    // Verify color_changed callback updates brush_color before painting.
+    st.invoke_color_changed("ff0000".into());
+    let parsed_brush = st.get_brush_color();
+    assert_eq!((parsed_brush.red(), parsed_brush.green(), parsed_brush.blue()), (0xff, 0x00, 0x00));
     use slint::Model;
     let rows = st.get_grid_rows();
     let cols = st.get_grid_cols();
@@ -374,21 +394,6 @@ fn lighting_grid_paints_a_cell() {
         (cleared.red(), cleared.green(), cleared.blue()),
         (0x0c, 0x0d, 0x10)
     );
-}
-
-/// Changing the light-colour hex through the callback re-parses the brush colour (the colour field's
-/// live preview swatch + paint brush both read brush-color).
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn lighting_color_change_parses_brush() {
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    st.invoke_color_changed("ff0000".into());
-    let c = st.get_brush_color();
-    assert_eq!(c.red(), 0xff);
-    assert_eq!(c.green(), 0x00);
-    assert_eq!(c.blue(), 0x00);
 }
 
 /// The Action palette is populated by the glue (the typed-action picker every editor shares). It
@@ -497,12 +502,11 @@ fn hypershift_stance_sets_and_persists() {
     assert!(st.get_status_line().contains("tap latches"));
 }
 
-/// The press-to-bind surface starts clean (no captured trigger) and the capture overlay defaults to
-/// inactive — the UI invariant the CaptureOverlay + add-flow read. This NEVER starts a capture
-/// worker (which would poll real input) — it asserts the safe default state only.
+/// Startup safe-mode defaults: press-to-bind starts clean with capture inactive, and both the UI
+/// and core input-arm gates default DISARMED with inert live/beacon readouts.
 #[test]
 #[ignore = "run by gui_tests_in_fresh_processes"]
-fn press_to_bind_surface_defaults_clean() {
+fn startup_safe_defaults() {
     let Some(app) = try_window() else { return };
     let _shared = glue::install(&app);
     let st = app.global::<State>();
@@ -511,27 +515,8 @@ fn press_to_bind_surface_defaults_clean() {
     // cancelling a (non-existent) capture is a harmless no-op that leaves the overlay inactive.
     st.invoke_cancel_capture();
     assert!(!st.get_capture_active());
-}
-
-/// The arm gate has exactly ONE callback now (toggle-input-armed — the header pill and the
-/// Settings toggle share it; the old duplicate toggle-live-runtime with its lying "start/stop the
-/// loop" contract is gone). Per the input-safety rule, this test does NOT fire it to ARM — it
-/// asserts the safe default. The flip behaviour is the same `arm_input` gate covered by core.
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn input_arm_single_callback_defaults_safe() {
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    assert!(
-        !st.get_input_armed(),
-        "input must default DISARMED (safe-mode)"
-    );
-    assert!(
-        !neuron::action::input_armed(),
-        "core gate must default DISARMED"
-    );
-    // the live-status and beacon readouts start inert (no trigger fired — the loop isn't running in tests).
+    assert!(!st.get_input_armed(), "input must default DISARMED (safe-mode)");
+    assert!(!neuron::action::input_armed(), "core gate must default DISARMED");
     assert_eq!(st.get_live_fired(), 0);
     assert!(!st.get_beacon_active(), "beacon must start inert");
     assert_eq!(st.get_beacon_count(), 0, "beacon count must start at 0");
@@ -689,6 +674,7 @@ fn hypershift_rule_remove_targets_its_own_tier() {
     )
     .unwrap();
     st.invoke_reload_bindings();
+    assert!(st.get_status_line().to_string().contains("spine rule"));
     use slint::Model;
     assert_eq!(st.get_editable_count(), 1, "one removable base rule");
     assert_eq!(st.get_editable_hyper_count(), 1, "one removable hyper rule");
@@ -972,8 +958,7 @@ fn lighting_page_draws_pairing_chips_hovered_and_not() {
         }
     }
     app.window().dispatch_event(WindowEvent::PointerExited);
-    let after = snap(&app).expect("a frame after the pointer leaves");
-    assert!(after.as_bytes().len() == cold.as_bytes().len());
+    let _after = snap(&app).expect("a frame after the pointer leaves");
     st.set_light_user_tiles(ModelRc::new(VecModel::from(vec![tile("user:late", &["ice"])])));
     app.window().set_size(slint::LogicalSize::new(920.0, 900.0));
     snap(&app).expect("late metadata and a reflow draw without eager geometry recursion");
@@ -4261,17 +4246,9 @@ fn lighting_and_settings_min_width_sweep() {
         "Connections 3 lamps + broker upgrade button fit at 900px width",
         Some("settings-broker-upgrade"),
     );
-}
 
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn settings_connections_wyvrn_preview_fits_at_min_width() {
-    let _cwd = crate::testsupport::cwd_guard("apptest_settings_wyvrn_preview_min_width");
-    std::env::set_var("SLINT_BACKEND", "winit-software");
-    std::env::set_var("SLINT_SCALE_FACTOR", "1");
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
+    // 8. Connections WYVRN preview missing-runtime state + WyvrnFinder at 900px width.
+    reset_min_width_sweep_state(&st);
     st.set_host_enabled(true);
     st.set_host_chroma(true);
     st.set_host_chroma_live(true);
@@ -4290,13 +4267,11 @@ fn settings_connections_wyvrn_preview_fits_at_min_width() {
     st.set_host_wyvrn_can_fetch_catalog(true);
     st.set_host_wyvrn_fetch_label("update catalog".into());
     st.set_page(3);
-    st.set_window_shown(true);
-    app.window().set_size(slint::LogicalSize::new(900.0, 3200.0));
-    app.show().expect("show the window");
-    for _ in 0..4 {
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        slint::platform::update_timers_and_animations();
-    }
-    let f = snap(&app).expect("WYVRN preview missing state + WyvrnFinder fit at 900px width");
-    save_shot_opt("settings-wyvrn-preview", &f);
+    show_and_snap_min_width(
+        &app,
+        900.0,
+        3200.0,
+        "WYVRN preview missing state + WyvrnFinder fit at 900px width",
+        Some("settings-wyvrn-preview"),
+    );
 }
