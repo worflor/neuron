@@ -95,6 +95,14 @@ Never substitute broad debug commands (`probe`, `discover`, `adopt`) for
   `neuron compat inspect "LOCAL_DOSSIER" --device DEVICE_ID --json`
   (add `--interface ID` only when you need that interface's full numeric
   descriptor). Dossier IDs are temporary for this run, not permanent device IDs.
+- Also capture Neuron's universal-router view for that exact VID/PID (`v0.3.0+`,
+  read-only, zero-PII — serials and Bluetooth MACs are SHA-256 hashed):
+  ```text
+  neuron universal capture --vid VID --pid PID --json
+  ```
+  This adds the router's chosen `dialect`, `capabilities`, `hints`, standby
+  links, and compiled report-map summary so maintainers don't have to ask for a
+  follow-up run.
 
 Follow the collector's `next_experiment` conservatively:
 
@@ -111,15 +119,16 @@ support (not confirmed lighting zones, DPI, haptics, or physical output), and
 missing metadata or a timeout doesn't prove a feature is absent. "No findings"
 is still a valid result — draft the issue from what the user actually observed.
 
-## 4. Targeted read-only checks for common problems
+## 4. Run the matching built-in diagnostic (read-only)
 
-Run only the check that matches the user's situation (confirm the command exists
-in `--help` first):
+Run every built-in check below that applies to the user's device and symptom so
+the first report answers the maintainer's follow-up questions up front (confirm
+the subcommand exists in `--help` first):
 
-- **Razer keyboard detected, but lights stay dark** (its row may say **lights
-  not landing · check**): ask the user to quit Synapse and other RGB apps first,
-  and turn off **Settings › Personalization › Dynamic Lighting** if a LampArray
-  shows up. Then run:
+- **Razer keyboard (or Razer gear) detected, but lights stay dark** (its row may
+  say **lights not landing · check**): ask the user to quit Synapse and other
+  RGB apps first, and turn off **Settings › Personalization › Dynamic Lighting**
+  if a LampArray shows up. Then run:
   ```text
   neuron compat lighting --pid PID --json
   ```
@@ -128,22 +137,25 @@ in `--help` first):
   product strings, so it can go in the issue once the user reviews it.
 - **Device doesn't show up, freezes, or drops on USB/Bluetooth** (`v0.3.0+`):
   ```text
-  neuron universal doctor
+  neuron universal doctor --json
   ```
   Read-only check for Windows USB xHCI ghost ports, Bluetooth state, and filter
   drivers (`USBPcap`, `HidHide`, failed ports).
 - **Laptop RGB, cooling pad, or non-Razer peripheral** (`v0.3.0+`):
   ```text
-  neuron universal forensics
-  neuron universal list --live
+  neuron universal forensics --json
+  neuron universal list --live --json
   ```
-  Read-only board/bus identity and cross-bus HID classification.
+  Read-only SMBIOS board/system model and cross-bus USB/I2C/Bluetooth HID RGB
+  classification.
 - **Nintendo controller (Switch Pro, Wii U Pro, Joy-Con, Balance Board)** (`v0.3.0+`):
   ```text
-  neuron universal nintendo-inspect
+  neuron universal nintendo-inspect --json
   ```
-  Read-only controller model, USB/Bluetooth bus, and calibration readout (do not
-  pass `--dump-spi` unless the user specifically asks for a local backup).
+  Read-only controller model, USB/Bluetooth bus, firmware, and calibration
+  readout (do not pass `--dump-spi` unless the user specifically asks for a
+  local backup). Note: `nintendo-inspect` prints the controller's Bluetooth MAC
+  if available — redact or omit the MAC before pasting into a public issue.
 
 For Linux, wired-vs-receiver-vs-Bluetooth comparisons, or a second machine, read
 [platforms.md](references/platforms.md). Stay on the current machine unless the
