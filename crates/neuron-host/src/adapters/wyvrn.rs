@@ -2200,6 +2200,12 @@ pub struct GameCatalogEntry {
     pub chroma_assets: HashMap<String, ChromaAnimation>,
     /// Normalized lowercase relative stem (forward slashes, no extension) -> parsed `.haps`.
     pub haps_assets: HashMap<String, HapsFile>,
+    /// Indexed `.chroma` paths waiting for first-use decode.
+    chroma_paths: HashMap<String, PathBuf>,
+    /// Indexed `.haps` paths waiting for first-use decode.
+    haps_paths: HashMap<String, PathBuf>,
+    /// Cumulative bytes read into this entry (config + assets, bounded by `MAX_CATALOG_TOTAL_BYTES`).
+    loaded_bytes: u64,
     /// O(1) basename -> full normalized key index for subfolder-omitted lookups.
     chroma_basenames: HashMap<String, String>,
     /// O(1) basename -> full normalized key index for subfolder-omitted lookups.
@@ -2211,6 +2217,7 @@ impl GameCatalogEntry {
         let key = normalize_asset_stem(stem);
         let base = key.rsplit('/').next().unwrap_or(&key).to_string();
         self.chroma_basenames.entry(base).or_insert_with(|| key.clone());
+        self.chroma_paths.remove(&key);
         self.chroma_assets.insert(key, anim);
     }
 
@@ -2218,7 +2225,26 @@ impl GameCatalogEntry {
         let key = normalize_asset_stem(stem);
         let base = key.rsplit('/').next().unwrap_or(&key).to_string();
         self.haps_basenames.entry(base).or_insert_with(|| key.clone());
+        self.haps_paths.remove(&key);
         self.haps_assets.insert(key, haps);
+    }
+
+    pub fn index_chroma_path(&mut self, stem: &str, path: PathBuf) {
+        let key = normalize_asset_stem(stem);
+        let base = key.rsplit('/').next().unwrap_or(&key).to_string();
+        self.chroma_basenames.entry(base).or_insert_with(|| key.clone());
+        if !self.chroma_assets.contains_key(&key) {
+            self.chroma_paths.entry(key).or_insert(path);
+        }
+    }
+
+    pub fn index_haps_path(&mut self, stem: &str, path: PathBuf) {
+        let key = normalize_asset_stem(stem);
+        let base = key.rsplit('/').next().unwrap_or(&key).to_string();
+        self.haps_basenames.entry(base).or_insert_with(|| key.clone());
+        if !self.haps_assets.contains_key(&key) {
+            self.haps_paths.entry(key).or_insert(path);
+        }
     }
 
     pub fn get_chroma(&self, stem: &str) -> Option<&ChromaAnimation> {
@@ -2237,6 +2263,56 @@ impl GameCatalogEntry {
             let full = self.haps_basenames.get(base)?;
             self.haps_assets.get(full)
         })
+    }
+
+    /// Return a decoded `.chroma` asset, lazily reading and caching its indexed file on first use.
+    pub fn get_or_load_chroma(&mut self, stem: &str) -> Option<&ChromaAnimation> {
+        let key = normalize_asset_stem(stem);
+        let resolved = if self.chroma_assets.contains_key(&key) || self.chroma_paths.contains_key(&key) {
+            key
+        } else {
+            let base = key.rsplit('/').next().unwrap_or(&key);
+            self.chroma_basenames.get(base)?.clone()
+        };
+        if !self.chroma_assets.contains_key(&resolved) {
+            if let Some(path) = self.chroma_paths.remove(&resolved) {
+                let remaining = MAX_CATALOG_TOTAL_BYTES.saturating_sub(self.loaded_bytes);
+                let limit = (crate::adapters::wyvrn_chroma::MAX_CHROMA_FILE_BYTES as u64).min(remaining);
+                if let Ok(Some(bytes)) = read_regular_file_bounded(&path, limit) {
+                    self.loaded_bytes = self.loaded_bytes.saturating_add(bytes.len() as u64);
+                    if let Ok(anim) = ChromaAnimation::decode(&bytes) {
+                        self.chroma_assets.insert(resolved.clone(), anim);
+                    }
+                }
+            }
+        }
+        self.chroma_assets.get(&resolved)
+    }
+
+    /// Return a parsed `.haps` asset, lazily reading and caching its indexed file on first use.
+    pub fn get_or_load_haps(&mut self, stem: &str) -> Option<&HapsFile> {
+        let key = normalize_asset_stem(stem);
+        let resolved = if self.haps_assets.contains_key(&key) || self.haps_paths.contains_key(&key) {
+            key
+        } else {
+            let base = key.rsplit('/').next().unwrap_or(&key);
+            self.haps_basenames.get(base)?.clone()
+        };
+        if !self.haps_assets.contains_key(&resolved) {
+            if let Some(path) = self.haps_paths.remove(&resolved) {
+                let remaining = MAX_CATALOG_TOTAL_BYTES.saturating_sub(self.loaded_bytes);
+                let limit = MAX_HAPS_BYTES.min(remaining);
+                if let Ok(Some(bytes)) = read_regular_file_bounded(&path, limit) {
+                    self.loaded_bytes = self.loaded_bytes.saturating_add(bytes.len() as u64);
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        if let Ok(haps) = HapsFile::parse_json(&text) {
+                            self.haps_assets.insert(resolved.clone(), haps);
+                        }
+                    }
+                }
+            }
+        }
+        self.haps_assets.get(&resolved)
     }
 }
 
@@ -2326,7 +2402,7 @@ impl HapticCatalog {
             let key = name.to_ascii_lowercase();
             if key == "genericevent" {
                 let mut total_bytes: u64 = 0;
-                if let Ok(Some(entry)) = load_game_folder(&path, name, &mut total_bytes, cancel) {
+                if let Ok(Some(entry)) = index_game_folder(&path, name, &mut total_bytes, cancel) {
                     catalog.generic = Some(entry);
                 }
             } else {
@@ -2352,6 +2428,32 @@ impl HapticCatalog {
         };
         let mut total_bytes: u64 = 0;
         if let Ok(Some(entry)) = load_game_folder(&dir, &orig_name, &mut total_bytes, cancel) {
+            self.games.insert(key.clone(), entry);
+            self.lazy_loaded.insert(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ensure `name`'s `WYVRN.config` and asset paths are indexed (no-op if already present).
+    ///
+    /// Unlike [`Self::ensure_game_loaded`], `.chroma` and `.haps` files are only decoded on first
+    /// playback instead of opening thousands of files synchronously when a game launches.
+    pub fn ensure_game_indexed(
+        &mut self,
+        name: &str,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> bool {
+        let key = name.to_ascii_lowercase();
+        if self.games.contains_key(&key) {
+            return true;
+        }
+        let Some((orig_name, dir)) = self.game_dirs.get(&key).cloned() else {
+            return false;
+        };
+        let mut total_bytes: u64 = 0;
+        if let Ok(Some(entry)) = index_game_folder(&dir, &orig_name, &mut total_bytes, cancel) {
             self.games.insert(key.clone(), entry);
             self.lazy_loaded.insert(key);
             true
@@ -2618,6 +2720,25 @@ fn load_game_folder(
     total_bytes: &mut u64,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<Option<GameCatalogEntry>> {
+    load_game_folder_with_mode(dir, name, total_bytes, cancel, true)
+}
+
+fn index_game_folder(
+    dir: &Path,
+    name: &str,
+    total_bytes: &mut u64,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> std::io::Result<Option<GameCatalogEntry>> {
+    load_game_folder_with_mode(dir, name, total_bytes, cancel, false)
+}
+
+fn load_game_folder_with_mode(
+    dir: &Path,
+    name: &str,
+    total_bytes: &mut u64,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    eager: bool,
+) -> std::io::Result<Option<GameCatalogEntry>> {
     if *total_bytes >= MAX_CATALOG_TOTAL_BYTES
         || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
     {
@@ -2651,7 +2772,8 @@ fn load_game_folder(
     let Some(cfg_bytes) = read_regular_file_bounded(&cfg_path, MAX_CONFIG_BYTES.min(remaining))? else {
         return Ok(None);
     };
-    *total_bytes = total_bytes.saturating_add(cfg_bytes.len() as u64);
+    let cfg_len = cfg_bytes.len() as u64;
+    *total_bytes = total_bytes.saturating_add(cfg_len);
     let Ok(text) = String::from_utf8(cfg_bytes) else {
         return Ok(None);
     };
@@ -2663,6 +2785,9 @@ fn load_game_folder(
         config,
         chroma_assets: HashMap::new(),
         haps_assets: HashMap::new(),
+        chroma_paths: HashMap::new(),
+        haps_paths: HashMap::new(),
+        loaded_bytes: cfg_len,
         chroma_basenames: HashMap::new(),
         haps_basenames: HashMap::new(),
     };
@@ -2677,7 +2802,9 @@ fn load_game_folder(
         &mut scanned_entries,
         total_bytes,
         cancel,
+        eager,
     )?;
+    entry.loaded_bytes = *total_bytes;
     Ok(Some(entry))
 }
 
@@ -2731,6 +2858,7 @@ fn walk_assets(
     scanned_entries: &mut usize,
     total_bytes: &mut u64,
     cancel: Option<&std::sync::atomic::AtomicBool>,
+    eager: bool,
 ) -> std::io::Result<()> {
     if depth >= MAX_WALK_DEPTH
         || *loaded_files >= MAX_CATALOG_FILES
@@ -2768,30 +2896,38 @@ fn walk_assets(
                 .and_then(|e| e.to_str())
                 .map(str::to_ascii_lowercase);
             let rel = p.strip_prefix(root).unwrap_or(&p);
-            let rel_str = rel.to_string_lossy();
+            let rel_str = rel.to_string_lossy().into_owned();
             let remaining = MAX_CATALOG_TOTAL_BYTES.saturating_sub(*total_bytes);
             match ext.as_deref() {
                 Some("chroma") => {
                     *loaded_files += 1;
-                    let limit = (crate::adapters::wyvrn_chroma::MAX_CHROMA_FILE_BYTES as u64)
-                        .min(remaining);
-                    if let Ok(Some(bytes)) = read_regular_file_bounded(&p, limit) {
-                        *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-                        if let Ok(anim) = ChromaAnimation::decode(&bytes) {
-                            entry.insert_chroma(&rel_str, anim);
+                    if eager {
+                        let limit = (crate::adapters::wyvrn_chroma::MAX_CHROMA_FILE_BYTES as u64)
+                            .min(remaining);
+                        if let Ok(Some(bytes)) = read_regular_file_bounded(&p, limit) {
+                            *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                            if let Ok(anim) = ChromaAnimation::decode(&bytes) {
+                                entry.insert_chroma(&rel_str, anim);
+                            }
                         }
+                    } else {
+                        entry.index_chroma_path(&rel_str, p);
                     }
                 }
                 Some("haps") => {
                     *loaded_files += 1;
-                    let limit = MAX_HAPS_BYTES.min(remaining);
-                    if let Ok(Some(bytes)) = read_regular_file_bounded(&p, limit) {
-                        *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-                        if let Ok(text) = String::from_utf8(bytes) {
-                            if let Ok(haps) = HapsFile::parse_json(&text) {
-                                entry.insert_haps(&rel_str, haps);
+                    if eager {
+                        let limit = MAX_HAPS_BYTES.min(remaining);
+                        if let Ok(Some(bytes)) = read_regular_file_bounded(&p, limit) {
+                            *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                            if let Ok(text) = String::from_utf8(bytes) {
+                                if let Ok(haps) = HapsFile::parse_json(&text) {
+                                    entry.insert_haps(&rel_str, haps);
+                                }
                             }
                         }
+                    } else {
+                        entry.index_haps_path(&rel_str, p);
                     }
                 }
                 _ => {}
@@ -2815,6 +2951,7 @@ fn walk_assets(
             scanned_entries,
             total_bytes,
             cancel,
+            eager,
         )?;
     }
     Ok(())
@@ -3158,7 +3295,7 @@ impl WyvrnAdapter {
         {
             return;
         }
-        let _ = self.catalog.ensure_game_loaded(game_name, self.cancel.as_deref());
+        let _ = self.catalog.ensure_game_indexed(game_name, self.cancel.as_deref());
         if self
             .cancel
             .as_deref()
@@ -3291,7 +3428,7 @@ impl WyvrnAdapter {
         // Apply Haptic events (unless `_Chroma` filter).
         if parsed.channel != EventChannelFilter::ChromaOnly {
             for he in &cmd_spec.haptic_events {
-                if let Some(haps) = self.lookup_haps(&he.haptic_effect, is_generic).cloned() {
+                if let Some(haps) = self.lookup_haps_mut(&he.haptic_effect, is_generic).cloned() {
                     self.haptics.trigger(
                         &cmd_spec.id,
                         haps,
@@ -3335,45 +3472,71 @@ impl WyvrnAdapter {
         None
     }
 
-    fn lookup_chroma(&self, stem: &str, prefer_generic: bool) -> Option<&ChromaAnimation> {
-        if prefer_generic {
-            self.catalog
-                .generic
-                .as_ref()
-                .and_then(|g| g.get_chroma(stem))
-                .or_else(|| {
-                    self.active_game
-                        .as_deref()
-                        .and_then(|n| self.catalog.game(n))
-                        .and_then(|g| g.get_chroma(stem))
-                })
-        } else {
-            self.active_game
+    fn lookup_chroma_mut(&mut self, stem: &str, prefer_generic: bool) -> Option<&ChromaAnimation> {
+        let game_key = self.active_game.as_deref().map(str::to_ascii_lowercase);
+        let found_in_generic = if prefer_generic {
+            if self.catalog.generic.as_mut().and_then(|g| g.get_or_load_chroma(stem)).is_some() {
+                Some(true)
+            } else if game_key
                 .as_deref()
-                .and_then(|n| self.catalog.game(n))
-                .and_then(|g| g.get_chroma(stem))
-                .or_else(|| self.catalog.generic.as_ref().and_then(|g| g.get_chroma(stem)))
+                .and_then(|k| self.catalog.games.get_mut(k))
+                .and_then(|g| g.get_or_load_chroma(stem))
+                .is_some()
+            {
+                Some(false)
+            } else {
+                None
+            }
+        } else if game_key
+            .as_deref()
+            .and_then(|k| self.catalog.games.get_mut(k))
+            .and_then(|g| g.get_or_load_chroma(stem))
+            .is_some()
+        {
+            Some(false)
+        } else if self.catalog.generic.as_mut().and_then(|g| g.get_or_load_chroma(stem)).is_some() {
+            Some(true)
+        } else {
+            None
+        };
+        match found_in_generic {
+            Some(true) => self.catalog.generic.as_ref()?.get_chroma(stem),
+            Some(false) => self.catalog.games.get(game_key.as_deref()?)?.get_chroma(stem),
+            None => None,
         }
     }
 
-    fn lookup_haps(&self, stem: &str, prefer_generic: bool) -> Option<&HapsFile> {
-        if prefer_generic {
-            self.catalog
-                .generic
-                .as_ref()
-                .and_then(|g| g.get_haps(stem))
-                .or_else(|| {
-                    self.active_game
-                        .as_deref()
-                        .and_then(|n| self.catalog.game(n))
-                        .and_then(|g| g.get_haps(stem))
-                })
-        } else {
-            self.active_game
+    fn lookup_haps_mut(&mut self, stem: &str, prefer_generic: bool) -> Option<&HapsFile> {
+        let game_key = self.active_game.as_deref().map(str::to_ascii_lowercase);
+        let found_in_generic = if prefer_generic {
+            if self.catalog.generic.as_mut().and_then(|g| g.get_or_load_haps(stem)).is_some() {
+                Some(true)
+            } else if game_key
                 .as_deref()
-                .and_then(|n| self.catalog.game(n))
-                .and_then(|g| g.get_haps(stem))
-                .or_else(|| self.catalog.generic.as_ref().and_then(|g| g.get_haps(stem)))
+                .and_then(|k| self.catalog.games.get_mut(k))
+                .and_then(|g| g.get_or_load_haps(stem))
+                .is_some()
+            {
+                Some(false)
+            } else {
+                None
+            }
+        } else if game_key
+            .as_deref()
+            .and_then(|k| self.catalog.games.get_mut(k))
+            .and_then(|g| g.get_or_load_haps(stem))
+            .is_some()
+        {
+            Some(false)
+        } else if self.catalog.generic.as_mut().and_then(|g| g.get_or_load_haps(stem)).is_some() {
+            Some(true)
+        } else {
+            None
+        };
+        match found_in_generic {
+            Some(true) => self.catalog.generic.as_ref()?.get_haps(stem),
+            Some(false) => self.catalog.games.get(game_key.as_deref()?)?.get_haps(stem),
+            None => None,
         }
     }
 
@@ -3423,7 +3586,7 @@ impl WyvrnAdapter {
         // Hotkey-only overlay mode: do NOT replace the full keyboard animation.
         if !hotkeys_list.is_empty() {
             let color = self
-                .lookup_chroma(&ce.chroma_effect, is_generic)
+                .lookup_chroma_mut(&ce.chroma_effect, is_generic)
                 .and_then(first_nonzero_color)
                 .unwrap_or(Rgb(255, 255, 255));
             for hk in hotkeys_list {
@@ -3462,7 +3625,7 @@ impl WyvrnAdapter {
         }
 
         let Some(cat) = self
-            .lookup_chroma(&ce.chroma_effect, is_generic)
+            .lookup_chroma_mut(&ce.chroma_effect, is_generic)
             .map(|a| a.device.category())
         else {
             return;
@@ -3489,7 +3652,7 @@ impl WyvrnAdapter {
         }
 
         if ce.idle == Some(IdleDirective::Set) {
-            let Some(anim) = self.lookup_chroma(&ce.chroma_effect, is_generic).cloned() else {
+            let Some(anim) = self.lookup_chroma_mut(&ce.chroma_effect, is_generic).cloned() else {
                 return;
             };
             let playback_id = self.alloc_playback_id();
@@ -3532,7 +3695,7 @@ impl WyvrnAdapter {
         }
 
         // Clone the animation only after all early-return guards have passed.
-        let Some(anim) = self.lookup_chroma(&ce.chroma_effect, is_generic).cloned() else {
+        let Some(anim) = self.lookup_chroma_mut(&ce.chroma_effect, is_generic).cloned() else {
             return;
         };
         let next_playback_id = self.alloc_playback_id();
@@ -5035,6 +5198,82 @@ mod tests {
         let mut adapter = WyvrnAdapter::new(catalog);
         adapter.handle_wire_line("v1;load;Marvel Rivals;1234", &mut kernel, t0);
         assert_eq!(kernel.resolve("kb", t0).unwrap()[0], Some(Rgb(255, 0, 128)));
+
+        adapter.unload_game(&mut kernel);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn on_demand_asset_decode_skips_unused_files_and_caches_on_first_play() {
+        let dir = std::env::temp_dir().join(format!("neuron_wyvrn_ondemand_{}", std::process::id()));
+        let game_dir = dir.join("Marvel Rivals");
+        let sub_dir = game_dir.join("HeroFX");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(
+            game_dir.join("WYVRN.config"),
+            r#"{ "ExternalCommands": [
+                { "External_Command_ID": "Start", "Chroma_Events": [{ "Chroma_Effect": "Idle_Keyboard", "Idle": "set" }] },
+                { "External_Command_ID": "HeroCast", "Chroma_Events": [{ "Chroma_Effect": "HeroBurst" }], "Haptic_Events": [{ "Haptic_Effect": "HeroPulse" }] },
+                { "External_Command_ID": "BrokenCast", "Chroma_Events": [{ "Chroma_Effect": "Corrupt" }] }
+            ] }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            game_dir.join("Idle_Keyboard.chroma"),
+            solid_kb(Rgb(10, 20, 30), 1, 0.1).encode(),
+        )
+        .unwrap();
+        std::fs::write(
+            sub_dir.join("HeroBurst.chroma"),
+            solid_kb(Rgb(0, 255, 128), 1, 0.1).encode(),
+        )
+        .unwrap();
+        std::fs::write(
+            game_dir.join("Unused_Effect.chroma"),
+            solid_kb(Rgb(99, 99, 99), 1, 0.1).encode(),
+        )
+        .unwrap();
+        std::fs::write(sub_dir.join("Corrupt.chroma"), b"not-a-chroma").unwrap();
+        std::fs::write(
+            sub_dir.join("HeroPulse.haps"),
+            r#"{ "m_vibration": { "m_gain": 1, "m_melodies": [{ "m_gain": 1, "m_notes": [{ "m_startingPoint": 0.0, "m_length": 0.2, "m_gain": 0.8, "m_hapticEffect": { "m_type": 0 } }] }] } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            game_dir.join("Unused_Pulse.haps"),
+            r#"{ "m_vibration": { "m_gain": 1, "m_melodies": [] } }"#,
+        )
+        .unwrap();
+
+        let catalog = HapticCatalog::index_from_dir_cancellable(&dir, None).unwrap();
+        let mut kernel = Kernel::new();
+        kernel.declare(SurfaceInfo::grid("kb", "KB", SurfaceKind::Keyboard, 6, 22));
+        let t0 = Instant::now();
+        let mut adapter = WyvrnAdapter::new(catalog);
+        adapter.handle_wire_line("v1;load;Marvel Rivals;7777", &mut kernel, t0);
+
+        let game = adapter.catalog.game("Marvel Rivals").unwrap();
+        assert_eq!(game.chroma_assets.len(), 1, "only Start's Idle_Keyboard should be decoded on load");
+        assert!(game.haps_assets.is_empty(), "unused .haps files must not be decoded on load");
+        assert_eq!(game.chroma_paths.len(), 3, "remaining 3 .chroma files must stay indexed");
+        assert_eq!(game.haps_paths.len(), 2, "both .haps files must stay indexed");
+
+        // Triggering HeroCast decodes HeroBurst.chroma (via basename index) and HeroPulse.haps on demand.
+        let t1 = t0 + Duration::from_millis(33);
+        adapter.handle_wire_line(r#"v1;play;HeroCast;{"name":"Marvel Rivals","pid":7777}"#, &mut kernel, t1);
+        assert_eq!(kernel.resolve("kb", t1).unwrap()[0], Some(Rgb(0, 255, 128)));
+        let game = adapter.catalog.game("Marvel Rivals").unwrap();
+        assert_eq!(game.chroma_assets.len(), 2);
+        assert_eq!(game.haps_assets.len(), 1);
+        assert!(game.chroma_paths.contains_key("unused_effect"), "unused asset stays unparsed");
+
+        // Corrupt asset is evicted from pending paths on first attempt so it is never re-read.
+        let t2 = t1 + Duration::from_millis(33);
+        adapter.handle_wire_line(r#"v1;play;BrokenCast;{"name":"Marvel Rivals","pid":7777}"#, &mut kernel, t2);
+        let game = adapter.catalog.game("Marvel Rivals").unwrap();
+        assert!(!game.chroma_paths.contains_key("herofx/corrupt"));
+        assert!(!game.chroma_assets.contains_key("herofx/corrupt"));
 
         adapter.unload_game(&mut kernel);
         let _ = std::fs::remove_dir_all(&dir);
