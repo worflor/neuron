@@ -144,8 +144,9 @@ pub fn run_script(script: &ScriptRef) -> String {
     run_script_ctx(script, &Context::capture())
 }
 
-/// Context-aware dispatch — the spine's path. A [`ScriptKind::Python`] macro is FIRED ASYNC against
-/// the trigger-time `ctx` (never blocking the dispatch thread — the result lands in the macro log);
+/// Context-aware dispatch — the spine's path. A [`ScriptKind::Python`] macro is FIRED ASYNC with
+/// latest-trigger-wins semantics against the trigger-time `ctx` (never blocking the dispatch thread —
+/// the result lands in the macro log);
 /// Shell/File shell out and ignore `ctx`.
 #[must_use]
 pub fn run_script_ctx(script: &ScriptRef, ctx: &Context) -> String {
@@ -157,7 +158,7 @@ pub fn run_script_ctx(script: &ScriptRef, ctx: &Context) -> String {
             if !crate::action::input_armed() {
                 return format!("macro '{}' [disarmed]", script.id);
             }
-            macro_host().fire_async(&script.id, ctx)
+            macro_host().fire_latest_async(&script.id, ctx)
         }
         ScriptKind::Shell => run_shell(&script.id),
         ScriptKind::File => run_external(&script.id),

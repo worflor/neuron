@@ -826,10 +826,11 @@ def _parse_nodes(source):
 
 
 # ── concurrent fires: one SERIAL worker per macro id ─────────────────────────────────────────────
-# Spamming a macro queues its fires IN ORDER on its own thread, while DIFFERENT macros run
-# concurrently — so a macro blocked on neuron.ask() (or a slow API call) never stalls anyone else,
-# and a double-press of one macro can never execute out of order. Each fire's stdout is captured
-# per-THREAD (the dispatcher below), so concurrent prints can't bleed into each other's results.
+# General fire_async calls keep their ordered per-macro queue and different macros can run
+# concurrently. Live input-trigger fires use a separate latest-wins lane: a new trigger cancels the
+# previous trigger and discards its pending run. Neuron helpers and neuron.sleep() observe
+# cancellation cooperatively; arbitrary blocking Python calls cannot be force-stopped safely.
+# Each fire's stdout is captured per-THREAD (the dispatcher below).
 
 class _ThreadStdout(io.TextIOBase):
     """sys.stdout dispatcher: writes go to this thread's capture buffer if a fire set one,
@@ -867,14 +868,16 @@ if _SOURCE_WORKER and hasattr(os, "register_at_fork"):
 
     os.register_at_fork(after_in_child=_detach_source_fork)
 
-_fire_queues = {}   # mid -> queue.Queue of fire msgs (one serial worker each)
+_fire_queues = {}   # (mid, restart) -> queue.Queue of fire msgs
+_fire_latest = {}   # mid -> cancel event for the active/newest fire
 _fire_lock = threading.Lock()
+_fire_restart_lock = threading.Lock()
 _FIRE_STOP = object()
 # A macro fired faster than it runs can't grow its backlog without bound: the per-macro queue is
 # capped, and a full queue DROPS THE NEWEST fire (with a log line) rather than blocking the protocol
 # loop — a blocked loop would deafen the whole sidecar.
 _FIRE_QUEUE_MAX = 256
-# Per-id caps are not a process cap: many distinct ids could each create a worker + 256-item queue.
+# Per-lane caps are not a process cap: many macro IDs could each create a worker + 256-item queue.
 # Bound BOTH dimensions globally so a generated macro storm cannot turn variety into unbounded threads
 # or memory. Slots are acquired before enqueue/worker creation and released on finish/refusal/retire.
 _FIRE_TOTAL_MAX = 1024
@@ -908,7 +911,8 @@ class _OutputTail(io.TextIOBase):
         return "".join(self._chunks)
 
 
-def _fire_callable(mid, fn, ctx, opts, mock=False, authorized=False, arm_generation=0, contract=None):
+def _fire_callable(mid, fn, ctx, opts, mock=False, authorized=False, arm_generation=0,
+                   contract=None, cancel_event=None):
     _nh._set_ctx(ctx)
     _nh._set_mid(mid)
     _nh._set_options(opts)
@@ -916,9 +920,13 @@ def _fire_callable(mid, fn, ctx, opts, mock=False, authorized=False, arm_generat
     _nh._set_authority(authorized, arm_generation)
     if contract == "clipboard-text-v1" and not authorized and not mock:
         return False, None, "clipboard transform [disarmed]"
+    _nh._tls.cancel_event = cancel_event
+    _nh._tls.held_keys = []
     cap = _OutputTail()
     _stdout_mux._local.target = cap
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            raise _nh._MacroCancelled()
         rv = fn(_nh._get_ctx())
         tail = cap.getvalue() or None
         if contract == "clipboard-text-v1":
@@ -933,13 +941,24 @@ def _fire_callable(mid, fn, ctx, opts, mock=False, authorized=False, arm_generat
             if len(raw) > _RETURN_CAP:
                 val = raw[:_RETURN_CAP].decode("utf-8", "ignore") + "\n[truncated at 1048576 bytes]"
         return True, val, tail
+    except _nh._MacroCancelled:
+        return True, None, None
     except BaseException:
         return False, None, traceback.format_exc()
     finally:
+        if cancel_event is not None and cancel_event.is_set():
+            for held_key in reversed(list(getattr(_nh._tls, "held_keys", []))):
+                try:
+                    _nh.key_up(held_key)
+                except BaseException:
+                    pass
+        _nh._tls.cancel_event = None
+        _nh._tls.held_keys = []
         _stdout_mux._local.target = None
 
 
-def _fire(mid, generation, ctx, opts, mock=False, authorized=False, arm_generation=0, contract=None):
+def _fire(mid, generation, ctx, opts, mock=False, authorized=False, arm_generation=0,
+          contract=None, cancel_event=None):
     fn = _macros.get(mid)
     if fn is None:
         return False, None, _errors.get(mid, "macro '%s' not registered" % mid)
@@ -949,18 +968,20 @@ def _fire(mid, generation, ctx, opts, mock=False, authorized=False, arm_generati
             "macro '%s' fire was queued for generation %s; active generation is %s"
             % (mid, generation, active)
         )
-    return _fire_callable(mid, fn, ctx, opts, mock, authorized, arm_generation, contract)
+    return _fire_callable(mid, fn, ctx, opts, mock, authorized, arm_generation,
+                          contract, cancel_event)
 
 
-def _fire_worker(mid, q):
-    """One macro's serial fire loop: in-order execution, results framed back as they finish."""
+def _fire_worker(mid, q, restart):
+    """Serial worker for one macro and dispatch lane."""
     try:
         while True:
             msg = q.get()
             if msg is _FIRE_STOP:
                 return
             try:
-                ok, val, log = _fire(
+                cancel_event = msg.get("_cancel_event")
+                args = (
                     mid,
                     msg.get("generation"),
                     msg.get("ctx") or {},
@@ -970,10 +991,22 @@ def _fire_worker(mid, q):
                     int(msg.get("arm_generation") or 0),
                     msg.get("contract"),
                 )
+                if restart:
+                    with _fire_restart_lock:
+                        if cancel_event is not None and cancel_event.is_set():
+                            ok, val, log = True, None, None
+                        else:
+                            ok, val, log = _fire(*args, cancel_event)
+                else:
+                    ok, val, log = _fire(*args)
                 _send({"t": "result", "rid": msg.get("rid"), "ok": ok,
                        "value": val, "value_type": type(val).__name__ if ok else None,
                        "error": (None if ok else log), "log": (log if ok else None)})
             finally:
+                if restart:
+                    with _fire_lock:
+                        if _fire_latest.get(mid) is cancel_event:
+                            _fire_latest.pop(mid, None)
                 _fire_slots.release()
     finally:
         _fire_worker_slots.release()
@@ -981,18 +1014,42 @@ def _fire_worker(mid, q):
 
 def _dispatch_fire(msg):
     mid = msg.get("id")
+    restart = bool(msg.get("restart"))
     if _macros.get(mid) is None:
         _send({"t": "result", "rid": msg.get("rid"), "ok": False, "value": None,
                "error": _errors.get(mid, "macro '%s' not registered" % mid), "log": None})
         return
     if msg.get("generation") is None:
         msg["generation"] = _gens.get(mid, 0)
-    if not _fire_slots.acquire(blocking=False):
+    slot_acquired = _fire_slots.acquire(blocking=False)
+    if not slot_acquired and not restart:
         _send({"t": "result", "rid": msg.get("rid"), "ok": False, "value": None,
                "error": "macro fire budget full (%d total)" % _FIRE_TOTAL_MAX, "log": None})
         return
     with _fire_lock:
-        q = _fire_queues.get(mid)
+        if restart:
+            for previous in _fire_latest.values():
+                previous.set()
+            _fire_latest.clear()
+            # Retire pending live-trigger fires across macro IDs. Generic fire_async queues remain
+            # intact for callers that intentionally submit ordered independent work.
+            for key, pending_q in _fire_queues.items():
+                if not key[1]:
+                    continue
+                while True:
+                    try:
+                        stale = pending_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if stale is not _FIRE_STOP:
+                        _fire_slots.release()
+            # A full fire budget may have been held by the pending fires just cancelled above.
+            if not slot_acquired and not _fire_slots.acquire(blocking=False):
+                _send({"t": "result", "rid": msg.get("rid"), "ok": False, "value": None,
+                       "error": "macro fire budget full (%d total)" % _FIRE_TOTAL_MAX, "log": None})
+                return
+        key = (mid, restart)
+        q = _fire_queues.get(key)
         if q is None:
             if not _fire_worker_slots.acquire(blocking=False):
                 _fire_slots.release()
@@ -1000,37 +1057,51 @@ def _dispatch_fire(msg):
                        "error": "macro worker budget full (%d ids)" % _FIRE_WORKER_MAX, "log": None})
                 return
             q = queue.Queue(maxsize=_FIRE_QUEUE_MAX)
-            _fire_queues[mid] = q
+            _fire_queues[key] = q
             try:
-                threading.Thread(target=_fire_worker, args=(mid, q),
-                                 name="fire-%s" % mid, daemon=True).start()
+                threading.Thread(
+                    target=_fire_worker,
+                    args=(mid, q, restart),
+                    name="fire-%s-%s" % (mid, "latest" if restart else "queue"),
+                    daemon=True,
+                ).start()
             except BaseException:
-                _fire_queues.pop(mid, None)
+                _fire_queues.pop(key, None)
                 _fire_worker_slots.release()
                 _fire_slots.release()
                 raise
+        cancel_event = threading.Event() if restart else None
+        msg["_cancel_event"] = cancel_event
+        if restart:
+            _fire_latest[mid] = cancel_event
     try:
         q.put_nowait(msg)
     except queue.Full:
+        if restart:
+            with _fire_lock:
+                if _fire_latest.get(mid) is cancel_event:
+                    _fire_latest.pop(mid, None)
         _fire_slots.release()
         sys.stderr.write("[neuron] macro '%s' fire queue full (%d) - dropped a fire\n"
                          % (mid, _FIRE_QUEUE_MAX))
 
 
 def _retire_fire_worker(mid):
-    """Discard queued work and retire this id's serial worker after unregister."""
+    """Discard queued work and retire both dispatch lanes after unregister."""
     with _fire_lock:
-        q = _fire_queues.pop(mid, None)
-        if q is None:
-            return
-        while True:
-            try:
-                item = q.get_nowait()
-            except queue.Empty:
-                break
-            if item is not _FIRE_STOP:
-                _fire_slots.release()
-        q.put_nowait(_FIRE_STOP)
+        active = _fire_latest.pop(mid, None)
+        if active is not None:
+            active.set()
+        for key in [key for key in _fire_queues if key[0] == mid]:
+            q = _fire_queues.pop(key)
+            while True:
+                try:
+                    item = q.get_nowait()
+                except queue.Empty:
+                    break
+                if item is not _FIRE_STOP:
+                    _fire_slots.release()
+            q.put_nowait(_FIRE_STOP)
 
 
 def _fire_source(msg):

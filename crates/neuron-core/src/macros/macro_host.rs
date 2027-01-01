@@ -230,6 +230,7 @@ enum QueuedFireKind {
         id: String,
         ctx: crate::macros::context::Context,
         mock: bool,
+        restart: bool,
         armed: bool,
         arm_generation: u64,
         expected_generation: u64,
@@ -239,6 +240,7 @@ enum QueuedFireKind {
         id: String,
         ctx: crate::macros::context::Context,
         mock: bool,
+        restart: bool,
         armed: bool,
         arm_generation: u64,
     },
@@ -1613,12 +1615,20 @@ impl MacroHost {
         }
     }
 
-    /// FIRE A MACRO AND RETURN IMMEDIATELY — the live-dispatch path. NEVER blocks the caller (the
+    /// FIRE A MACRO AND RETURN IMMEDIATELY with ordered queue semantics. NEVER blocks the caller (the
     /// 1000 Hz input thread): it `try_lock`s the inner mutex so a concurrent cold spawn can never
     /// stall it, sends the fire frame if warm, and otherwise kicks a (deduplicated) background warm.
-    /// The result lands asynchronously in the log ring. Returns a one-line status for the readout.
+    /// The result lands asynchronously in the log ring. Live physical triggers use
+    /// [`fire_latest_async`](Self::fire_latest_async) instead. Returns a one-line status for the readout.
     pub fn fire_async(&self, id: &str, ctx: &crate::macros::context::Context) -> String {
-        self.fire_dispatch(id, ctx, false)
+        self.fire_dispatch(id, ctx, false, false)
+    }
+
+    /// Fire from a live trigger with latest-press-wins semantics. A newer physical macro trigger
+    /// cancels the previous trigger's run and discards its pending run. The general `fire_async`
+    /// API keeps its ordered queue contract for callers that intentionally submit independent fires.
+    pub fn fire_latest_async(&self, id: &str, ctx: &crate::macros::context::Context) -> String {
+        self.fire_dispatch(id, ctx, false, true)
     }
 
     /// MOCK-FIRE — run the macro with input forced DISARMED for THIS fire only, so every effectful
@@ -1627,7 +1637,7 @@ impl MacroHost {
     /// non-blocking contract as [`fire_async`] — the GUI's beacon "test" button. Never moves the global
     /// arm gate (the `mock` flag is per-fire in the sidecar), so concurrent live macros are untouched.
     pub fn fire_mock(&self, id: &str, ctx: &crate::macros::context::Context) -> String {
-        self.fire_dispatch(id, ctx, true)
+        self.fire_dispatch(id, ctx, true, false)
     }
 
     /// Shared non-blocking fire path. `mock` forces this fire disarmed (and tags the frame so the
@@ -1637,6 +1647,7 @@ impl MacroHost {
         id: &str,
         ctx: &crate::macros::context::Context,
         mock: bool,
+        restart: bool,
     ) -> String {
         if let Err(denial) = crate::ambient_workplace::active_workplace_policy_arc().enforce_script_macro() {
             return format!("macro '{id}' [policy denied: {}]", denial.reason);
@@ -1646,10 +1657,10 @@ impl MacroHost {
         if PENDING_MACRO_FIRES.load(Ordering::Acquire) > 0 {
             return match self.published_definition(id) {
                 PublishedDefinition::Found(mode, generation) => self.queue_registered(
-                    id, ctx, mock, (armed, arm_generation), generation, mode,
+                    id, ctx, mock, restart, (armed, arm_generation), generation, mode,
                 ),
                 PublishedDefinition::Missing => {
-                    self.queue_discovery(id, ctx, mock, (armed, arm_generation))
+                    self.queue_discovery(id, ctx, mock, restart, (armed, arm_generation))
                 }
                 PublishedDefinition::Busy => format!("macro '{id}' dispatch busy; press again"),
             };
@@ -1669,6 +1680,7 @@ impl MacroHost {
                     match self.send_fire(s, &json!({
                         "t": "fire", "rid": rid, "id": id, "generation": generation,
                         "ctx": ctx_json(ctx, armed), "options": load_option_values(id), "mock": mock,
+                        "restart": restart,
                         "authorized": armed, "arm_generation": arm_generation,
                     })) {
                         FireSend::Sent => return format!("macro '{id}' dispatched"),
@@ -1683,19 +1695,27 @@ impl MacroHost {
                 let expected_generation = g.generations.get(id).copied().unwrap_or(0);
                 drop(g);
                 return self.queue_registered(
-                    id, ctx, mock, (armed, arm_generation), expected_generation, mode,
+                    id, ctx, mock, restart, (armed, arm_generation), expected_generation, mode,
                 );
             } else {
                 drop(g);
-                return self.queue_discovery(id, ctx, mock, (armed, arm_generation));
+                return self.queue_discovery(id, ctx, mock, restart, (armed, arm_generation));
             }
         }
         match self.published_definition(id) {
             PublishedDefinition::Found(mode, generation) => {
-                self.queue_registered(id, ctx, mock, (armed, arm_generation), generation, mode)
+                self.queue_registered(
+                    id,
+                    ctx,
+                    mock,
+                    restart,
+                    (armed, arm_generation),
+                    generation,
+                    mode,
+                )
             }
             PublishedDefinition::Missing => {
-                self.queue_discovery(id, ctx, mock, (armed, arm_generation))
+                self.queue_discovery(id, ctx, mock, restart, (armed, arm_generation))
             }
             PublishedDefinition::Busy => format!("macro '{id}' dispatch busy; press again"),
         }
@@ -1706,6 +1726,7 @@ impl MacroHost {
         id: &str,
         ctx: &crate::macros::context::Context,
         mock: bool,
+        restart: bool,
         authority: (bool, u64),
         expected_generation: u64,
         mode: MacroMode,
@@ -1715,6 +1736,7 @@ impl MacroHost {
             id: id.to_string(),
             ctx: ctx.clone(),
             mock,
+            restart,
             armed,
             arm_generation,
             expected_generation,
@@ -1731,6 +1753,7 @@ impl MacroHost {
         id: &str,
         ctx: &crate::macros::context::Context,
         mock: bool,
+        restart: bool,
         authority: (bool, u64),
     ) -> String {
         if validate_macro_id(id).is_err() {
@@ -1741,6 +1764,7 @@ impl MacroHost {
             id: id.to_string(),
             ctx: ctx.clone(),
             mock,
+            restart,
             armed,
             arm_generation,
         }) {
@@ -1785,6 +1809,7 @@ impl MacroHost {
                 id,
                 ctx,
                 mock,
+                restart,
                 armed,
                 arm_generation,
                 expected_generation,
@@ -1815,6 +1840,7 @@ impl MacroHost {
                     "ctx": ctx_json(&ctx, authorized),
                     "options": load_option_values(&id),
                     "mock": mock,
+                    "restart": restart,
                     "authorized": authorized,
                     "arm_generation": arm_generation,
                 });
@@ -1824,6 +1850,7 @@ impl MacroHost {
                 id,
                 ctx,
                 mock,
+                restart,
                 armed,
                 arm_generation,
             } => {
@@ -1847,6 +1874,7 @@ impl MacroHost {
                     "ctx": ctx_json(&ctx, authorized),
                     "options": load_option_values(&id),
                     "mock": mock,
+                    "restart": restart,
                     "authorized": authorized,
                     "arm_generation": arm_generation,
                 });
@@ -4375,6 +4403,7 @@ mod tests {
             id: id.into(),
             ctx: crate::macros::context::Context::synthetic(None, None, None, None, None),
             mock: false,
+            restart: false,
             armed: false,
             arm_generation: 0,
             expected_generation: 7,

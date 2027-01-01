@@ -67,6 +67,14 @@ def _gated():
     """Should an effectful helper SUPPRESS its action right now? True when input is disarmed (SAFE
     mode) OR this fire is a MOCK fire (a GUI 'test' run — see _set_mock). ask()/notify() never consult
     this: a mock fire raises the macro's REAL beacon, it just performs none of its real-world actions."""
+    cancel_event = getattr(_tls, "cancel_event", None)
+    if cancel_event is not None and cancel_event.is_set():
+        raise _MacroCancelled()
+    return _authority_gated()
+
+
+def _authority_gated():
+    """The process/fire authority gate, independent of replacement cancellation."""
     return (
         (not _armed)
         or getattr(_tls, "mock", False)
@@ -82,6 +90,25 @@ class _Undone(str):
 
     def __bool__(self):
         return False
+
+
+class _MacroCancelled(BaseException):
+    """Internal signal: a newer press replaced this macro fire."""
+
+
+def _key_hold_track(name, down):
+    held = getattr(_tls, "held_keys", None)
+    if held is None:
+        held = []
+        _tls.held_keys = held
+    name = str(name)
+    if down:
+        held.append(name)
+    else:
+        for i in range(len(held) - 1, -1, -1):
+            if held[i] == name:
+                del held[i]
+                break
 
 
 def _undone(reason):
@@ -473,9 +500,9 @@ def _act(verb, arg=None, timeout=5.0, gated=True):
     return "ok" if ok else "[failed]"
 
 
-def _effect(verb, arg=None, timeout=5.0, gated=True, done=None):
+def _effect(verb, arg=None, timeout=5.0, gated=True, done=None, cancelable=True):
     """Run an effect verb: `done` (or the host's confirmation) on success, else a falsy `_Undone`."""
-    ok, msg = _act_outcome(verb, arg, timeout, gated)
+    ok, msg = _act_outcome(verb, arg, timeout, gated, cancelable)
     if not ok:
         return _undone(msg)
     if done is not None:
@@ -483,12 +510,12 @@ def _effect(verb, arg=None, timeout=5.0, gated=True, done=None):
     return msg or "ok"
 
 
-def _act_outcome(verb, arg=None, timeout=5.0, gated=True):
+def _act_outcome(verb, arg=None, timeout=5.0, gated=True, cancelable=True):
     """Send a device verb to the host and block (briefly) for `(ok, message)`. Effectful verbs are
     arm-gated (gated=True); read-back verbs pass gated=False — reading state has no side effect."""
     if _host_send is None:
         return False, "[no host]"
-    if gated and _gated():
+    if gated and (_gated() if cancelable else _authority_gated()):
         return False, "[disarmed]"
     ev = threading.Event()
     with _act_lock:
@@ -706,6 +733,8 @@ if _IS_WIN:
     _u.SetClipboardData.argtypes = [wintypes.UINT, _HANDLE]
     _u.SendInput.restype = wintypes.UINT
     _u.SendInput.argtypes = [wintypes.UINT, ctypes.c_void_p, ctypes.c_int]
+    _u.MapVirtualKeyW.restype = wintypes.UINT
+    _u.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
     _k.GlobalAlloc.restype = _HANDLE
     _k.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
     _k.GlobalFree.restype = _HANDLE
@@ -736,7 +765,10 @@ if _IS_WIN:
     _INPUT_MOUSE = 0
     _INPUT_KEYBOARD = 1
     _KEYEVENTF_KEYUP = 0x0002
+    _KEYEVENTF_SCANCODE = 0x0008
     _KEYEVENTF_UNICODE = 0x0004
+    _KEYEVENTF_EXTENDEDKEY = 0x0001
+    _MAPVK_VK_TO_VSC_EX = 4
     _MOUSEEVENTF_MOVE = 0x0001
     _MOUSEEVENTF_ABSOLUTE = 0x8000
     _MOUSEEVENTF_LEFTDOWN = 0x0002
@@ -778,13 +810,34 @@ if _IS_WIN:
 
     def _send_keys(inputs):
         n = len(inputs)
+        if not n:
+            return 0
         arr = (_INPUT * n)(*inputs)
-        _user32.SendInput(n, arr, ctypes.sizeof(_INPUT))
+        sent = int(_user32.SendInput(n, ctypes.cast(arr, ctypes.c_void_p), ctypes.sizeof(_INPUT)))
+        if sent != n:
+            raise RuntimeError("SendInput accepted %d of %d input events" % (sent, n))
+        return sent
 
     def _mk_key(vk, up):
         i = _INPUT()
         i.type = _INPUT_KEYBOARD
-        i.u.ki = _KEYBDINPUT(vk, 0, _KEYEVENTF_KEYUP if up else 0, 0, _ACTION_SYNTH_SIG)
+        # Games consuming Raw Input/DirectInput may ignore a virtual-key-only event with no
+        # hardware scan code. Match the native injector's layout-aware mapping and mark the scan
+        # code as authoritative so Python macro input behaves like a physical key edge.
+        sc = int(_user32.MapVirtualKeyW(int(vk), _MAPVK_VK_TO_VSC_EX))
+        nav = 0x21 <= vk <= 0x28 or vk in (0x2D, 0x2E)
+        prefix = (sc >> 8) & 0xFF
+        if prefix == 0xE1 or sc == 0:
+            # Pause has no single make code. Preserve the virtual-key path for it and unmapped VKs.
+            flags = _KEYEVENTF_KEYUP if up else 0
+            i.u.ki = _KEYBDINPUT(vk, 0, flags, 0, _ACTION_SYNTH_SIG)
+            return i
+        flags = _KEYEVENTF_SCANCODE
+        if prefix == 0xE0 or nav:
+            flags |= _KEYEVENTF_EXTENDEDKEY
+        if up:
+            flags |= _KEYEVENTF_KEYUP
+        i.u.ki = _KEYBDINPUT(0, sc & 0xFF, flags, 0, _ACTION_SYNTH_SIG)
         return i
 
     def _mk_unicode(ch, up):
@@ -818,7 +871,10 @@ def key(name):
 
 def key_down(name):
     if _BOUND:
-        return _effect("key_down", str(name), done=True)
+        result = _effect("key_down", str(name), done=True)
+        if result is True:
+            _key_hold_track(name, True)
+        return result
     if not _IS_WIN:
         return _undone("[unsupported]")
     vk = _vk(name)
@@ -827,20 +883,30 @@ def key_down(name):
     if _gated():
         return _undone("[disarmed]")
     _send_keys([_mk_key(vk, False)])
+    _key_hold_track(name, True)
     return True
 
 
 def key_up(name):
     if _BOUND:
-        return _effect("key_up", str(name), done=True)
+        result = _effect("key_up", str(name), done=True, cancelable=False)
+        if result is True:
+            _key_hold_track(name, False)
+        return result
     if not _IS_WIN:
         return _undone("[unsupported]")
     vk = _vk(name)
     if vk is None:
         return _undone("[unknown key %r]" % name)
-    if _gated():
+    if (
+        (not _armed)
+        or getattr(_tls, "mock", False)
+        or not getattr(_tls, "authorized", False)
+        or getattr(_tls, "arm_generation", -1) != _arm_generation
+    ):
         return _undone("[disarmed]")
     _send_keys([_mk_key(vk, True)])
+    _key_hold_track(name, False)
     return True
 
 
@@ -1109,5 +1175,14 @@ def focus(title):
 
 
 def sleep(ms):
-    """Sleep for `ms` milliseconds."""
-    time.sleep(ms / 1000.0)
+    """Sleep for `ms` milliseconds. A newer fire interrupts this Neuron sleep."""
+    seconds = float(ms) / 1000.0
+    if seconds < 0:
+        # Preserve time.sleep's rejection of negative delays (ValueError).
+        time.sleep(seconds)
+    cancel_event = getattr(_tls, "cancel_event", None)
+    if cancel_event is not None:
+        if cancel_event.wait(seconds):
+            raise _MacroCancelled()
+    else:
+        time.sleep(seconds)

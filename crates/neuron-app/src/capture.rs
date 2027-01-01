@@ -935,6 +935,9 @@ mod tests {
 
     #[test]
     fn cancel_bumps_generation_and_clears_chord_and_seq_handlers() {
+        // Serialize with the other cancel/gate tests: `cancel()` clears the process-global
+        // CAPTURE_ACTIVE latch, so an unlocked run could lower a gate a locked test just raised.
+        let _guard = CAPTURE_TEST_LOCK.lock().expect("capture test lock");
         let before = GENERATION.with(std::cell::Cell::get);
         CHORD_HANDLER.with(|h| *h.borrow_mut() = Some(Box::new(|_, _, _, _| {})));
         SEQ_HANDLER.with(|h| *h.borrow_mut() = Some(Box::new(|_, _| {})));

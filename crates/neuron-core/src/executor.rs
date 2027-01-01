@@ -161,7 +161,7 @@ impl DispatchExecutor {
     ) -> Option<DispatchOutcome> {
         let matched = {
             let _t = crate::latency::start(&crate::latency::RESOLVE);
-            engine.resolve(trigger)
+            engine.resolve_for_dispatch(trigger)
         };
         let first = matched.first()?;
         // A leading Echo replays history. Later echoes replay an action already in this batch.

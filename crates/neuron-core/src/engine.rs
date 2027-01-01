@@ -339,7 +339,11 @@ impl Engine {
 
     /// Add a rule to a named `HyperShift` layer (builder-style). The layer is created on first use.
     pub fn with_layer_rule(mut self, layer: impl Into<String>, rule: Rule) -> Self {
-        self.layers.entry(layer.into()).or_default().push(rule);
+        let layer = layer.into();
+        self.layers.entry(layer.clone()).or_default().push(Rule {
+            layer: Some(layer),
+            ..rule
+        });
         self
     }
 
@@ -536,6 +540,25 @@ impl Engine {
         let mut out = Vec::new();
         self.resolve_each(fired, |r| out.push(r));
         out
+    }
+
+    /// Resolve the rules the live dispatcher should execute. If any active layer matches the
+    /// trigger, its matching rules override base rules; every matching rule in the active layer
+    /// tier is retained. Without an active-layer match, all matching base rules remain available.
+    ///
+    /// This keeps the full [`resolve`](Self::resolve) view useful for previews while giving
+    /// physical HyperShift binds the expected override behavior.
+    #[must_use]
+    pub fn resolve_for_dispatch(&self, fired: &Trigger) -> Vec<&Rule> {
+        let matched = self.resolve(fired);
+        if matched.iter().any(|rule| rule.layer.is_some()) {
+            matched
+                .into_iter()
+                .filter(|rule| rule.layer.is_some())
+                .collect()
+        } else {
+            matched
+        }
     }
 
     /// Which named `HyperShift` layer(s) this trigger ACTIVATES — i.e. layers that contain a rule
@@ -1188,6 +1211,22 @@ mod tests {
         engine.hold("L");
         let log = engine.dispatch(&input(), &ctx);
         assert_eq!(log.len(), 2, "base + layer while held");
+    }
+
+    #[test]
+    fn resolve_for_dispatch_uses_active_layer_as_override_tier() {
+        let trigger = input();
+        let mut engine = Engine::new(vec![Rule::new(trigger.clone(), Action::Noop)])
+            .with_layer_rule("hypershift", Rule::new(trigger.clone(), Action::Noop))
+            .with_layer_rule("hypershift", Rule::new(trigger.clone(), Action::Noop));
+
+        assert_eq!(engine.resolve_for_dispatch(&trigger).len(), 1);
+        engine.hold("hypershift");
+        assert_eq!(
+            engine.resolve_for_dispatch(&trigger).len(),
+            2,
+            "keep all matching actions in the active override tier and drop base actions"
+        );
     }
 
     #[test]
