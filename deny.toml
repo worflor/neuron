@@ -7,20 +7,15 @@
 
 # ── advisories ─────────────────────────────────────────────────────────────────────────
 [advisories]
-vulnerability = "deny"
-unmaintained = "warn"
+unmaintained = "workspace"
 yanked = "warn"
-notice = "warn"
 # Paths to ignore with documented justification (append RUSTSEC-XXXX-XXXX entries here).
 ignore = []
 
 # ── licenses ───────────────────────────────────────────────────────────────────────────
 [licenses]
-unlicensed = "deny"
-# Copyleft and weak-copyleft are forbidden; only permissive licenses.
-copyleft = "deny"
-# Allowlist — anything not listed is denied.
-default = "deny"
+version = 2
+# Allowlist — anything not listed is denied by default.
 allow = [
     "MIT",
     "Apache-2.0",
