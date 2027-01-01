@@ -33,7 +33,7 @@ Use the linked evidence to answer for the user's version and hardware.
 - **Which devices work?** Check `docs/STATUS.md` for verified hardware and feature grades.
   To help test another device, press **check** on its DEVICE row, then **report** (it opens the
   [device report](https://github.com/worflor/neuron/issues/new?template=device_report.yml) filled in),
-  or use the optional [`neuron-compat` skill](../neuron-compat/SKILL.md).
+  or use the optional [`neuron-device-report` skill](../neuron-device-report/SKILL.md).
 - **Linux or Mac?** Windows is the released platform. Linux app and CLI build from source,
   but have no released package or native Razer HID verification; macOS has no backend.
 - **Why does Windows warn when I run it?** The Windows builds are unsigned. Check the

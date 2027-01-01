@@ -72,7 +72,7 @@ issue text outside the bundle so its manifest hashes remain valid.
 
 No command uploads evidence or files GitHub issues. For a manual walkthrough,
 see [Compatibility Lab](COMPATIBILITY-LAB.md#try-it-yourself); the
-[neuron-compat skill](../../skills/neuron-compat/SKILL.md) can guide the same steps.
+[neuron-device-report skill](../../skills/neuron-device-report/SKILL.md) can guide the same steps.
 In the app, a device row's **check** runs `lighting` (or the HID++ or VIA reads) for
 that one device. This collector does not claim that a registry capability worked.
 

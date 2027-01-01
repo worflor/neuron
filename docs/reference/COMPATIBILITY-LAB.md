@@ -30,13 +30,13 @@ Compatibility Lab helps investigate devices I don't have on my desk. You don't n
 
 **keep the local dossier private.** It can contain serials, paths and other identifiers. The default export leaves out those fields and raw input, but you should still review it. Recording input or including raw descriptors is a separate opt-in, not part of these steps. The bundle verifies its own structure, not that your device is supported.
 
-This is HID evidence, not automatic device support. Audio endpoints, non-HID functions and unknown output experiments need separate reviewed procedures. Missing evidence never authorizes guessed writes. [CLI reference](CLI.md#compatibility-lab) · [optional guided skill](../../skills/neuron-compat/SKILL.md).
+This is HID evidence, not automatic device support. Audio endpoints, non-HID functions and unknown output experiments need separate reviewed procedures. Missing evidence never authorizes guessed writes. [CLI reference](CLI.md#compatibility-lab) · [optional guided skill](../../skills/neuron-device-report/SKILL.md).
 
 ## Ownership and architecture
 
 `neuron-core::compat` owns schemas, capture bounds, evidence classification,
 export projection and integrity checks. The CLI is a thin front-end; the
-[neuron-compat skill](../../skills/neuron-compat/SKILL.md) chooses investigations
+[neuron-device-report skill](../../skills/neuron-device-report/SKILL.md) chooses investigations
 and explains them. Collection uses `transport::enumerate` and the hardware-policy
 guarded `research_metadata` seam. It does not use the adoption ledger, synthesize
 definitions, acquire device custody, send commands or create another dispatcher.

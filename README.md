@@ -155,7 +155,7 @@ the [FAQ](docs/FAQ.md) covers installing, updating, profiles, macros and trouble
 <details>
 <summary><b>optional: using a coding agent</b></summary>
 
-if you already use OpenCode, Claude Code or something similar, neuron includes [setup and update](skills/neuron-lazy-update/SKILL.md), [CLI configuration](skills/neuron-cli/SKILL.md), [macros](skills/neuron-macros/SKILL.md) and [compatibility research](skills/neuron-compat/SKILL.md) skills. they're a shortcut for workflows you can also do yourself. check any device changes and review evidence before sharing it.
+if you already use OpenCode, Claude Code or something similar, neuron includes [setup and update](skills/neuron-lazy-update/SKILL.md), [CLI configuration](skills/neuron-cli/SKILL.md), [macros](skills/neuron-macros/SKILL.md) and [device bug & support reports](skills/neuron-device-report/SKILL.md) skills. they're a shortcut for workflows you can also do yourself. check any device changes and review evidence before sharing it.
 
 </details>
 
@@ -228,7 +228,7 @@ clipboard tools live on the same `Trigger → Action` path: ordered bounded text
 
 i can't own every mouse, keyboard, and pad: Razer, Logitech HID++, QMK/VIA/VialRGB, LampArray, or OpenRGB-bridged gear (Redragon, Corsair, SteelSeries, ASUS, HyperX, etc.). plug yours in, press **check** on its row, then **report**: a device report opens with the device, your system and the check filled in. add what worked and what didn't. a partial result is still useful. no row for it? [file a device report](https://github.com/worflor/neuron/issues/new?template=device_report.yml) by hand.
 
-want to dig deeper? [Compatibility Lab](docs/reference/COMPATIBILITY-LAB.md#try-it-yourself) walks you through read-only steps that inspect your device and export a report you can read before you share it. nothing uploads on its own. the optional [`neuron-compat` skill](skills/neuron-compat/SKILL.md) can guide the same steps.
+want to dig deeper? [Compatibility Lab](docs/reference/COMPATIBILITY-LAB.md#try-it-yourself) walks you through read-only steps that inspect your device and export a report you can read before you share it. nothing uploads on its own. the optional [`neuron-device-report` skill](skills/neuron-device-report/SKILL.md) can guide the same steps.
 
 ## contributing
 

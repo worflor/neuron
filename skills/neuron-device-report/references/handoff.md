@@ -25,6 +25,10 @@ definitions or source fixtures.
 The collector observes HID collections the existing backend can enumerate. It does
 not enumerate every audio/PnP function, compare GameInput against Raw Input, read
 firmware, infer Bluetooth pairing, or automatically probe a vendor protocol.
+For those gaps, `neuron universal doctor` (USB xHCI / Bluetooth / filter-driver
+checks), `neuron universal forensics` (SMBIOS + cross-bus HID classification),
+and `neuron universal nintendo-inspect` (read-only Nintendo controller checks)
+provide read-only companion diagnostics.
 Windows supplies parsed fields rather than raw USB descriptor bytes. Linux retains
 raw descriptors locally and currently has incomplete normalized field metadata;
 this public input-capture recipe consequently refuses those Linux collections.

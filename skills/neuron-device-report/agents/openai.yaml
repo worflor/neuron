@@ -1,4 +1,4 @@
 interface:
-  display_name: "Neuron Compatibility Lab"
-  short_description: "Collect safe hardware evidence and useful support reports"
-  default_prompt: "Use $neuron-compat to investigate this device and prepare a reviewed compatibility evidence bundle."
+  display_name: "Neuron Device Report"
+  short_description: "Safely test your gear and write a bug or device-support report"
+  default_prompt: "Use $neuron-device-report to safely inspect my device, check what Neuron sees, and draft a privacy-checked bug report or device-support request."

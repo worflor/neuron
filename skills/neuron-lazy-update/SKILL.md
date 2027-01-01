@@ -20,6 +20,7 @@ for the relevant commands, release workflow, and product evidence.
 | hands you a `reports/bug-…` folder or a prompt from neuron's bug-report button | [issues.md](issues.md#starting-from-a-bug-report) |
 | author or revise a Python macro, beacon, or action-specific macro | [neuron-macros](../neuron-macros/SKILL.md) |
 | author bindings, cast, lighting, profiles, or a complete CLI setup | [neuron-cli](../neuron-cli/SKILL.md) |
+| check unfamiliar/unsupported hardware and draft a device report | [neuron-device-report](../neuron-device-report/SKILL.md) |
 
 Read only the file you need.
 
