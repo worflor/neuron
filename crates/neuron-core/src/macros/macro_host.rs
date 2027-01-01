@@ -1657,7 +1657,7 @@ impl MacroHost {
         if PENDING_MACRO_FIRES.load(Ordering::Acquire) > 0 {
             return match self.published_definition(id) {
                 PublishedDefinition::Found(mode, generation) => self.queue_registered(
-                    id, ctx, mock, restart, (armed, arm_generation), generation, mode,
+                    id, ctx, mock, restart, (armed, arm_generation), (generation, mode),
                 ),
                 PublishedDefinition::Missing => {
                     self.queue_discovery(id, ctx, mock, restart, (armed, arm_generation))
@@ -1695,7 +1695,7 @@ impl MacroHost {
                 let expected_generation = g.generations.get(id).copied().unwrap_or(0);
                 drop(g);
                 return self.queue_registered(
-                    id, ctx, mock, restart, (armed, arm_generation), expected_generation, mode,
+                    id, ctx, mock, restart, (armed, arm_generation), (expected_generation, mode),
                 );
             } else {
                 drop(g);
@@ -1710,8 +1710,7 @@ impl MacroHost {
                     mock,
                     restart,
                     (armed, arm_generation),
-                    generation,
-                    mode,
+                    (generation, mode),
                 )
             }
             PublishedDefinition::Missing => {
@@ -1728,10 +1727,10 @@ impl MacroHost {
         mock: bool,
         restart: bool,
         authority: (bool, u64),
-        expected_generation: u64,
-        mode: MacroMode,
+        target: (u64, MacroMode),
     ) -> String {
         let (armed, arm_generation) = authority;
+        let (expected_generation, mode) = target;
         if self.enqueue_queued_fire(QueuedFireKind::Registered {
             id: id.to_string(),
             ctx: ctx.clone(),
