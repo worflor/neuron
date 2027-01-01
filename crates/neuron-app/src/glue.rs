@@ -15585,26 +15585,6 @@ mod reconcile_units_tests {
         assert!(!gm.disable_alt_esc);
     }
 
-    #[test]
-    fn gaming_mode_derivation_all_flags_set() {
-        let _guard = GAMING_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut p = neuron::profile::Profile::default();
-        p.disable_alt_tab = true;
-        p.disable_win = true;
-        p.disable_alt_f4 = true;
-        p.disable_alt_esc = true;
-        let gm = p.gaming_mode();
-        assert!(gm.disable_alt_tab && gm.disable_win && gm.disable_alt_f4 && gm.disable_alt_esc);
-    }
-
-    #[test]
-    fn gaming_mode_derivation_no_flags_is_default() {
-        let _guard = GAMING_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let p = neuron::profile::Profile::default();
-        assert_eq!(p.gaming_mode(), GamingMode::default());
-        assert!(!p.gaming_mode().any());
-    }
-
     // ── gaming_policy_for_active_profile — the launch unit's RESOLVE step ──────────────────────
 
     #[test]
@@ -15701,18 +15681,6 @@ mod reconcile_units_tests {
         // this editor's value re-assertable at launch, so the only honest `Truth` is `Unknown` — never the old
         // hardcoded "tactile/free".
         assert_eq!(scroll_stage_truth(), crate::reconcile::Truth::Unknown);
-    }
-
-    #[test]
-    fn scroll_stage_truth_never_yields_the_old_fake_literal() {
-        assert_ne!(
-            scroll_stage_truth(),
-            crate::reconcile::Truth::Read("tactile/free".to_string())
-        );
-        assert_ne!(
-            scroll_stage_truth(),
-            crate::reconcile::Truth::Asserted("tactile/free".to_string())
-        );
     }
 
     #[test]

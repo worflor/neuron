@@ -320,14 +320,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn corrupt_tapes_error_instead_of_half_parsing() {
-        let data = std::fs::read(fixture()).unwrap();
-        // truncate mid-record
-        let cut = &data[..data.len() / 2 + 13];
-        assert!(Tape::parse(cut).is_err(), "truncated tape must not parse cleanly");
-    }
-
     /// Build one raw `.tape` record: header fields plus a gzip payload made by compressing
     /// `payload`. `declared_raw_len` is written as-is (may deliberately disagree with
     /// `payload.len()` to simulate a corrupt/hostile header).

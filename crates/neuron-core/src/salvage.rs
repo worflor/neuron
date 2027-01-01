@@ -677,9 +677,16 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     // this step widens (or narrows) to the destination's true permissions, not just restricts.
     // On Windows this carries the readonly flag. Best-effort — a metadata hiccup must not fail
     // the save.
-    if let Ok(meta) = std::fs::metadata(path) {
-        if let Err(e) = std::fs::set_permissions(&tmp, meta.permissions()) {
-            eprintln!("neuron: could not carry {}'s permissions onto the new write ({e})", path.display());
+    // On Unix, match the existing regular file's mode bits (never following symlinks, which could
+    // widen 0600 temp permissions). On Windows, ReplaceFileW preserves the destination's ACL and
+    // attributes directly; copying a readonly attribute onto `tmp` would make ReplaceFileW fail
+    // with ERROR_ACCESS_DENIED and prevent cleanup of `tmp`.
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.file_type().is_symlink() {
+            if let Err(e) = std::fs::set_permissions(&tmp, meta.permissions()) {
+                eprintln!("neuron: could not carry {}'s permissions onto the new write ({e})", path.display());
+            }
         }
     }
     #[cfg(windows)]
@@ -748,6 +755,7 @@ fn publish_replace_windows(tmp: &Path, dest: &Path) -> std::io::Result<()> {
                 | ERROR_UNABLE_TO_MOVE_REPLACEMENT_2
         ))
     };
+    let mut dest_may_be_removed = false;
     for attempt in 0..RETRIES {
         let ok = unsafe {
             ReplaceFileW(
@@ -763,6 +771,12 @@ fn publish_replace_windows(tmp: &Path, dest: &Path) -> std::io::Result<()> {
             return Ok(());
         }
         let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT | ERROR_UNABLE_TO_MOVE_REPLACEMENT_2)
+        ) {
+            dest_may_be_removed = true;
+        }
         if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
             // destination vanished between the exists() check and here — nothing left to preserve,
             // so a plain rename finishes the publish. ReplaceFileW can also leave this exact state
@@ -773,7 +787,13 @@ fn publish_replace_windows(tmp: &Path, dest: &Path) -> std::io::Result<()> {
                     std::thread::sleep(Duration::from_millis(25));
                     continue;
                 }
-                Err(rename_err) => return Err(rename_err),
+                Err(rename_err) => {
+                    // Never delete `tmp` if an earlier 1176/1177 may already have removed `dest`.
+                    if !dest_may_be_removed {
+                        let _ = std::fs::remove_file(tmp);
+                    }
+                    return Err(rename_err);
+                }
             }
         }
         // Indexers and antivirus filters can briefly hold either directory entry after both of our
@@ -783,12 +803,13 @@ fn publish_replace_windows(tmp: &Path, dest: &Path) -> std::io::Result<()> {
             std::thread::sleep(Duration::from_millis(25));
             continue;
         }
-        // 1176/1177 may already have removed the destination. Preserve the complete replacement for
-        // manual recovery if the bounded repair budget somehow expires; deleting it would lose both.
-        if !matches!(
-            err.raw_os_error(),
-            Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT | ERROR_UNABLE_TO_MOVE_REPLACEMENT_2)
-        ) {
+        // 1176/1177 may already have removed the destination. If we ran out of retries and `dest`
+        // is already gone, try one final plain rename before preserving `tmp` for manual recovery.
+        if dest_may_be_removed {
+            if std::fs::symlink_metadata(dest).is_err() && std::fs::rename(tmp, dest).is_ok() {
+                return Ok(());
+            }
+        } else {
             let _ = std::fs::remove_file(tmp);
         }
         return Err(err);
@@ -829,51 +850,30 @@ mod tests {
     }
 
     #[test]
-    fn salvage_field_keeps_good_and_defaults_bad() {
-        let t = table("good = 7\nbad = \"not a number\"\n");
-        assert_eq!(salvage_field::<u32>(&t, "good", "t.toml"), Some(7));
-        assert_eq!(salvage_field::<u32>(&t, "bad", "t.toml"), None); // malformed → None (keep default)
-        assert_eq!(salvage_field::<u32>(&t, "absent", "t.toml"), None); // absent → None
-    }
+    fn salvage_primitives_preserve_valid_entries_and_handle_wrong_shapes() {
+        let scalars = table("good = 7\nbad = \"not a number\"\n");
+        assert_eq!(salvage_field::<u32>(&scalars, "good", "t.toml"), Some(7));
+        assert_eq!(salvage_field::<u32>(&scalars, "bad", "t.toml"), None);
+        assert_eq!(salvage_field::<u32>(&scalars, "absent", "t.toml"), None);
 
-    #[test]
-    fn salvage_vec_drops_only_the_bad_element_and_keeps_order() {
-        // element 1 is malformed (missing `n` / wrong shape); 0 and 2 survive, in order.
-        let t = table("items = [ { n = 1 }, { nope = true }, { n = 3 } ]\n");
-        let got: Option<Vec<Item>> = salvage_vec(&t, "items", "t.toml");
-        assert_eq!(got, Some(vec![Item { n: 1 }, Item { n: 3 }]));
-    }
+        let arr = table("items = [ { n = 1 }, { nope = true }, { n = 3 } ]\n");
+        assert_eq!(salvage_vec::<Item>(&arr, "items", "t.toml"), Some(vec![Item { n: 1 }, Item { n: 3 }]));
+        assert_eq!(
+            salvage_vec_positional::<Item>(&arr, "items", "t.toml"),
+            Some(vec![Item { n: 1 }, Item { n: 0 }, Item { n: 3 }])
+        );
 
-    #[test]
-    fn salvage_vec_positional_defaults_bad_elements_in_place() {
-        // element 1 is malformed; instead of dropping (which would shift element 2 to index 1),
-        // it must be reset to the default IN PLACE, keeping every surviving element's index.
-        let t = table("items = [ { n = 1 }, { nope = true }, { n = 3 } ]\n");
-        let got: Option<Vec<Item>> = salvage_vec_positional(&t, "items", "t.toml");
-        assert_eq!(got, Some(vec![Item { n: 1 }, Item { n: 0 }, Item { n: 3 }]));
-    }
+        let not_arr = table("items = 5\n");
+        assert_eq!(salvage_vec::<Item>(&not_arr, "items", "t.toml"), None);
+        assert_eq!(salvage_vec::<Item>(&not_arr, "absent", "t.toml"), None);
+        assert_eq!(salvage_vec_positional::<Item>(&not_arr, "items", "t.toml"), None);
+        assert_eq!(salvage_vec_positional::<Item>(&not_arr, "absent", "t.toml"), None);
 
-    #[test]
-    fn salvage_vec_positional_none_when_not_an_array() {
-        let t = table("items = 5\n");
-        assert_eq!(salvage_vec_positional::<Item>(&t, "items", "t.toml"), None);
-        assert_eq!(salvage_vec_positional::<Item>(&t, "absent", "t.toml"), None);
-    }
-
-    #[test]
-    fn salvage_vec_none_when_not_an_array() {
-        let t = table("items = 5\n");
-        assert_eq!(salvage_vec::<Item>(&t, "items", "t.toml"), None);
-        assert_eq!(salvage_vec::<Item>(&t, "absent", "t.toml"), None);
-    }
-
-    #[test]
-    fn salvage_map_drops_only_the_bad_entry() {
-        let t = table("[m.a]\nn = 1\n[m.b]\nnope = true\n[m.c]\nn = 3\n");
-        let got = salvage_map::<Item>(&t, "m", "t.toml").expect("m is a table");
+        let map = table("[m.a]\nn = 1\n[m.b]\nnope = true\n[m.c]\nn = 3\n");
+        let got = salvage_map::<Item>(&map, "m", "t.toml").expect("m is a table");
         assert_eq!(got.get("a"), Some(&Item { n: 1 }));
         assert_eq!(got.get("c"), Some(&Item { n: 3 }));
-        assert_eq!(got.get("b"), None); // the malformed entry dropped, siblings kept
+        assert_eq!(got.get("b"), None);
     }
 
     #[test]
@@ -1082,6 +1082,14 @@ mod tests {
         atomic_write(&target, b"third").expect("third write (same-length overwrite) must succeed");
         assert_eq!(std::fs::read(&target).unwrap(), b"third");
 
+        // no stray `.tmp` sibling is left behind after a successful write.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "atomic_write left a temp file: {leftovers:?}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1132,29 +1140,6 @@ mod tests {
         // the ORIGINAL bytes were preserved before any save could clobber them.
         let backed_up = std::fs::read_to_string(dir.join("demo.toml.bad")).expect("`.bad` written");
         assert_eq!(backed_up, raw, "the .bad backup is the user's exact original bytes");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn atomic_write_replaces_existing_and_leaves_no_temp() {
-        let dir = std::env::temp_dir().join(format!("neuron-atomic-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let path = dir.join("cfg.toml");
-
-        atomic_write(&path, b"first").expect("first write");
-        assert_eq!(std::fs::read(&path).unwrap(), b"first");
-        atomic_write(&path, b"second overwrites").expect("second write");
-        assert_eq!(std::fs::read(&path).unwrap(), b"second overwrites");
-
-        // no stray `.tmp` sibling is left behind after a successful write.
-        let leftovers: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(std::result::Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
-            .collect();
-        assert!(leftovers.is_empty(), "atomic_write left a temp file: {leftovers:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1296,26 +1281,6 @@ mod tests {
                  the no-backup warning path was exercised instead of the link path"
             );
         }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// FIX C: `atomic_write` must not silently drop the destination's existing content shape when
-    /// overwriting — the portable half of the permission-preservation check (rename-over-readonly
-    /// fails outright on Windows, which is pre-existing behaviour, not this fix's to solve).
-    #[test]
-    fn atomic_write_updates_content_on_overwrite() {
-        let dir = std::env::temp_dir().join(format!(
-            "neuron_atomic_perm_test_{}_{}",
-            std::process::id(),
-            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("make temp dir");
-        let target = dir.join("cfg.toml");
-
-        atomic_write(&target, b"original").expect("create");
-        atomic_write(&target, b"updated-content").expect("overwrite");
-        assert_eq!(std::fs::read(&target).unwrap(), b"updated-content");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

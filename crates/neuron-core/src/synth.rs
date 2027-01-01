@@ -259,8 +259,12 @@ fn timed_exec(
     let start = Instant::now();
     t.set_feature(&out).ok()?;
     let mut foreign = false;
-    for i in 0..max_polls {
-        std::thread::sleep(Duration::from_millis(2));
+    let sync = t.is_synchronous();
+    let polls = if sync { max_polls.min(2) } else { max_polls };
+    for i in 0..polls {
+        if !sync {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let mut b = [0u8; BUF_LEN];
         if t.get_feature(&mut b).ok() == Some(BUF_LEN) {
             if stale_len == BUF_LEN
@@ -1275,10 +1279,10 @@ pub fn hand_edited(text: &str) -> Option<bool> {
 /// Write `text` to `file` through a temporary sibling, so a crash never leaves a half file that
 /// the registry skips and adoption refuses to replace.
 fn write_atomic(file: &Path, text: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(file.parent().expect("auto path has a parent"))?;
-    let tmp = file.with_extension("toml.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, file)
+    if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::salvage::atomic_write(file, text.as_bytes())
 }
 
 /// The provenance lines an existing file carries: its "how the lighting bytes were chosen" notes

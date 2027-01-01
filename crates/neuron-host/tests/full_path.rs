@@ -106,3 +106,4 @@ fn wire_bytes_to_device_frames_with_clean_fallback() {
         assert!(all_green || all_red, "torn frame observed: {frame:?}");
     }
 }
+

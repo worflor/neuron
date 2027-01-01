@@ -716,6 +716,7 @@ impl Pattern for Caustic {
     }
 
     fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
+        let t = super::safe_time_f32(t);
         let geom = LayerGeometry {
             bounds: if self.bounds.rows > 0 && self.bounds.cols > 0 {
                 self.bounds
@@ -737,7 +738,7 @@ impl Pattern for Caustic {
         } else {
             if !crate::capture::key_reads_suppressed() {
                 self.field_input
-                    .poll_system_keys(Duration::from_secs_f32(t.max(0.0)));
+                    .poll_system_keys(super::safe_duration_f32(t));
             }
             let _ = self.field_input.publish_tick();
             let (input, generation) = self.field_input.snapshot_for_matrix(
@@ -758,14 +759,14 @@ impl Pattern for Caustic {
         let ctx = FrameContext {
             session_epoch: 0,
             tick: 0,
-            elapsed: Duration::from_secs_f32(t.max(0.0)),
-            dt: Duration::from_secs_f32(dt),
+            elapsed: super::safe_duration_f32(t),
+            dt: super::safe_duration_f32(dt),
             discontinuity: false,
             input: &input,
         };
         self.advance(&ctx, &geom);
         let emit_ctx = EmitContext {
-            elapsed: Duration::from_secs_f32(t.max(0.0)),
+            elapsed: super::safe_duration_f32(t),
         };
         self.emit(&emit_ctx, &geom)
     }

@@ -248,101 +248,49 @@ mod resolution_tests {
         }
     }
 
-    // ── pick_by_needles (resolve_capture's decision) ────────────────────────────────────────
-
     #[test]
-    fn explicit_needle_wins_even_when_a_fallback_needle_would_also_match() {
+    fn pick_by_needles_precedence_and_fallbacks() {
+        // Explicit needle beats fallback list and matches case-insensitively.
         let cands = vec![
-            ep("1", "Microphone (Razer Seiren V3 Mini)", Flow::Capture),
+            ep("1", "Microphone (RAZER SEIREN V3 MINI)", Flow::Capture),
             ep("2", "HyperX QuadCast", Flow::Capture),
         ];
-        // explicit "quadcast" must win outright — the fallback list is never consulted.
-        let picked = pick_by_needles(&cands, Some("quadcast"), &["seiren", "razer"]).unwrap();
-        assert_eq!(picked.id, "2");
-    }
+        assert_eq!(pick_by_needles(&cands, Some("quadcast"), &["seiren", "razer"]).unwrap().id, "2");
+        assert_eq!(pick_by_needles(&cands, Some("razer seiren v3 mini"), &[]).unwrap().id, "1");
 
-    #[test]
-    fn explicit_needle_matches_case_insensitively_via_the_shared_predicate() {
-        let cands = vec![ep("1", "Microphone (RAZER SEIREN V3 MINI)", Flow::Capture)];
-        let picked = pick_by_needles(&cands, Some("razer seiren v3 mini"), &[]).unwrap();
-        assert_eq!(picked.id, "1");
-    }
-
-    #[test]
-    fn no_explicit_needle_falls_to_first_fallback_that_matches_anything() {
-        // "seiren" matches nothing here; "razer" is the first fallback that does.
-        let cands = vec![
-            ep("1", "Microphone (HyperX QuadCast)", Flow::Capture),
-            ep("2", "Microphone (Razer Barracuda)", Flow::Capture),
-        ];
-        let picked = pick_by_needles(&cands, None, &["seiren", "razer"]).unwrap();
-        assert_eq!(picked.id, "2");
-    }
-
-    #[test]
-    fn fallback_needle_priority_beats_enumeration_order() {
-        // "razer" enumerates FIRST, "seiren" second — but fallback order is ["seiren", "razer"],
-        // so the LATER-enumerated "seiren" endpoint wins: needle preference order, not scan order.
-        let cands = vec![
+        // Fallback needle priority beats enumeration order; falls through when first fallback misses.
+        let barracuda_first = vec![
             ep("1", "Microphone (Razer Barracuda)", Flow::Capture),
             ep("2", "Microphone (Razer Seiren V3 Mini)", Flow::Capture),
         ];
-        let picked = pick_by_needles(&cands, None, &["seiren", "razer"]).unwrap();
-        assert_eq!(picked.id, "2");
-    }
+        assert_eq!(pick_by_needles(&barracuda_first, None, &["seiren", "razer"]).unwrap().id, "2");
 
-    #[test]
-    fn no_needle_matches_anything_falls_to_first_enumerated_candidate() {
-        let cands = vec![
+        let only_barracuda = vec![
+            ep("1", "Microphone (HyperX QuadCast)", Flow::Capture),
+            ep("2", "Microphone (Razer Barracuda)", Flow::Capture),
+        ];
+        assert_eq!(pick_by_needles(&only_barracuda, None, &["seiren", "razer"]).unwrap().id, "2");
+
+        // No matching needle falls back to first enumerated; empty candidates yield None.
+        let generic = vec![
             ep("1", "Microphone (Built-in)", Flow::Capture),
             ep("2", "Microphone (Webcam)", Flow::Capture),
         ];
-        let picked = pick_by_needles(&cands, None, &["seiren", "razer"]).unwrap();
-        assert_eq!(picked.id, "1"); // "something connected" — first enumerated, no needle involved
-    }
-
-    #[test]
-    fn empty_candidate_list_resolves_to_none_regardless_of_needles() {
+        assert_eq!(pick_by_needles(&generic, None, &["seiren", "razer"]).unwrap().id, "1");
         assert!(pick_by_needles(&[], Some("seiren"), &["razer"]).is_none());
         assert!(pick_by_needles(&[], None, &["seiren", "razer"]).is_none());
     }
 
-    // ── pick_render (resolve_render's decision) ─────────────────────────────────────────────
-
     #[test]
-    fn render_explicit_needle_wins_over_the_default_id() {
+    fn pick_render_precedence_and_fallbacks() {
         let cands = vec![
             ep("dev-1", "Speakers (Razer)", Flow::Render),
             ep("dev-2", "Headset (Generic)", Flow::Render),
         ];
-        // dev-1 is the system default, but an explicit needle for "headset" must still win.
-        let picked = pick_render(&cands, Some("headset"), Some("dev-1")).unwrap();
-        assert_eq!(picked.id, "dev-2");
-    }
-
-    #[test]
-    fn render_no_explicit_needle_falls_to_the_default_id_match() {
-        let cands = vec![
-            ep("dev-1", "Speakers", Flow::Render),
-            ep("dev-2", "Headset", Flow::Render),
-        ];
-        let picked = pick_render(&cands, None, Some("dev-2")).unwrap();
-        assert_eq!(picked.id, "dev-2");
-    }
-
-    #[test]
-    fn render_default_id_that_matches_no_candidate_falls_to_first_enumerated() {
-        // the "current default" id came back stale/disconnected — never silently pick nothing.
-        let cands = vec![
-            ep("dev-1", "Speakers", Flow::Render),
-            ep("dev-2", "Headset", Flow::Render),
-        ];
-        let picked = pick_render(&cands, None, Some("dev-unplugged")).unwrap();
-        assert_eq!(picked.id, "dev-1");
-    }
-
-    #[test]
-    fn render_empty_candidates_resolves_to_none() {
+        // Explicit needle beats system default; otherwise default id wins; stale default falls back to first.
+        assert_eq!(pick_render(&cands, Some("headset"), Some("dev-1")).unwrap().id, "dev-2");
+        assert_eq!(pick_render(&cands, None, Some("dev-2")).unwrap().id, "dev-2");
+        assert_eq!(pick_render(&cands, None, Some("dev-unplugged")).unwrap().id, "dev-1");
         assert!(pick_render(&[], Some("headset"), Some("dev-1")).is_none());
         assert!(pick_render(&[], None, None).is_none());
     }

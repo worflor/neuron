@@ -39,6 +39,9 @@ on:
         options: [quick, full]
         default: quick
 
+permissions:
+  contents: read
+
 # A new push to the same branch supersedes the old run - don't burn minutes on stale commits.
 concurrency:
   group: ci-${{ github.ref }}
@@ -166,7 +169,7 @@ jobs:
       - name: Linux GUI build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libfontconfig1-dev libasound2-dev libudev-dev
+          sudo apt-get install -y libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libfontconfig1-dev libasound2-dev libudev-dev libxkbcommon-x11-0 xvfb
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3, pinned to the same commit as release.yml
         with:
           cache-on-failure: true
@@ -178,10 +181,24 @@ jobs:
           restore-keys: pbs-${{ runner.os }}-
 
       - name: validate
-        shell: pwsh
-        run: ./validate.ps1 -Mode ${{ inputs.depth == 'full' && 'full' || 'quick' }}
+        shell: bash
+        env:
+          NEURON_REQUIRE_GUI: "1"
+        run: xvfb-run -a pwsh -File ./validate.ps1 -Mode ${{ inputs.depth == 'full' && 'full' || 'quick' }}
 
-      # After the suite so a formatting advisory never masks a test failure. Cannot fail the job.
+      # Run clippy on the cheap 1x linux runner on quick PRs too (full mode already runs it).
+      - name: clippy
+        if: github.event_name != 'workflow_dispatch' || inputs.depth != 'full'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Prebuilt cargo-deny so `validate.ps1 -Mode lint` enforces deny.toml (licenses, bans,
+      # vulnerability advisories). Stricter `cargo audit --deny warnings` runs in nightly.yml.
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2
+        with:
+          tool: cargo-deny
+
+      # After the suite so a formatting advisory never masks a test failure.
       - name: lint
         shell: pwsh
         run: ./validate.ps1 -Mode lint

@@ -26,7 +26,7 @@
 //! last heartbeat, and the last ~1k events in order. The crash report stops being a mystery
 //! and becomes a narrative.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -88,11 +88,18 @@ struct Slot {
     seq: AtomicU32,
     t_ms: AtomicU32,
     tid: AtomicU32,
-    cat_ptr: AtomicUsize,
+    cat_ptr: AtomicPtr<u8>,
     cat_len: AtomicUsize,
-    msg_ptr: AtomicUsize,
+    msg_ptr: AtomicPtr<u8>,
     msg_len: AtomicUsize,
     arg: AtomicU64,
+}
+
+struct BusyGuard<'a>(&'a AtomicBool);
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 #[allow(clippy::declare_interior_mutable_const)] // the const is the array-init template
@@ -101,9 +108,9 @@ const EMPTY: Slot = Slot {
     seq: AtomicU32::new(0),
     t_ms: AtomicU32::new(0),
     tid: AtomicU32::new(0),
-    cat_ptr: AtomicUsize::new(0),
+    cat_ptr: AtomicPtr::new(std::ptr::null_mut()),
     cat_len: AtomicUsize::new(0),
-    msg_ptr: AtomicUsize::new(0),
+    msg_ptr: AtomicPtr::new(std::ptr::null_mut()),
     msg_len: AtomicUsize::new(0),
     arg: AtomicU64::new(0),
 };
@@ -124,16 +131,16 @@ pub fn trace(cat: &'static str, msg: &'static str, arg: u64) {
     {
         return;
     }
+    let _busy = BusyGuard(&s.busy);
     s.seq.store(1, Ordering::Relaxed);
     s.t_ms.store(t, Ordering::Relaxed);
     s.tid.store(tid(), Ordering::Relaxed);
-    s.cat_ptr.store(cat.as_ptr() as usize, Ordering::Relaxed);
+    s.cat_ptr.store(cat.as_ptr().cast_mut(), Ordering::Relaxed);
     s.cat_len.store(cat.len(), Ordering::Relaxed);
-    s.msg_ptr.store(msg.as_ptr() as usize, Ordering::Relaxed);
+    s.msg_ptr.store(msg.as_ptr().cast_mut(), Ordering::Relaxed);
     s.msg_len.store(msg.len(), Ordering::Relaxed);
     s.arg.store(arg, Ordering::Relaxed);
     s.seq.store(2, Ordering::Release);
-    s.busy.store(false, Ordering::Release);
 }
 
 /// One stable snapshot of a slot, or None if unwritten or currently claimed.
@@ -144,24 +151,29 @@ fn read_slot(s: &Slot) -> Option<(u32, u32, &'static str, &'static str, u64)> {
     {
         return None;
     }
-    let seq = s.seq.load(Ordering::Relaxed);
-    let t = s.t_ms.load(Ordering::Relaxed);
-    let id = s.tid.load(Ordering::Relaxed);
-    let cp = s.cat_ptr.load(Ordering::Relaxed);
-    let cl = s.cat_len.load(Ordering::Relaxed);
-    let mp = s.msg_ptr.load(Ordering::Relaxed);
-    let ml = s.msg_len.load(Ordering::Relaxed);
-    let arg = s.arg.load(Ordering::Relaxed);
-    s.busy.store(false, Ordering::Release);
-    if seq == 0 || seq & 1 == 1 || cp == 0 || mp == 0 {
+    let (seq, t, id, cp, cl, mp, ml, arg) = {
+        let _busy = BusyGuard(&s.busy);
+        (
+            s.seq.load(Ordering::Relaxed),
+            s.t_ms.load(Ordering::Relaxed),
+            s.tid.load(Ordering::Relaxed),
+            s.cat_ptr.load(Ordering::Relaxed),
+            s.cat_len.load(Ordering::Relaxed),
+            s.msg_ptr.load(Ordering::Relaxed),
+            s.msg_len.load(Ordering::Relaxed),
+            s.arg.load(Ordering::Relaxed),
+        )
+    };
+    if seq == 0 || seq & 1 == 1 || cp.is_null() || mp.is_null() {
         return None;
     }
-    // SAFETY: The exclusive claim kept each pointer paired with its length. `trace` accepts only
-    // immutable 'static strings, so releasing the slot cannot invalidate their storage or UTF-8.
+    // SAFETY: The exclusive claim kept each pointer (with intact provenance via AtomicPtr) paired
+    // with its length. `trace` accepts only immutable 'static strings, so releasing the slot cannot
+    // invalidate their storage or UTF-8.
     let cat =
-        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(cp as *const u8, cl)) };
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(cp.cast_const(), cl)) };
     let msg =
-        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(mp as *const u8, ml)) };
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(mp.cast_const(), ml)) };
     Some((t, id, cat, msg, arg))
 }
 

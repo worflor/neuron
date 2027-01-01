@@ -980,6 +980,7 @@ fn watch_session_end() {
         })
         .is_err()
         {
+            #[allow(clippy::exit)]
             std::process::exit(0);
         }
     });

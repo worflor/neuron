@@ -231,8 +231,10 @@ const FAST_DRAIN_GAP: Duration = Duration::from_millis(1);
 /// answering New/Busy (`RazerController.cpp` `razer_usb_send` @e4af57cd), then counts as
 /// unconfirmed. Fail, Unsupported, an unreachable peripheral or a dead pipe loses the write.
 fn drain_fast<const N: usize>(t: &dyn Transport, status: impl Fn(&[u8; N]) -> Option<Status>) -> Sent {
-    for poll in 0..FAST_DRAIN_POLLS {
-        if poll > 0 {
+    let sync = t.is_synchronous();
+    let polls = if sync { 1 } else { FAST_DRAIN_POLLS };
+    for poll in 0..polls {
+        if poll > 0 && !sync {
             std::thread::sleep(FAST_DRAIN_GAP);
         }
         let mut b = [0u8; N];
@@ -342,8 +344,12 @@ impl Dialect for RazerDialect {
         let out = frame(transaction_id, spec_class, spec_id, size, args);
         t.set_feature(&out)?;
         let mut unreachable = 0;
-        for i in 0..60 {
-            std::thread::sleep(Duration::from_millis(10));
+        let sync = t.is_synchronous();
+        let polls = if sync { 3 } else { 60 };
+        for i in 0..polls {
+            if !sync {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             let mut b = [0u8; BUF_LEN];
             b[0] = 0x00; // report id for the GET
             // A razer_report reply is a FIXED 91-byte frame: anything shorter is a partial transfer,
@@ -404,7 +410,7 @@ impl Dialect for RazerDialect {
         // the device freezes).
         let out = frame(transaction_id, class, id, size, args);
         if t.set_feature(&out).is_err() { return Sent::Lost; }
-        if stream_wait_us > 0 {
+        if stream_wait_us > 0 && !t.is_synchronous() {
             std::thread::sleep(Duration::from_micros(stream_wait_us));
         }
         drain_fast::<BUF_LEN>(t, |b| crate::protocol::razer_reply_status(b, transaction_id, class, id))
@@ -584,8 +590,12 @@ impl Dialect for RazerAudioDialect {
         let cmd_id = spec_id;
         let out = frame_audio(transaction_id, spec_class, spec_id, size, args);
         t.set_feature(&out)?;
-        for i in 0..60 {
-            std::thread::sleep(Duration::from_millis(10));
+        let sync = t.is_synchronous();
+        let polls = if sync { 3 } else { 60 };
+        for i in 0..polls {
+            if !sync {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             let mut b = [0u8; AUDIO_BUF_LEN];
             b[0] = 0x00; // report id for the GET, same convention RazerDialect::exec uses
             // Full-frame rule, same as RazerDialect::exec — the audio envelope is a fixed 64 bytes,
@@ -629,7 +639,7 @@ impl Dialect for RazerAudioDialect {
         // Mirrors RazerDialect::exec_fast: SetFeature, wait the calibrated round-trip, drain.
         let out = frame_audio(transaction_id, class, id, size, args);
         if t.set_feature(&out).is_err() { return Sent::Lost; }
-        if stream_wait_us > 0 {
+        if stream_wait_us > 0 && !t.is_synchronous() {
             std::thread::sleep(Duration::from_micros(stream_wait_us));
         }
         drain_fast::<AUDIO_BUF_LEN>(t, |b| reply_status(b, class, id))
@@ -1460,5 +1470,54 @@ mod tests {
             "no thread's get_feature may ever observe the OTHER thread's class/id mid-conversation \
              — the wire lock must keep every set→poll conversation atomic"
         );
+    }
+
+    #[test]
+    fn razer_matches_control_enforces_usb_interface_when_both_specified() {
+        let mut def = def_with("razer", 0x0c, 0x01, 91);
+        def.control_interface.interface = Some(3);
+        let pipe_mi = |path: &str| HidDeviceInfo {
+            vid: RAZER_VID,
+            pid: 0,
+            usage_page: 0x0c,
+            usage: 0x01,
+            feature_len: 91,
+            input_len: 0,
+            output_len: 0,
+            input_reports: std::collections::BTreeMap::new(),
+            output_reports: std::collections::BTreeMap::new(),
+            feature_reports: std::collections::BTreeMap::new(),
+            path: DevicePath::from_str_for_tests(path),
+            product: String::new(),
+        };
+        assert!(def.matches_control(&pipe_mi(r"\\?\hid#vid_1532&pid_0099&mi_03#7&1234")));
+        assert!(!def.matches_control(&pipe_mi(r"\\?\hid#vid_1532&pid_0099&mi_01#7&1234")));
+    }
+
+    #[test]
+    fn razer_exec_retries_timeout_once_then_returns_unreachable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct TimeoutTransport {
+            tx: u8,
+            sets: AtomicUsize,
+        }
+        impl Transport for TimeoutTransport {
+            fn is_synchronous(&self) -> bool { true }
+            fn set_feature(&self, _buf: &[u8]) -> Result<()> {
+                self.sets.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            fn get_feature(&self, buf: &mut [u8]) -> Result<usize> {
+                let mut r = Report::command(self.tx, 0x00, 0x81, 0x02);
+                r.status = 0x04; // Status::Timeout
+                let bytes = r.to_buf();
+                buf[..BUF_LEN].copy_from_slice(&bytes);
+                Ok(BUF_LEN)
+            }
+        }
+        let t = TimeoutTransport { tx: 0x1F, sets: AtomicUsize::new(0) };
+        let err = RazerDialect.exec(&t, 0x1F, 0x00, 0x81, 0x02, &[]).unwrap_err();
+        assert!(err.downcast_ref::<Unreachable>().is_some(), "expected Unreachable, got {err:#}");
+        assert_eq!(t.sets.load(Ordering::Relaxed), 2, "must send initial request + exactly 1 retry on Timeout");
     }
 }

@@ -811,9 +811,12 @@ fn parse_grid(v: &serde_json::Value) -> Option<Vec<Vec<u32>>> {
     }
     if arr[0].is_array() {
         let mut cell_count = 0usize;
+        let mut max_cols = 0usize;
         for row in arr {
-            cell_count = cell_count.checked_add(row.as_array()?.len())?;
-            if cell_count > MAX_GRID_CELLS {
+            let row_len = row.as_array()?.len();
+            max_cols = max_cols.max(row_len);
+            cell_count = cell_count.checked_add(row_len)?;
+            if cell_count > MAX_GRID_CELLS || arr.len().checked_mul(max_cols)? > MAX_GRID_CELLS {
                 return None;
             }
         }
@@ -1498,6 +1501,20 @@ mod tests {
         let mut srv = srv();
         let now = Instant::now();
         let id = open_session(&mut srv, &mut k, now);
+        // Paint a known color first so we actually prove malformed JSON leaves state untouched.
+        let seed = srv.handle(
+            &HttpRequest {
+                method: "PUT".into(),
+                path: format!("/razer/chromasdk/sess/{id}/keyboard"),
+                body: br#"{"effect":"CHROMA_STATIC","param":{"color":1971210}}"#.to_vec(), // BGR(10, 20, 30) = 0x1E140A
+                host: None,
+            },
+            &mut k,
+            now,
+        );
+        assert_eq!(seed.status, 200);
+        assert_eq!(k.resolve("kbd", now).unwrap()[0], Some(Rgb(10, 20, 30)));
+
         let r = srv.handle(
             &HttpRequest {
                 method: "PUT".into(),
@@ -1509,7 +1526,11 @@ mod tests {
             now,
         );
         assert_eq!(r.status, 400);
-        assert!(k.resolve("kbd", now).unwrap()[0].is_none());
+        assert_eq!(
+            k.resolve("kbd", now).unwrap()[0],
+            Some(Rgb(10, 20, 30)),
+            "malformed JSON must not disturb already-painted surface state"
+        );
     }
 
     #[test]

@@ -188,9 +188,13 @@ mod tests {
         }
 
         assert!(!blocks.is_empty(), "should emit at least one block");
+        let mut expected_start = SEED_COUNT;
         for blk in &blocks {
-            assert!(blk.length >= MIN_BLOCK || blk.length > 0);
+            assert!(blk.length > 0, "emitted block must be non-empty");
+            assert_eq!(blk.start, expected_start, "blocks must be contiguous with no gaps or overlaps");
+            expected_start += blk.length;
         }
+        assert_eq!(expected_start, 200, "streamed blocks must conserve total frame count");
     }
 
     #[test]
@@ -230,12 +234,6 @@ mod tests {
     }
 
     #[test]
-    fn streaming_flush_empty() {
-        let mut enc = StreamEncoder::new(4);
-        assert!(enc.flush().is_none());
-    }
-
-    #[test]
     fn streaming_ignores_invalid_dimensions_and_rows() {
         for dim in [0, 3] {
             let mut stream = StreamEncoder::new(dim);
@@ -243,6 +241,7 @@ mod tests {
             assert_eq!(stream.buffered(), 0);
             assert!(stream.flush().is_none());
         }
+        assert!(StreamEncoder::new(4).flush().is_none(), "empty valid-dim encoder flushes None");
         let mut stream = StreamEncoder::new(2);
         stream.push(&[0.0, 1.0]);
         for invalid in [&[0.0][..], &[0.0, 1.0, 2.0], &[f32::NAN, 0.0]] {

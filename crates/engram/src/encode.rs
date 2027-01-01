@@ -483,11 +483,14 @@ mod tests {
         let (quant, scales) = quantize(&resid, length, dim);
         let back = dequantize(&quant, &scales, length, dim);
 
-        // Quantization error should be bounded by scale / 127
-        for (a, b) in resid.iter().zip(back.iter()) {
+        // `scales[pair]` is already `max_abs / 127`, so the exact half-step quantization error bound is `scale * 0.5`.
+        let pairs = dim / 2;
+        for (idx, (&a, &b)) in resid.iter().zip(back.iter()).enumerate() {
+            let pair = (idx % dim) / 2;
+            let scale = scales[pair.min(pairs.saturating_sub(1))];
+            let bound = scale * 0.5 + 1e-5;
             let err = (a - b).abs();
-            let max_err = scales.iter().copied().fold(0.0_f32, f32::max) * 2.0;
-            assert!(err < max_err + 1e-5, "err = {err}, max = {max_err}");
+            assert!(err <= bound, "idx={idx} err={err} > bound={bound} (scale={scale})");
         }
     }
 

@@ -267,14 +267,9 @@ mod tests {
         let salt = "lM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI=";
         let chal = "TO+ZS6d1UZKS8xhXV9YCS1MyJb3XkS+FzY8ceKcTFwc=";
         let got = obs_auth("supersecretpassword", salt, chal);
-        let expect = base64(&sha256(
-            format!(
-                "{}{chal}",
-                base64(&sha256(format!("supersecretpassword{salt}").as_bytes()))
-            )
-            .as_bytes(),
-        ));
-        assert_eq!(got, expect);
+        // Independent OBS WebSocket v5 known-answer vector (verified with standard SHA-256 + Base64).
+        const EXPECT: &str = "EFwRYUwprp0UpkggnQnakGsFYz6VjCG+jxu0CNqtgDg=";
+        assert_eq!(got, EXPECT);
         assert!(got.ends_with('=') || got.len() == 44, "sha256→b64 is 44 chars");
     }
 }

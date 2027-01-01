@@ -437,7 +437,8 @@ fn parse_num(b: &[u8], i: &mut usize) -> Option<Json> {
         if !matches!(b.get(*i), Some(b'0'..=b'9')) { return None; }
         while matches!(b.get(*i), Some(b'0'..=b'9')) { *i += 1; }
     }
-    std::str::from_utf8(&b[start..*i]).ok()?.parse().ok().map(Json::Num)
+    let n: f64 = std::str::from_utf8(&b[start..*i]).ok()?.parse().ok()?;
+    n.is_finite().then_some(Json::Num(n))
 }
 
 fn json_get<'a>(v: &'a Json, key: &str) -> Option<&'a Json> {
@@ -535,12 +536,9 @@ mod tests {
         let hello = r#"{"op":0,"d":{"rpcVersion":1,"authentication":{"challenge":"TO+ZS6d1UZKS8xhXV9YCS1MyJb3XkS+FzY8ceKcTFwc=","salt":"lM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI="}}}"#;
         let step = c.on_message(hello);
         let sent = step.send.first().expect("Identify");
-        let expect = obs_auth(
-            "supersecretpassword",
-            "lM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI=",
-            "TO+ZS6d1UZKS8xhXV9YCS1MyJb3XkS+FzY8ceKcTFwc=",
-        );
-        assert!(sent.contains(&expect), "the computed auth string must be in Identify");
+        // Pin independent OBS WebSocket v5 vector so a broken obs_auth cannot pass tautologically.
+        const EXPECT: &str = "EFwRYUwprp0UpkggnQnakGsFYz6VjCG+jxu0CNqtgDg=";
+        assert!(sent.contains(EXPECT), "the OBS v5 auth string must be in Identify");
     }
 
     #[test]

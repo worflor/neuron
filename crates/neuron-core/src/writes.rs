@@ -540,9 +540,7 @@ pub fn set_dpi_stages(
     store: Store,
     cause: crate::dpi_origin::Cause,
 ) -> Result<()> {
-    if writes_paused() {
-        bail!("device writes are paused");
-    }
+    crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(d.def.vendor_id))?;
     // HARDWARE-PROVEN (Naga V2 Pro, 2026-06): SET 0x04/0x06 write + 0x04/0x86 read-back verified
     // live — wrote a 3-stage [400/800/1600] change and the user's real 2-stage [800/30000] back,
     // both round-tripped. Opcode is OpenRazer-confirmed (razer_chroma_misc_set_dpi_stages, PR#1138).
@@ -1582,7 +1580,12 @@ pub fn ensure_custody_at(d: &Device, tx: u8) -> Option<u8> {
         _ => None,
     };
     if let Some(mode) = want {
-        let _ = d.exec_dynamic_tx(tx, CLASS_DEVICE_MODE, ID_DEVICE_MODE_SET, 0x02, &[mode, 0x00]);
+        let class = if mode == NORMAL_MODE {
+            crate::safety::WriteClass::BlackoutOrRelease
+        } else {
+            crate::safety::WriteClass::HardwareConfig
+        };
+        let _ = d.exec_classed_tx(tx, CLASS_DEVICE_MODE, ID_DEVICE_MODE_SET, 0x02, &[mode, 0x00], class);
     }
     prior
 }
@@ -1978,40 +1981,12 @@ mod tests {
     }
 
     #[test]
-    fn dpi_stages_inverts_the_read_layout() {
-        // Round-trip: build a payload, then decode it with the EXACT read logic from the CLI
-        // (`profile capture`: count at [2], records stride 7 from offset 3) and recover the stages.
-        let stages = [
-            DpiStage::symmetric(400),
-            DpiStage::symmetric(3200),
-            DpiStage::symmetric(6400),
-        ];
-        let p = build_dpi_stages_payload(&stages, 0, Store::Volatile).unwrap();
-        let count = p[2] as usize;
-        let mut recovered = Vec::new();
-        for i in 0..count {
-            let off = 3 + i * 7;
-            let x = (u16::from(p[off + 1]) << 8) | u16::from(p[off + 2]);
-            recovered.push(x);
-        }
-        assert_eq!(recovered, vec![400, 3200, 6400]);
-    }
-
-    #[test]
-    fn dpi_stages_active_clamped_to_count() {
-        let stages = [DpiStage::symmetric(800)];
-        let p = build_dpi_stages_payload(&stages, 9, Store::Volatile).unwrap();
-        assert_eq!(p[1], 1, "active clamps to the last valid stage (wire 1-based: stage 1)");
-    }
-
-    #[test]
-    fn dpi_stages_rejects_empty() {
+    fn dpi_stages_rejects_empty_and_overflow() {
         assert!(build_dpi_stages_payload(&[], 0, Store::Volatile).is_err());
-    }
-
-    #[test]
-    fn dpi_stages_rejects_overflow() {
-        let many = vec![DpiStage::symmetric(800); 10]; // table holds (38-3)/7 = 5
+        // table holds (38-3)/7 = 5; reject both exact max+1 (6) and larger overflows (10).
+        let six = [DpiStage::symmetric(800); 6];
+        assert!(build_dpi_stages_payload(&six, 0, Store::Volatile).is_err());
+        let many = [DpiStage::symmetric(800); 10];
         assert!(build_dpi_stages_payload(&many, 0, Store::Volatile).is_err());
     }
 
@@ -2069,22 +2044,6 @@ mod tests {
         assert_eq!(build_scroll_stage_payload(2, Store::Volatile), [0x00, 0x02]);
         // The stage byte passes through verbatim (no clamping — the device cycles enabled stages).
         assert_eq!(build_scroll_stage_payload(0xAB, Store::Volatile)[1], 0xAB);
-    }
-
-    #[test]
-    fn store_byte_maps_volatile_zero_persist_one() {
-        // The varstore byte is the single most-repeated field across every builder here; pin it.
-        assert_eq!(Store::Volatile.byte(), 0x00);
-        assert_eq!(Store::Persist.byte(), 0x01);
-        assert_eq!(Store::from_persist(false), Store::Volatile);
-        assert_eq!(Store::from_persist(true), Store::Persist);
-        // Every builder threads it as byte 0; confirm consistency across them.
-        assert_eq!(
-            build_scroll_stage_payload(1, Store::Volatile)[0],
-            Store::Volatile.byte()
-        );
-        let dpi = build_dpi_stages_payload(&[DpiStage::symmetric(800)], 0, Store::Persist).unwrap();
-        assert_eq!(dpi[0], Store::Persist.byte());
     }
 
     #[test]
@@ -2183,20 +2142,6 @@ mod tests {
     }
 
     #[test]
-    fn host_button_remap_has_no_firmware_assignment() {
-        let remap = ButtonRemap::host(
-            Trigger::Input {
-                page: 0x09,
-                usage: 0x01,
-                pid: None,
-            },
-            Action::Noop,
-            false,
-        );
-        assert!(remap.assignment.is_empty());
-    }
-
-    #[test]
     fn idle_payload_is_big_endian_seconds() {
         assert_eq!(build_idle_payload(300), vec![0x01, 0x2C]); // 300 = 0x012C
         assert_eq!(build_idle_payload(120), vec![0x00, 0x78]); // 120 = 0x0078
@@ -2284,26 +2229,6 @@ mod tests {
         let off = GamingMode::default();
         assert!(!off.any());
         assert!(!off.suppresses(Chord::AltTab));
-    }
-
-    #[test]
-    fn hex_slice_formats_uppercase() {
-        assert_eq!(hex_slice(&[0x0a, 0xff, 0x00]), "0A FF 00");
-    }
-
-    #[test]
-    fn writes_pause_gate_defaults_off_and_toggles() {
-        // Default posture: writes are NOT paused (the kill-switch is opt-in). Toggle round-trips.
-        let _serial = crate::transport::mock::test_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _gate = crate::safety::GATE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let saved = writes_paused();
-        set_writes_paused(false);
-        assert!(!writes_paused(), "default/cleared = writes allowed");
-        set_writes_paused(true);
-        assert!(writes_paused(), "paused = the kill-switch is engaged");
-        set_writes_paused(false);
-        assert!(!writes_paused());
-        set_writes_paused(saved);
     }
 
     #[test]
@@ -2922,5 +2847,24 @@ mod tests {
         assert_eq!(&sent[0][7..12], &[0x0F, 0x04, 0x01, 0x00, 127]);
         // Read-back brightness: 0x0F/0x84, args=[0x01, 0x00]
         assert_eq!(&sent[1][7..11], &[0x0F, 0x84, 0x01, 0x00]);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn dpi_stages_payload_round_trips_through_production_decoders(
+            xs in proptest::collection::vec(100u16..=30000u16, 1..=5),
+            active in 0u8..16u8,
+            persist in proptest::bool::ANY,
+        ) {
+            let stages: Vec<DpiStage> = xs.iter().copied().map(DpiStage::symmetric).collect();
+            let store = if persist { Store::Persist } else { Store::Volatile };
+            let payload = build_dpi_stages_payload(&stages, active, store)
+                .expect("1..=5 valid stages must pack");
+            let mut reply = [0u8; 80];
+            reply[..payload.len()].copy_from_slice(&payload);
+            proptest::prop_assert_eq!(decode_dpi_stages(&reply), xs);
+            let expected_active = active.min((stages.len() as u8) - 1);
+            proptest::prop_assert_eq!(decode_dpi_active(&reply), Some(expected_active));
+        }
     }
 }

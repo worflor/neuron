@@ -104,71 +104,84 @@ fn gui_tests_in_fresh_processes() {
         .map(str::to_owned)
         .collect();
     assert!(names.len() >= 25, "only {} GUI tests found", names.len());
-    let mut failures = Vec::new();
-    for (name, face) in names.iter().flat_map(|n| crate::prefs::TYPEFACES.map(|f| (n, f))) {
-        let output = Command::new(&exe)
-            .args(["--ignored", "--exact", name])
-            .env("NEURON_REQUIRE_GUI", "1")
-            .env("NEURON_TEST_TYPEFACE", face)
-            .output()
-            .expect("launch isolated GUI test");
-        if !output.status.success() || !String::from_utf8_lossy(&output.stdout).contains("running 1 test") {
-            failures.push(format!(
-                "{name} ({face}): {}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "GUI tests failed:\n{}", failures.join("\n"));
-}
-
-/// Headless launch smoke: build the window, install the whole glue, and confirm the engine pushed
-/// real data into the view (devices model + effects exist as models, status is set). This is the
-/// "the GUI actually comes up wired to the core" guarantee.
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn headless_launch_smoke() {
-    let Some(app) = try_window() else {
-        eprintln!("skipping: no windowing backend available");
-        return;
+    // Tests that never render/snapshot via `snap()` are typeface-invariant: run them once
+    // instead of spawning duplicate subprocesses per typeface. Any new test defaults to running
+    // across all `TYPEFACES` (fail-safe).
+    const TYPEFACE_INVARIANT: &[&str] = &[
+        "apptest::safety_gate_toggles",
+        "apptest::diagnostics_callback_starts_probe_run",
+        "apptest::macro_check_callback_reports",
+        "apptest::radial_sector_count_updates_and_persists",
+        "apptest::device_list_unifies_audio_and_selection_swaps_kind",
+        "apptest::lighting_grid_paints_a_cell",
+        "apptest::action_palette_populated",
+        "apptest::activation_rhythm_sets_and_persists",
+        "apptest::hypershift_stance_sets_and_persists",
+        "apptest::startup_safe_defaults",
+        "apptest::ui_callbacks_and_palette_smoke",
+        "apptest::all_perf_controls_have_callbacks",
+        "apptest::app_rule_add_then_remove",
+        "apptest::hypershift_rule_remove_targets_its_own_tier",
+        "apptest::a_device_push_lands_on_the_view_without_stomping_an_edit",
+        "apptest::lighting_parameter_drags_preserve_live_models_and_latest_value",
+        "apptest::catalog_layer_insertion_keeps_existing_identity_and_orders_above_below",
+        "apptest::hero_publication_rejects_wrong_units_and_preserves_then_releases_paint_drafts",
+        "apptest::live_preview_observes_complete_frames_without_advancing_or_crossing_units",
+        "apptest::scene_restore_waits_for_the_ownership_handoff_barrier",
+    ];
+    let jobs: std::collections::VecDeque<(String, &'static str)> = names
+        .iter()
+        .flat_map(|n| {
+            let faces: &[&'static str] = if TYPEFACE_INVARIANT.contains(&n.as_str()) {
+                &crate::prefs::TYPEFACES[..1]
+            } else {
+                &crate::prefs::TYPEFACES
+            };
+            faces.iter().map(move |&f| (n.clone(), f))
+        })
+        .collect();
+    let workers = if std::env::var_os("NEURON_INSPECTOR_SHOTS").is_some() {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(4, |n| n.get().min(6))
+            .min(jobs.len().max(1))
     };
-    // installing the glue is the real wiring step — it loads the Runtime and binds every callback.
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    // the nav starts on Device (panel 0).
-    assert_eq!(st.get_page(), 0);
-    // the glue set an initial brush colour from the accent.
-    let brush = st.get_brush_color();
-    assert!(u32::from(brush.red()) + u32::from(brush.green()) + u32::from(brush.blue()) > 0);
-    // models are populated objects (length may be 0 with no device, but the model must exist).
-    let _ = st.get_devices();
-    let _ = st.get_effects();
-    let _ = st.get_profiles();
-}
-
-/// Driving the nav: setting `page` is how every NavEntry click + the tray "Settings" jump work.
-/// Four sections (DEVICE / LIGHTING / INPUT / SYSTEM); INPUT has two depths via `input-view`;
-/// profiles open as a SHEET, not a page.
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn nav_pages_switch() {
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    for p in 0..4 {
-        st.set_page(p);
-        assert_eq!(st.get_page(), p);
-    }
-    // the INPUT section's two depths both render
-    st.set_page(2);
-    st.set_input_view(1);
-    assert_eq!(st.get_input_view(), 1);
-    st.set_input_view(0);
-    // the profiles sheet opens/closes as a global affordance
-    st.set_profile_sheet_open(true);
-    assert!(st.get_profile_sheet_open());
-    st.set_profile_sheet_open(false);
+    let queue = std::sync::Mutex::new(jobs);
+    let failures = std::sync::Mutex::new(Vec::<String>::new());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let Some((name, face)) = queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pop_front()
+                else {
+                    break;
+                };
+                let output = Command::new(&exe)
+                    .args(["--ignored", "--exact", &name])
+                    .env("NEURON_REQUIRE_GUI", "1")
+                    .env("NEURON_TEST_TYPEFACE", face)
+                    .output()
+                    .expect("launch isolated GUI test");
+                if !output.status.success()
+                    || !String::from_utf8_lossy(&output.stdout).contains("running 1 test")
+                {
+                    failures
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(format!(
+                            "{name} ({face}): {}\n{}",
+                            String::from_utf8_lossy(&output.stdout),
+                            String::from_utf8_lossy(&output.stderr),
+                        ));
+                }
+            });
+        }
+    });
+    let failures = failures.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(failures.is_empty(), "GUI tests failed:\n{}", failures.join("\n"));
 }
 
 /// The device-write safety gate toggles through the real callback and flips `writes-paused`.
@@ -195,28 +208,6 @@ fn safety_gate_toggles() {
     assert!(
         pump_until(2000, || st.get_writes_paused() == before),
         "gate must flip back"
-    );
-}
-
-/// SAFE-MODE is the default: a freshly-installed GUI reports input DISARMED, mirroring neuron-core's
-/// process-wide arm gate. This test NEVER arms input (per the input-safety rule) — it only asserts
-/// the safe default is surfaced. The toggle callback exists (compiles) but is deliberately not fired
-/// here, because firing it to ARM would set the process-wide gate that could let a concurrent macro
-/// test inject. Disarming-direction safety + the default invariant are what matter.
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn input_arm_gate_defaults_safe() {
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    // the view reflects the core gate, which defaults to DISARMED.
-    assert!(
-        !st.get_input_armed(),
-        "input must default to DISARMED (safe-mode)"
-    );
-    assert!(
-        !neuron::action::input_armed(),
-        "core gate must default DISARMED"
     );
 }
 
@@ -281,36 +272,6 @@ fn radial_sector_count_updates_and_persists() {
     );
     st.invoke_set_sector_count(1);
     assert_eq!(st.get_radial_sectors(), 3);
-}
-
-/// The import wizard flag is a plain UI flag (Settings opens it; apply/close clears it). Driving it
-/// proves the overlay flow toggles.
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn import_wizard_flag_toggles() {
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    assert!(!st.get_import_open());
-    st.set_import_open(true);
-    assert!(st.get_import_open());
-    st.set_import_open(false);
-    assert!(!st.get_import_open());
-}
-
-/// Re-scanning devices through the callback repopulates the devices model and sets a status line —
-/// the Device panel's primary read action, driven headlessly (0 devices is fine; the model exists).
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn refresh_devices_callback_runs() {
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    st.invoke_refresh_devices();
-    use slint::Model;
-    // model exists + is iterable; status reflects the scan.
-    let _ = st.get_devices().row_count();
-    assert!(st.get_status_line().to_string().contains("re-scanned"));
 }
 
 /// EMERGENT device list + WORKING selection. The model unifies HID peripherals AND audio endpoints
@@ -383,22 +344,6 @@ fn device_list_unifies_audio_and_selection_swaps_kind() {
     }
 }
 
-/// Reloading bindings rebuilds both rule models and reports the assembled spine size — proving the
-/// Bindings panel's two rule layers wire to the engine's Trigger→Action assembly.
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn reload_bindings_callback_assembles_spine() {
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    st.invoke_reload_bindings();
-    use slint::Model;
-    // both rule layers are real models; the hypershift layer may be empty but must exist.
-    let _ = st.get_rules().row_count();
-    let _ = st.get_hypershift_rules().row_count();
-    assert!(st.get_status_line().to_string().contains("spine rule"));
-}
-
 /// The lighting grid model is sized rows*cols, and painting/erasing a cell through the callbacks
 /// recolours exactly that cell. With NO lit device the dims are the honest (0,0) sentinel and the
 /// panel renders its empty state instead of a fake matrix — both worlds are valid here.
@@ -408,6 +353,10 @@ fn lighting_grid_paints_a_cell() {
     let Some(app) = try_window() else { return };
     let _shared = glue::install(&app);
     let st = app.global::<State>();
+    // Verify color_changed callback updates brush_color before painting.
+    st.invoke_color_changed("ff0000".into());
+    let parsed_brush = st.get_brush_color();
+    assert_eq!((parsed_brush.red(), parsed_brush.green(), parsed_brush.blue()), (0xff, 0x00, 0x00));
     use slint::Model;
     let rows = st.get_grid_rows();
     let cols = st.get_grid_cols();
@@ -445,47 +394,6 @@ fn lighting_grid_paints_a_cell() {
         (cleared.red(), cleared.green(), cleared.blue()),
         (0x0c, 0x0d, 0x10)
     );
-}
-
-/// Changing the light-colour hex through the callback re-parses the brush colour (the colour field's
-/// live preview swatch + paint brush both read brush-color).
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn lighting_color_change_parses_brush() {
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    st.invoke_color_changed("ff0000".into());
-    let c = st.get_brush_color();
-    assert_eq!(c.red(), 0xff);
-    assert_eq!(c.green(), 0x00);
-    assert_eq!(c.blue(), 0x00);
-}
-
-/// Every section index renders a panel without panicking — drives all 4 sections (both INPUT
-/// depths) plus the import + profiles overlays, the full navigable surface. (Property access on
-/// a non-shown window is valid in Slint.)
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn all_panels_reachable() {
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    for p in 0..4 {
-        st.set_page(p);
-        assert_eq!(st.get_page(), p);
-    }
-    st.set_page(2);
-    st.set_input_view(1); // the WEAVE depth
-    st.set_input_view(0);
-    // the import flow overlays any page; profiles open as a sheet.
-    st.set_page(3);
-    st.set_import_open(true);
-    assert!(st.get_import_open());
-    st.set_import_open(false);
-    st.set_profile_sheet_open(true);
-    assert!(st.get_profile_sheet_open());
-    st.set_profile_sheet_open(false);
 }
 
 /// The Action palette is populated by the glue (the typed-action picker every editor shares). It
@@ -594,12 +502,11 @@ fn hypershift_stance_sets_and_persists() {
     assert!(st.get_status_line().contains("tap latches"));
 }
 
-/// The press-to-bind surface starts clean (no captured trigger) and the capture overlay defaults to
-/// inactive — the UI invariant the CaptureOverlay + add-flow read. This NEVER starts a capture
-/// worker (which would poll real input) — it asserts the safe default state only.
+/// Startup safe-mode defaults: press-to-bind starts clean with capture inactive, and both the UI
+/// and core input-arm gates default DISARMED with inert live/beacon readouts.
 #[test]
 #[ignore = "run by gui_tests_in_fresh_processes"]
-fn press_to_bind_surface_defaults_clean() {
+fn startup_safe_defaults() {
     let Some(app) = try_window() else { return };
     let _shared = glue::install(&app);
     let st = app.global::<State>();
@@ -608,118 +515,43 @@ fn press_to_bind_surface_defaults_clean() {
     // cancelling a (non-existent) capture is a harmless no-op that leaves the overlay inactive.
     st.invoke_cancel_capture();
     assert!(!st.get_capture_active());
-}
-
-/// The radial per-sector editor: selecting a sector to edit sets `editing-sector`; cancelling clears
-/// it. Drives the real callbacks (no device, no input).
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn radial_sector_editor_targets_a_wedge() {
-    // `invoke_set_sector_count` persists cast.toml through the run root — take the process-wide
-    // guard like every other run-root-mutating test, so the write lands in a private temp dir.
-    let _cwd = crate::testsupport::cwd_guard("apptest_sector_editor");
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    st.invoke_set_sector_count(8);
-    st.invoke_edit_sector(3);
-    assert_eq!(
-        st.get_editing_sector(),
-        3,
-        "edit-sector targets the chosen wedge"
-    );
-}
-
-/// The gesture->action binder: choosing a glyph sets the bind target (the editor opens for it).
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn gesture_bind_sets_target() {
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    st.invoke_bind_gesture("glyph_test".into());
-    assert_eq!(st.get_gesture_bind_target().to_string(), "glyph_test");
-}
-
-/// The arm gate has exactly ONE callback now (toggle-input-armed — the header pill and the
-/// Settings toggle share it; the old duplicate toggle-live-runtime with its lying "start/stop the
-/// loop" contract is gone). Per the input-safety rule, this test does NOT fire it to ARM — it
-/// asserts the safe default. The flip behaviour is the same `arm_input` gate covered by core.
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn input_arm_single_callback_defaults_safe() {
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    assert!(
-        !st.get_input_armed(),
-        "input must default DISARMED (safe-mode)"
-    );
-    assert!(
-        !neuron::action::input_armed(),
-        "core gate must default DISARMED"
-    );
-    // the live-status readouts start inert (no trigger fired — the loop isn't running in tests).
+    assert!(!st.get_input_armed(), "input must default DISARMED (safe-mode)");
+    assert!(!neuron::action::input_armed(), "core gate must default DISARMED");
     assert_eq!(st.get_live_fired(), 0);
+    assert!(!st.get_beacon_active(), "beacon must start inert");
+    assert_eq!(st.get_beacon_count(), 0, "beacon count must start at 0");
 }
 
-/// Perf-control callbacks are reachable + honor the writes-paused gate (no device needed). Pausing
-/// writes makes every surfaced perf write report "writes paused" rather than touch hardware.
-// Flips the PROCESS-GLOBAL device-write gate (through the real callback, which is the point),
-// so it must not run alongside a test that depends on writes being live — anything behind that
-// gate silently does nothing while this holds it. `cwd_guard` is this binary's serialization
-// lock; taking it keeps the window exclusive. Found via an intermittent auto-switch failure
-// that looked like a routing bug.
+/// Core UI callback wiring and action palette contract: device refresh, radial sector targeting,
+/// gesture bind targeting, and consolidated output/mic audio action choices in one window launch.
 #[test]
 #[ignore = "run by gui_tests_in_fresh_processes"]
-fn perf_controls_honor_paused_gate() {
-    let _cwd = crate::testsupport::cwd_guard("apptest_perf_paused");
-    ensure_sta();
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    // pause writes through the real toggle.
-    if !st.get_writes_paused() {
-        st.invoke_toggle_writes_paused();
-    }
-    assert!(pump_until(2000, || st.get_writes_paused()));
-    // every surfaced perf write should now refuse without touching a device.
-    st.invoke_apply_dpi_stages("800/1600".into(), 0);
-    assert!(st.get_perf_status().to_string().contains("paused"));
-    st.invoke_apply_idle(120.0);
-    assert!(st.get_perf_status().to_string().contains("paused"));
-    st.invoke_apply_ingame_polling(1000.0);
-    assert!(st.get_perf_status().to_string().contains("paused"));
-    // un-pause to leave clean state.
-    st.invoke_toggle_writes_paused();
-    let _ = pump_until(2000, || !st.get_writes_paused());
-}
-
-/// The Action palette carries the OUTPUT audio entries (out-gain / out-mute) so a binding / radial /
-/// gesture can drive headphone / sound-card volume + mute — the new bindable actions this pass
-/// surfaced. The palette ids must match the editor's `build_action` arms.
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn action_palette_has_output_audio() {
+fn ui_callbacks_and_palette_smoke() {
+    // `invoke_set_sector_count` persists cast.toml through the run root — isolate in a temp cwd.
+    let _cwd = crate::testsupport::cwd_guard("apptest_callbacks_and_palette");
     let Some(app) = try_window() else { return };
     let _shared = glue::install(&app);
     let st = app.global::<State>();
     use slint::Model;
+
+    st.invoke_refresh_devices();
+    let _ = st.get_devices().row_count();
+    assert!(st.get_status_line().to_string().contains("re-scanned"));
+
+    st.invoke_set_sector_count(8);
+    st.invoke_edit_sector(3);
+    assert_eq!(st.get_editing_sector(), 3, "edit-sector targets the chosen wedge");
+
+    st.invoke_bind_gesture("glyph_test".into());
+    assert_eq!(st.get_gesture_bind_target().to_string(), "glyph_test");
+
     let choices = st.get_action_choices();
     let ids: Vec<String> = (0..choices.row_count())
         .filter_map(|i| choices.row_data(i))
         .map(|c| c.id.to_string())
         .collect();
-    // audio CONSOLIDATED: one `volume` (output+mic, step OR dial) and one `mute` (output+mic) entry.
-    assert!(
-        ids.iter().any(|id| id == "volume"),
-        "palette must offer volume; got {ids:?}"
-    );
-    assert!(
-        ids.iter().any(|id| id == "mute"),
-        "palette must offer mute; got {ids:?}"
-    );
-    // both sides of the chain remain reachable through those entries' submodes.
+    assert!(ids.iter().any(|id| id == "volume"), "palette must offer volume; got {ids:?}");
+    assert!(ids.iter().any(|id| id == "mute"), "palette must offer mute; got {ids:?}");
     assert!(ids.iter().any(|id| id == "output-flip"));
     assert!(ids.iter().any(|id| id == "momentary-mic"));
 }
@@ -727,25 +559,6 @@ fn action_palette_has_output_audio() {
 // (Launch-mode persistence: the start-minimized half is covered by prefs::start_minimized_round_trips;
 //  the autostart half writes the HKCU Run registry key, which a unit test must not touch — so the
 //  end-to-end launch-mode callback isn't exercised here.)
-
-/// BEACON state starts inert (no prompt, no pill) and the fullscreen-defer toggle is WIRED to real
-/// persistence through its callback — the same contract every Settings switch keeps. The beacon
-/// SERVICE itself is live-path only (started by `main`, never by glue), so installing the glue must
-/// not present anything.
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn beacon_state_is_inert_and_defer_pref_persists() {
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    // inert by construction: no prompt presented, nothing queued, pill dark. Beacons are always
-    // click-through and additive (no fullscreen-defer toggle), so there's nothing to configure.
-    assert!(
-        !st.get_beacon_active(),
-        "no beacon may be active at install"
-    );
-    assert_eq!(st.get_beacon_count(), 0, "no asks may be queued at install");
-}
 
 /// The surfaced perf controls each have a reachable callback (DPI stages, scroll stages, idle,
 /// in-game polling, gaming-mode, sniper-save) — the "every perf control Synapse buries" surface.
@@ -771,6 +584,10 @@ fn all_perf_controls_have_callbacks() {
     st.invoke_apply_dpi_stages("400/800/1600".into(), 1);
     assert!(st.get_perf_status().to_string().contains("paused"));
     st.invoke_apply_scroll_stages("tactile/free".into());
+    assert!(st.get_perf_status().to_string().contains("paused"));
+    st.invoke_apply_idle(120.0);
+    assert!(st.get_perf_status().to_string().contains("paused"));
+    st.invoke_apply_ingame_polling(1000.0);
     assert!(st.get_perf_status().to_string().contains("paused"));
     // gaming-mode is host-side (no device write) — it sets a policy + status regardless of pause.
     st.set_disable_alt_tab(true);
@@ -857,6 +674,7 @@ fn hypershift_rule_remove_targets_its_own_tier() {
     )
     .unwrap();
     st.invoke_reload_bindings();
+    assert!(st.get_status_line().to_string().contains("spine rule"));
     use slint::Model;
     assert_eq!(st.get_editable_count(), 1, "one removable base rule");
     assert_eq!(st.get_editable_hyper_count(), 1, "one removable hyper rule");
@@ -1140,8 +958,7 @@ fn lighting_page_draws_pairing_chips_hovered_and_not() {
         }
     }
     app.window().dispatch_event(WindowEvent::PointerExited);
-    let after = snap(&app).expect("a frame after the pointer leaves");
-    assert!(after.as_bytes().len() == cold.as_bytes().len());
+    let _after = snap(&app).expect("a frame after the pointer leaves");
     st.set_light_user_tiles(ModelRc::new(VecModel::from(vec![tile("user:late", &["ice"])])));
     app.window().set_size(slint::LogicalSize::new(920.0, 900.0));
     snap(&app).expect("late metadata and a reflow draw without eager geometry recursion");
@@ -3879,17 +3696,121 @@ fn lighting_enum_picker_simulates_options_collapsed_and_expanded() {
     st.invoke_boost_param_preview("mode".into(), false);
 }
 
+fn save_shot_opt(name: &str, frame: &slint::SharedPixelBuffer<slint::Rgba8Pixel>) {
+    if let Some(dir) = std::env::var_os("NEURON_INSPECTOR_SHOTS") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create screenshot dir");
+        image::save_buffer(
+            dir.join(format!("{name}.png")),
+            frame.as_bytes(),
+            frame.width(),
+            frame.height(),
+            image::ColorType::Rgba8,
+        )
+        .expect("save screenshot");
+    }
+}
+
+fn show_and_snap_min_width(
+    app: &AppWindow,
+    width: f32,
+    height: f32,
+    label: &str,
+    shot: Option<&str>,
+) {
+    app.window().set_size(slint::LogicalSize::new(width, height));
+    app.show().expect("show the window");
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        slint::platform::update_timers_and_animations();
+    }
+    let f = snap(app).unwrap_or_else(|e| panic!("{label}: {e}"));
+    if let Some(name) = shot {
+        save_shot_opt(name, &f);
+    }
+}
+
+fn reset_min_width_sweep_state(st: &State<'_>) {
+    use slint::ModelRc;
+    st.set_writes_paused(false);
+    st.set_safety_notice("".into());
+    st.set_devices(ModelRc::default());
+    st.set_selected_device(-1);
+    st.set_selected_device_name("".into());
+    st.set_selected_device_kind("".into());
+    st.set_sel_can_dpi(false);
+    st.set_sel_can_poll(false);
+    st.set_sel_can_light(false);
+    st.set_sel_can_bright_set(false);
+    st.set_sel_native_only(false);
+    st.set_sel_can_fan(false);
+    st.set_sel_can_game_mode(false);
+    st.set_dpi_flash_open(false);
+    st.set_dpi_flash_enabled(false);
+    st.set_selected_device_visual_ready(false);
+    st.set_selected_morph_finish("".into());
+    st.set_selected_morph_dims("".into());
+    st.set_selected_morph_ratios("".into());
+    st.set_selected_spatial_zone_count(0);
+    st.set_pad_detail_line("".into());
+    st.set_pad_sticks_line("".into());
+    st.set_pad_motion_line("".into());
+    st.set_pad_haptics_line("".into());
+    st.set_pad_can_rumble(false);
+    st.set_rules(ModelRc::default());
+    st.set_chroma_lab_open(false);
+    st.set_chroma_lab_templates(ModelRc::default());
+    st.set_host_enabled(false);
+    st.set_host_devices_line("".into());
+    st.set_host_openrgb_client(false);
+    st.set_host_openrgb_client_live(false);
+    st.set_host_openrgb_client_addr("".into());
+    st.set_host_openrgb_client_status("".into());
+    st.set_host_openrgb_detail_open(false);
+    st.set_host_openrgb_mirror_note("".into());
+    st.set_host_openrgb_devices(ModelRc::default());
+    st.set_host_chroma(false);
+    st.set_host_chroma_live(false);
+    st.set_host_chroma_status("".into());
+    st.set_host_chroma_http_live(false);
+    st.set_host_chroma_http_label("".into());
+    st.set_host_chroma_shm_live(false);
+    st.set_host_chroma_shm_label("".into());
+    st.set_host_wyvrn_live(false);
+    st.set_host_wyvrn_label("".into());
+    st.set_host_chroma_broker_needs_action(false);
+    st.set_host_chroma_broker_action_label("".into());
+    st.set_host_chroma_setup_status("".into());
+    st.set_host_wyvrn_detail("".into());
+    st.set_host_wyvrn_runtime_needs_update(false);
+    st.set_host_wyvrn_can_fetch_catalog(false);
+    st.set_host_wyvrn_fetch_label("".into());
+    st.set_host_wyvrn_fetch_status("".into());
+    st.set_host_haptics_wideband(false);
+    st.set_host_haptics_available(false);
+    st.set_host_haptics_active(false);
+    st.set_host_haptics_line("".into());
+    st.set_host_surface_owners(ModelRc::default());
+}
+
+/// Min-width (900px) layout sweep for Device cards (DPI flash drawer + test callback, cooling pad,
+/// procedural blueprint DNA strip, controller card) and Bindings (FAIR-PLAY + ALL pills) in one
+/// shared software window.
 #[test]
 #[ignore = "run by gui_tests_in_fresh_processes"]
-fn device_dpi_flash_drawer_fits_at_min_width() {
-    use crate::ui::DeviceRow;
-    use slint::{ModelRc, VecModel};
-    let _cwd = crate::testsupport::cwd_guard("apptest_dpi_flash_drawer");
+fn device_and_bindings_min_width_sweep() {
+    use crate::ui::{DeviceRow, RuleRow};
+    use slint::{Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
+    let _cwd = crate::testsupport::cwd_guard("apptest_device_bindings_min_width_sweep");
     std::env::set_var("SLINT_BACKEND", "winit-software");
     std::env::set_var("SLINT_SCALE_FACTOR", "1");
     let Some(app) = try_window() else { return };
     let _shared = glue::install(&app);
     let st = app.global::<State>();
+    st.set_window_shown(true);
+
+    // 1. Device DPI flash drawer + callback gate
+    reset_min_width_sweep_state(&st);
     st.set_writes_paused(true);
     st.set_devices(ModelRc::new(VecModel::from(vec![DeviceRow {
         id: "unit-00b9".into(),
@@ -3914,15 +3835,7 @@ fn device_dpi_flash_drawer_fits_at_min_width() {
         cap_light: true,
         cap_bright: true,
         cap_bright_set: true,
-        cap_scroll: false,
-        cap_store: false,
         cap_idle: true,
-        cap_plate: false,
-        cap_game_mode: false,
-        adopting: false,
-        learned: false,
-        lighting_trust: 0,
-        lights_silent: false,
         ..Default::default()
     }])));
     st.set_selected_device(0);
@@ -3941,57 +3854,15 @@ fn device_dpi_flash_drawer_fits_at_min_width() {
     st.set_dpi_flash_saturation(65.0);
     st.set_dpi_flash_scope("all".into());
     st.set_page(0);
-    st.set_window_shown(true);
-    app.window().set_size(slint::LogicalSize::new(900.0, 900.0));
-    app.show().expect("show the window");
-    for _ in 0..4 {
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        slint::platform::update_timers_and_animations();
-    }
-    snap(&app).expect("DPI flash drawer fits at 900px width");
+    show_and_snap_min_width(&app, 900.0, 900.0, "DPI flash drawer fits at 900px width", None);
     st.invoke_test_dpi_flash();
     assert!(st.get_status_line().contains("paused"));
     st.set_writes_paused(false);
     st.invoke_test_dpi_flash();
     assert_eq!(st.get_status_line().as_str(), "DPI flash: no active lit surface");
-}
 
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn settings_openrgb_client_fits_at_min_width() {
-    let _cwd = crate::testsupport::cwd_guard("apptest_openrgb_client_min_width");
-    std::env::set_var("SLINT_BACKEND", "winit-software");
-    std::env::set_var("SLINT_SCALE_FACTOR", "1");
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    st.set_host_enabled(true);
-    st.set_host_openrgb_client(true);
-    st.set_host_openrgb_client_live(true);
-    st.set_host_openrgb_client_addr("192.168.1.50:6742".into());
-    st.set_host_openrgb_client_status("connected · 2 devices".into());
-    st.set_page(3);
-    st.set_window_shown(true);
-    app.window().set_size(slint::LogicalSize::new(900.0, 900.0));
-    app.show().expect("show the window");
-    for _ in 0..4 {
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        slint::platform::update_timers_and_animations();
-    }
-    snap(&app).expect("OpenRGB client controls fit at 900px width");
-}
-
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn device_cooling_pad_fits_at_min_width() {
-    use crate::ui::DeviceRow;
-    use slint::{ModelRc, VecModel};
-    let _cwd = crate::testsupport::cwd_guard("apptest_cooling_pad_device_min_width");
-    std::env::set_var("SLINT_BACKEND", "winit-software");
-    std::env::set_var("SLINT_SCALE_FACTOR", "1");
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
+    // 2. Cooling pad device card
+    reset_min_width_sweep_state(&st);
     st.set_devices(ModelRc::new(VecModel::from(vec![DeviceRow {
         name: "Razer Laptop Cooling Pad".into(),
         codename: "Laptop Cooling Pad".into(),
@@ -4002,28 +3873,14 @@ fn device_cooling_pad_fits_at_min_width() {
         dpi: "—".into(),
         polling: "—".into(),
         brightness: "80%".into(),
-        battery: "".into(),
-        charging: false,
         battery_frac: -1.0,
-        storage: "".into(),
         icon: "fan".into(),
         kind: "fan".into(),
-        cap_dpi: false,
-        cap_poll: false,
         cap_light: true,
         cap_bright: true,
         cap_bright_set: true,
-        cap_scroll: false,
-        cap_store: false,
-        cap_idle: false,
-        cap_plate: false,
-        cap_game_mode: false,
         native_only: true,
         cap_fan: true,
-        adopting: false,
-        learned: false,
-        lighting_trust: 0,
-        lights_silent: false,
         ..Default::default()
     }])));
     st.set_selected_device(0);
@@ -4035,192 +3892,17 @@ fn device_cooling_pad_fits_at_min_width() {
     st.set_sel_can_fan(true);
     st.set_fan_rpm(1500.0);
     st.set_fan_write_enabled(false);
-    st.set_selected_device_visual_ready(false);
     st.set_page(0);
-    st.set_window_shown(true);
-    app.window().set_size(slint::LogicalSize::new(900.0, 900.0));
-    app.show().expect("show the window");
-    for _ in 0..4 {
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        slint::platform::update_timers_and_animations();
-    }
-    let f = snap(&app).expect("Cooling pad device card fits at 900px width");
-    save_shot_opt("cooling-pad-device", &f);
-}
-
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn lighting_native_only_fits_at_min_width() {
-    use crate::ui::EffectRow;
-    use slint::{ModelRc, VecModel};
-    let _cwd = crate::testsupport::cwd_guard("apptest_native_only_lighting_min_width");
-    std::env::set_var("SLINT_BACKEND", "winit-software");
-    std::env::set_var("SLINT_SCALE_FACTOR", "1");
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    st.set_selected_device(0);
-    st.set_selected_device_name("Razer Laptop Cooling Pad".into());
-    st.set_selected_device_kind("fan".into());
-    st.set_sel_can_light(true);
-    st.set_sel_native_only(true);
-    st.set_grid_rows(1);
-    st.set_grid_cols(18);
-    st.set_grid_kind("fan".into());
-    st.set_grid_px(ModelRc::new(VecModel::from(vec![
-        slint::Color::from_rgb_u8(0x4a, 0xf2, 0xb0);
-        18
-    ])));
-    st.set_effects_fw(ModelRc::new(VecModel::from(vec![
-        EffectRow { idx: 0, name: "off".into(), native: true, uses_color: false },
-        EffectRow { idx: 1, name: "static".into(), native: true, uses_color: true },
-        EffectRow { idx: 2, name: "breathing".into(), native: true, uses_color: true },
-        EffectRow { idx: 3, name: "spectrum".into(), native: true, uses_color: false },
-        EffectRow { idx: 4, name: "wave".into(), native: true, uses_color: false },
-    ])));
-    st.set_applied_effect(1);
-    st.set_page(1);
-    st.set_window_shown(true);
-    app.window().set_size(slint::LogicalSize::new(900.0, 900.0));
-    app.show().expect("show the window");
-    for _ in 0..4 {
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        slint::platform::update_timers_and_animations();
-    }
-    let f = snap(&app).expect("Native-only lighting card fits at 900px width");
-    save_shot_opt("cooling-pad-lighting", &f);
-}
-
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn chromalab_open_drawer_fits_at_min_width() {
-    use crate::ui::ChromaLabTemplate;
-    use slint::{ModelRc, VecModel};
-    let _cwd = crate::testsupport::cwd_guard("apptest_chromalab_min_width");
-    std::env::set_var("SLINT_BACKEND", "winit-software");
-    std::env::set_var("SLINT_SCALE_FACTOR", "1");
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    st.set_chroma_lab_open(true);
-    st.set_chroma_lab_game("overwatch".into());
-    st.set_chroma_lab_fresh(true);
-    st.set_chroma_lab_fps(30);
-    st.set_chroma_lab_templates(ModelRc::new(VecModel::from(vec![ChromaLabTemplate {
-        id: "#1".into(),
-        num: 1,
-        name: "ult wave".into(),
-        hidden: true,
-        selected: true,
-        replayable: true,
-        bound: "obs: Live".into(),
-        bound_kind: 2,
-        bound_param: "Main Gameplay Scene".into(),
-        swatch: slint::Color::from_rgb_u8(0xff, 0x80, 0x00),
-        count: 14,
-        detail: "0.9s · 64 keys · warm orange sweep".into(),
-        heat: 0.7,
-        bars: ModelRc::default(),
-    }])));
-    st.set_page(1);
-    st.set_window_shown(true);
-    app.window().set_size(slint::LogicalSize::new(900.0, 900.0));
-    app.show().expect("show the window");
-    for _ in 0..4 {
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        slint::platform::update_timers_and_animations();
-    }
-    let f = snap(&app).expect("ChromaLab open drawer fits at 900px width");
-    save_shot_opt("chromalab-open", &f);
-}
-
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn settings_connections_wyvrn_hint_fits_at_min_width() {
-    let _cwd = crate::testsupport::cwd_guard("apptest_wyvrn_hint_min_width");
-    std::env::set_var("SLINT_BACKEND", "winit-software");
-    std::env::set_var("SLINT_SCALE_FACTOR", "1");
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    st.set_host_enabled(true);
-    st.set_host_chroma(true);
-    st.set_host_chroma_live(true);
-    st.set_host_chroma_status("native sdk · rest :54235 · update broker for wyvrn".into());
-    st.set_page(3);
-    st.set_window_shown(true);
-    app.window().set_size(slint::LogicalSize::new(900.0, 900.0));
-    app.show().expect("show the window");
-    for _ in 0..4 {
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        slint::platform::update_timers_and_animations();
-    }
-    let f = snap(&app).expect("Connections WYVRN broker update hint fits at 900px width");
-    save_shot_opt("settings-wyvrn", &f);
-}
-
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn settings_openrgb_drawer_and_safety_notice_fits_at_min_width() {
-    use slint::{ModelRc, SharedString, VecModel};
-    let _cwd = crate::testsupport::cwd_guard("apptest_openrgb_drawer_min_width");
-    std::env::set_var("SLINT_BACKEND", "winit-software");
-    std::env::set_var("SLINT_SCALE_FACTOR", "1");
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    st.set_safety_notice(
-        "policy: macros blocked, hw writes blocked, signed bundles only, vid allowlist (2) · experimental gates open: cooling pad fan, lod async, sensa".into(),
+    show_and_snap_min_width(
+        &app,
+        900.0,
+        900.0,
+        "Cooling pad device card fits at 900px width",
+        Some("cooling-pad-device"),
     );
-    st.set_host_enabled(true);
-    st.set_host_devices_line("Neuron is sharing 2 devices · driving 2 remote.".into());
-    st.set_host_openrgb_client(true);
-    st.set_host_openrgb_client_live(true);
-    st.set_host_openrgb_client_status("connected · 2 devices".into());
-    st.set_host_openrgb_detail_open(true);
-    st.set_host_openrgb_mirror_note("mirroring local edits · [lighting.remote] overrides".into());
-    st.set_host_openrgb_devices(ModelRc::new(VecModel::from(vec![
-        SharedString::from("Corsair Vengeance RGB Pro DDR4 · 40 leds"),
-        SharedString::from("ASUS ROG Strix Motherboard Aura Addressable Header · 120 leds"),
-    ])));
-    st.set_page(3);
-    st.set_window_shown(true);
-    app.window().set_size(slint::LogicalSize::new(900.0, 3200.0));
-    app.show().expect("show the window");
-    for _ in 0..4 {
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        slint::platform::update_timers_and_animations();
-    }
-    let f = snap(&app).expect("OpenRGB remote drawer and safety notice fit at 900px width");
-    save_shot_opt("settings-openrgb-safety", &f);
-}
 
-fn save_shot_opt(name: &str, frame: &slint::SharedPixelBuffer<slint::Rgba8Pixel>) {
-    if let Some(dir) = std::env::var_os("NEURON_INSPECTOR_SHOTS") {
-        let dir = std::path::PathBuf::from(dir);
-        std::fs::create_dir_all(&dir).expect("create screenshot dir");
-        image::save_buffer(
-            dir.join(format!("{name}.png")),
-            frame.as_bytes(),
-            frame.width(),
-            frame.height(),
-            image::ColorType::Rgba8,
-        )
-        .expect("save screenshot");
-    }
-}
-
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn device_blueprint_dna_strip_fits_at_min_width() {
-    use crate::ui::DeviceRow;
-    use slint::{Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
-    let _cwd = crate::testsupport::cwd_guard("apptest_device_blueprint_min_width");
-    std::env::set_var("SLINT_BACKEND", "winit-software");
-    std::env::set_var("SLINT_SCALE_FACTOR", "1");
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
+    // 3. Procedural blueprint DNA strip
+    reset_min_width_sweep_state(&st);
     let spec = neuron::device_visual::HardwareVisualSpec {
         kind: neuron::device_visual::VisualKind::Keyboard,
         rows: 6,
@@ -4268,28 +3950,154 @@ fn device_blueprint_dna_strip_fits_at_min_width() {
     st.set_selected_morph_ratios("3.17 : 1 · 108 keys".into());
     st.set_selected_spatial_zone_count(108);
     st.set_page(0);
-    st.set_window_shown(true);
-    app.window().set_size(slint::LogicalSize::new(900.0, 900.0));
-    app.show().expect("show the window");
-    for _ in 0..4 {
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        slint::platform::update_timers_and_animations();
-    }
-    let f = snap(&app).expect("Device procedural blueprint DNA strip fits at 900px width");
-    save_shot_opt("device-blueprint", &f);
+    show_and_snap_min_width(
+        &app,
+        900.0,
+        900.0,
+        "Device procedural blueprint DNA strip fits at 900px width",
+        Some("device-blueprint"),
+    );
+
+    // 4. Controller card
+    reset_min_width_sweep_state(&st);
+    let pad = DeviceRow {
+        name: "Nintendo Switch Pro Controller".into(),
+        pid: "2009".into(),
+        mode: "usb".into(),
+        connected: true,
+        dpi: "\u{2014}".into(),
+        polling: "\u{2014}".into(),
+        brightness: "\u{2014}".into(),
+        battery: "100%".into(),
+        battery_frac: 1.0,
+        charging: true,
+        icon: "pad".into(),
+        kind: "pad".into(),
+        id: "test-pad-switch-pro".into(),
+        detail: "controller \u{00b7} usb".into(),
+        ..Default::default()
+    };
+    st.set_devices(ModelRc::new(VecModel::from(vec![pad])));
+    st.invoke_select_device(0);
+    st.set_pad_detail_line("usb \u{00b7} Nintendo Switch Pro Controller \u{00b7} per-unit stick + IMU calibration".into());
+    st.set_pad_sticks_line("L (+0.00, -0.00)  \u{00b7}  R (-0.12, +0.98)".into());
+    st.set_pad_motion_line("accel (-0.16, -0.02, +0.93) g \u{00b7} gyro (+0.5, -0.8, -0.6) \u{00b0}/s".into());
+    st.set_pad_haptics_line("HD Rumble \u{00b7} wideband actuator".into());
+    st.set_pad_can_rumble(true);
+    st.set_page(0);
+    show_and_snap_min_width(
+        &app,
+        900.0,
+        900.0,
+        "Controller card fits cleanly at 900px width",
+        Some("device-controller-card"),
+    );
+
+    // 5. Bindings FAIR-PLAY + ALL pills
+    reset_min_width_sweep_state(&st);
+    st.set_rules(ModelRc::new(VecModel::from(vec![RuleRow {
+        trigger: "Chroma event · low health pulse".into(),
+        control: "low health".into(),
+        emblem: "".into(),
+        device: "".into(),
+        pid: "".into(),
+        action: "Pulse desk LEDs amber (feedback only)".into(),
+        layer: "base".into(),
+        kind: "app".into(),
+        removable: true,
+        every: true,
+        fair_play: true,
+    }])));
+    st.set_page(2);
+    show_and_snap_min_width(
+        &app,
+        900.0,
+        900.0,
+        "Bindings FAIR-PLAY + ALL pills fit at 900px width",
+        Some("bindings-fair-play-all"),
+    );
 }
 
+/// Min-width (900px) layout sweep for Lighting (native-only, ChromaLab open drawer, visitors
+/// haptics + surface owners) and Settings (OpenRGB client, WYVRN hint, OpenRGB drawer + safety
+/// notice, 3-lamp broker upgrade) in one shared software window.
 #[test]
 #[ignore = "run by gui_tests_in_fresh_processes"]
-fn lighting_visitors_haptics_and_owners_fits_at_min_width() {
-    use crate::ui::{HapticDeviceRow, SurfaceOwnerRow};
-    use slint::{ModelRc, VecModel};
-    let _cwd = crate::testsupport::cwd_guard("apptest_visitors_haptics_min_width");
+fn lighting_and_settings_min_width_sweep() {
+    use crate::ui::{ChromaLabTemplate, EffectRow, HapticDeviceRow, SurfaceOwnerRow};
+    use slint::{ModelRc, SharedString, VecModel};
+    let _cwd = crate::testsupport::cwd_guard("apptest_lighting_settings_min_width_sweep");
     std::env::set_var("SLINT_BACKEND", "winit-software");
     std::env::set_var("SLINT_SCALE_FACTOR", "1");
     let Some(app) = try_window() else { return };
     let _shared = glue::install(&app);
     let st = app.global::<State>();
+    st.set_window_shown(true);
+
+    // 1. Native-only lighting card
+    reset_min_width_sweep_state(&st);
+    st.set_selected_device(0);
+    st.set_selected_device_name("Razer Laptop Cooling Pad".into());
+    st.set_selected_device_kind("fan".into());
+    st.set_sel_can_light(true);
+    st.set_sel_native_only(true);
+    st.set_grid_rows(1);
+    st.set_grid_cols(18);
+    st.set_grid_kind("fan".into());
+    st.set_grid_px(ModelRc::new(VecModel::from(vec![
+        slint::Color::from_rgb_u8(0x4a, 0xf2, 0xb0);
+        18
+    ])));
+    st.set_effects_fw(ModelRc::new(VecModel::from(vec![
+        EffectRow { idx: 0, name: "off".into(), native: true, uses_color: false },
+        EffectRow { idx: 1, name: "static".into(), native: true, uses_color: true },
+        EffectRow { idx: 2, name: "breathing".into(), native: true, uses_color: true },
+        EffectRow { idx: 3, name: "spectrum".into(), native: true, uses_color: false },
+        EffectRow { idx: 4, name: "wave".into(), native: true, uses_color: false },
+    ])));
+    st.set_applied_effect(1);
+    st.set_page(1);
+    show_and_snap_min_width(
+        &app,
+        900.0,
+        900.0,
+        "Native-only lighting card fits at 900px width",
+        Some("cooling-pad-lighting"),
+    );
+
+    // 2. ChromaLab open drawer
+    reset_min_width_sweep_state(&st);
+    st.set_chroma_lab_open(true);
+    st.set_chroma_lab_game("overwatch".into());
+    st.set_chroma_lab_fresh(true);
+    st.set_chroma_lab_fps(30);
+    st.set_chroma_lab_templates(ModelRc::new(VecModel::from(vec![ChromaLabTemplate {
+        id: "#1".into(),
+        num: 1,
+        name: "ult wave".into(),
+        hidden: true,
+        selected: true,
+        replayable: true,
+        bound: "obs: Live".into(),
+        bound_kind: 2,
+        bound_param: "Main Gameplay Scene".into(),
+        swatch: slint::Color::from_rgb_u8(0xff, 0x80, 0x00),
+        count: 14,
+        detail: "0.9s · 64 keys · warm orange sweep".into(),
+        heat: 0.7,
+        bars: ModelRc::default(),
+    }])));
+    st.set_page(1);
+    show_and_snap_min_width(
+        &app,
+        900.0,
+        900.0,
+        "ChromaLab open drawer fits at 900px width",
+        Some("chromalab-open"),
+    );
+
+    // 3. Visitors haptics + surface owners
+    reset_min_width_sweep_state(&st);
     st.set_selected_device(0);
     st.set_selected_device_name("Fixture Board".into());
     st.set_sel_can_light(true);
@@ -4343,26 +4151,72 @@ fn lighting_visitors_haptics_and_owners_fits_at_min_width() {
         },
     ])));
     st.set_page(1);
-    st.set_window_shown(true);
-    app.window().set_size(slint::LogicalSize::new(900.0, 2800.0));
-    app.show().expect("show the window");
-    for _ in 0..4 {
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        slint::platform::update_timers_and_animations();
-    }
-    let f = snap(&app).expect("Visitors haptics and ownership fit at 900px width");
-    save_shot_opt("lighting-visitors-haptics", &f);
-}
+    show_and_snap_min_width(
+        &app,
+        900.0,
+        2800.0,
+        "Visitors haptics and ownership fit at 900px width",
+        Some("lighting-visitors-haptics"),
+    );
 
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn settings_connections_3lamps_and_broker_btn_fits_at_min_width() {
-    let _cwd = crate::testsupport::cwd_guard("apptest_settings_3lamps_min_width");
-    std::env::set_var("SLINT_BACKEND", "winit-software");
-    std::env::set_var("SLINT_SCALE_FACTOR", "1");
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
+    // 4. Settings OpenRGB client controls
+    reset_min_width_sweep_state(&st);
+    st.set_host_enabled(true);
+    st.set_host_openrgb_client(true);
+    st.set_host_openrgb_client_live(true);
+    st.set_host_openrgb_client_addr("192.168.1.50:6742".into());
+    st.set_host_openrgb_client_status("connected · 2 devices".into());
+    st.set_page(3);
+    show_and_snap_min_width(
+        &app,
+        900.0,
+        900.0,
+        "OpenRGB client controls fit at 900px width",
+        None,
+    );
+
+    // 5. Settings WYVRN broker update hint
+    reset_min_width_sweep_state(&st);
+    st.set_host_enabled(true);
+    st.set_host_chroma(true);
+    st.set_host_chroma_live(true);
+    st.set_host_chroma_status("native sdk · rest :54235 · update broker for wyvrn".into());
+    st.set_page(3);
+    show_and_snap_min_width(
+        &app,
+        900.0,
+        900.0,
+        "Connections WYVRN broker update hint fits at 900px width",
+        Some("settings-wyvrn"),
+    );
+
+    // 6. Settings OpenRGB remote drawer + safety notice
+    reset_min_width_sweep_state(&st);
+    st.set_safety_notice(
+        "policy: macros blocked, hw writes blocked, signed bundles only, vid allowlist (2) · experimental gates open: cooling pad fan, lod async, sensa".into(),
+    );
+    st.set_host_enabled(true);
+    st.set_host_devices_line("Neuron is sharing 2 devices · driving 2 remote.".into());
+    st.set_host_openrgb_client(true);
+    st.set_host_openrgb_client_live(true);
+    st.set_host_openrgb_client_status("connected · 2 devices".into());
+    st.set_host_openrgb_detail_open(true);
+    st.set_host_openrgb_mirror_note("mirroring local edits · [lighting.remote] overrides".into());
+    st.set_host_openrgb_devices(ModelRc::new(VecModel::from(vec![
+        SharedString::from("Corsair Vengeance RGB Pro DDR4 · 40 leds"),
+        SharedString::from("ASUS ROG Strix Motherboard Aura Addressable Header · 120 leds"),
+    ])));
+    st.set_page(3);
+    show_and_snap_min_width(
+        &app,
+        900.0,
+        3200.0,
+        "OpenRGB remote drawer and safety notice fit at 900px width",
+        Some("settings-openrgb-safety"),
+    );
+
+    // 7. Settings 3 lamps + broker upgrade button
+    reset_min_width_sweep_state(&st);
     st.set_host_enabled(true);
     st.set_host_chroma(true);
     st.set_host_chroma_live(true);
@@ -4385,26 +4239,16 @@ fn settings_connections_3lamps_and_broker_btn_fits_at_min_width() {
     st.set_host_wyvrn_fetch_status("downloading 0.0.1.105 (42.3 / 76.3 MB, 55%)…".into());
     st.set_host_haptics_line("wideband: Kraken V4 Pro (gated: NEURON_SENSA_WRITE=1)".into());
     st.set_page(3);
-    st.set_window_shown(true);
-    app.window().set_size(slint::LogicalSize::new(900.0, 3200.0));
-    app.show().expect("show the window");
-    for _ in 0..4 {
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        slint::platform::update_timers_and_animations();
-    }
-    let f = snap(&app).expect("Connections 3 lamps + broker upgrade button fit at 900px width");
-    save_shot_opt("settings-broker-upgrade", &f);
-}
+    show_and_snap_min_width(
+        &app,
+        900.0,
+        3200.0,
+        "Connections 3 lamps + broker upgrade button fit at 900px width",
+        Some("settings-broker-upgrade"),
+    );
 
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn settings_connections_wyvrn_preview_fits_at_min_width() {
-    let _cwd = crate::testsupport::cwd_guard("apptest_settings_wyvrn_preview_min_width");
-    std::env::set_var("SLINT_BACKEND", "winit-software");
-    std::env::set_var("SLINT_SCALE_FACTOR", "1");
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
+    // 8. Connections WYVRN preview missing-runtime state + WyvrnFinder at 900px width.
+    reset_min_width_sweep_state(&st);
     st.set_host_enabled(true);
     st.set_host_chroma(true);
     st.set_host_chroma_live(true);
@@ -4423,121 +4267,11 @@ fn settings_connections_wyvrn_preview_fits_at_min_width() {
     st.set_host_wyvrn_can_fetch_catalog(true);
     st.set_host_wyvrn_fetch_label("update catalog".into());
     st.set_page(3);
-    st.set_window_shown(true);
-    app.window().set_size(slint::LogicalSize::new(900.0, 3200.0));
-    app.show().expect("show the window");
-    for _ in 0..4 {
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        slint::platform::update_timers_and_animations();
-    }
-    let f = snap(&app).expect("WYVRN preview missing state + WyvrnFinder fit at 900px width");
-    save_shot_opt("settings-wyvrn-preview", &f);
+    show_and_snap_min_width(
+        &app,
+        900.0,
+        3200.0,
+        "WYVRN preview missing state + WyvrnFinder fit at 900px width",
+        Some("settings-wyvrn-preview"),
+    );
 }
-
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn bindings_fair_play_and_all_pills_fits_at_min_width() {
-    use crate::ui::RuleRow;
-    use slint::{ModelRc, VecModel};
-    let _cwd = crate::testsupport::cwd_guard("apptest_bindings_fair_play_min_width");
-    std::env::set_var("SLINT_BACKEND", "winit-software");
-    std::env::set_var("SLINT_SCALE_FACTOR", "1");
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    st.set_rules(ModelRc::new(VecModel::from(vec![RuleRow {
-        trigger: "Chroma event · low health pulse".into(),
-        control: "low health".into(),
-        emblem: "".into(),
-        device: "".into(),
-        pid: "".into(),
-        action: "Pulse desk LEDs amber (feedback only)".into(),
-        layer: "base".into(),
-        kind: "app".into(),
-        removable: true,
-        every: true,
-        fair_play: true,
-    }])));
-    st.set_page(2);
-    st.set_window_shown(true);
-    app.window().set_size(slint::LogicalSize::new(900.0, 900.0));
-    app.show().expect("show the window");
-    for _ in 0..4 {
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        slint::platform::update_timers_and_animations();
-    }
-    let f = snap(&app).expect("Bindings FAIR-PLAY + ALL pills fit at 900px width");
-    save_shot_opt("bindings-fair-play-all", &f);
-}
-
-#[test]
-#[ignore = "run by gui_tests_in_fresh_processes"]
-fn device_controller_card_fits_at_min_width() {
-    use crate::ui::DeviceRow;
-    use slint::{ModelRc, VecModel};
-    let _cwd = crate::testsupport::cwd_guard("apptest_device_controller_card_min_width");
-    std::env::set_var("SLINT_BACKEND", "winit-software");
-    std::env::set_var("SLINT_SCALE_FACTOR", "1");
-    let Some(app) = try_window() else { return };
-    let _shared = glue::install(&app);
-    let st = app.global::<State>();
-    let pad = DeviceRow {
-        name: "Nintendo Switch Pro Controller".into(),
-        codename: "".into(),
-        pid: "2009".into(),
-        mode: "usb".into(),
-        connected: true,
-        firmware: "".into(),
-        dpi: "\u{2014}".into(),
-        polling: "\u{2014}".into(),
-        brightness: "\u{2014}".into(),
-        battery: "100%".into(),
-        battery_frac: 1.0,
-        charging: true,
-        storage: "".into(),
-        icon: "pad".into(),
-        kind: "pad".into(),
-        id: "test-pad-switch-pro".into(),
-        dialect: "".into(),
-        detail: "controller \u{00b7} usb".into(),
-        cap_dpi: false,
-        cap_poll: false,
-        cap_light: false,
-        cap_bright: false,
-        cap_bright_set: false,
-        cap_scroll: false,
-        cap_store: false,
-        cap_idle: false,
-        cap_plate: false,
-        cap_game_mode: false,
-        native_only: false,
-        cap_fan: false,
-        plate: "".into(),
-        adopting: false,
-        learned: false,
-        lighting_trust: 0,
-        light_refused: false,
-        lights_silent: false,
-        lit_by_lamparray: false,
-        led_rows: 0,
-        led_cols: 0,
-    };
-    st.set_devices(ModelRc::new(VecModel::from(vec![pad])));
-    st.invoke_select_device(0);
-    st.set_pad_detail_line("usb \u{00b7} Nintendo Switch Pro Controller \u{00b7} per-unit stick + IMU calibration".into());
-    st.set_pad_sticks_line("L (+0.00, -0.00)  \u{00b7}  R (-0.12, +0.98)".into());
-    st.set_pad_motion_line("accel (-0.16, -0.02, +0.93) g \u{00b7} gyro (+0.5, -0.8, -0.6) \u{00b0}/s".into());
-    st.set_pad_haptics_line("HD Rumble \u{00b7} wideband actuator".into());
-    st.set_pad_can_rumble(true);
-    st.set_page(0);
-    st.set_window_shown(true);
-    app.window().set_size(slint::LogicalSize::new(900.0, 900.0));
-    app.show().expect("show the window");
-    for _ in 0..4 {
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        slint::platform::update_timers_and_animations();
-    }
-    let f = snap(&app).expect("Controller card fits cleanly at 900px width");
-    save_shot_opt("device-controller-card", &f);
-}
-

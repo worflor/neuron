@@ -14,7 +14,9 @@
 //! those recordings, and generators that only
 //! explore the space the real protocol grammar admits.
 //!
-//! Today: [`tape`] — the ChromaTape format (a sampled recording of the native Chroma
+//! Includes [`harness`] (hermetic [`HeadlessEnv`] / [`IsolatedRunRoot`]), [`compat`] &
+//! [`compat_bus`] (recorded protocol replay), [`census`] & [`budget`] (Windows leak/footprint
+//! gates), [`atlas_extract`], and [`tape`] — the ChromaTape format (a sampled recording of the native Chroma
 //! shared-memory sections while a real game paints) and its decoder. The reference tape in
 //! `testdata/tapes/` was recorded from Overwatch on 2026-07-10; its measured truths
 //! (≈10 fps steady cadence, three-buffer lockstep fanout, 4-byte pixels at a fixed array
@@ -25,4 +27,5 @@ pub mod budget;
 pub mod census;
 pub mod compat;
 pub mod compat_bus;
+pub mod harness;
 pub mod tape;

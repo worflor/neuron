@@ -399,7 +399,7 @@ fn ghost_touch(nodes: &[Node]) -> Vec<String> {
 /// Thin rules placed between pixels: a 1-2 px line on a fractional position is drawn soft across
 /// two rows of pixels.
 fn soft_hairlines(nodes: &[Node], scale: f32) -> Vec<String> {
-    let off = |v: f32| ((v * scale).fract() - 0.5).abs() < 0.4;
+    let off = |v: f32| ((v * scale).rem_euclid(1.0) - 0.5).abs() < 0.4;
     // the element the fraction starts at: the highest ancestor still off the pixel grid on that axis
     let source = |mut i: usize, vertical: bool| {
         let at = |n: &Node| if vertical { n.rect.y } else { n.rect.x };
@@ -426,7 +426,7 @@ fn soft_hairlines(nodes: &[Node], scale: f32) -> Vec<String> {
 
 /// Text too close in lightness to what is drawn behind it, read off the frame: the most common
 /// colour in the text's box is its ground. Below 1.6:1 it is hard to read at all.
-fn faint_text(nodes: &[Node], frame: &slint::SharedPixelBuffer<slint::Rgba8Pixel>) -> Vec<String> {
+fn faint_text(nodes: &[Node], frame: &slint::SharedPixelBuffer<slint::Rgba8Pixel>, scale: f32) -> Vec<String> {
     let (fw, fh) = (frame.width() as usize, frame.height() as usize);
     let px = frame.as_slice();
     let luminance = |r: u8, g: u8, b: u8| {
@@ -440,8 +440,8 @@ fn faint_text(nodes: &[Node], frame: &slint::SharedPixelBuffer<slint::Rgba8Pixel
             continue;
         }
         let r = node.rect.cut(node.room);
-        let (x0, y0) = (r.x.max(0.0) as usize, r.y.max(0.0) as usize);
-        let (x1, y1) = (((r.x + r.w) as usize).min(fw), ((r.y + r.h) as usize).min(fh));
+        let (x0, y0) = ((r.x * scale).max(0.0) as usize, (r.y * scale).max(0.0) as usize);
+        let (x1, y1) = ((((r.x + r.w) * scale).max(0.0) as usize).min(fw), (((r.y + r.h) * scale).max(0.0) as usize).min(fh));
         if x1 <= x0 + 2 || y1 <= y0 + 2 {
             continue;
         }
@@ -581,7 +581,7 @@ fn assert_fits(window: &slint::Window, nodes: &[Node], when: &str) {
 fn note(window: &slint::Window, nodes: &[Node], frame: &slint::SharedPixelBuffer<slint::Rgba8Pixel>) {
     let mut found = loose(window);
     found.extend(soft_hairlines(nodes, window.scale_factor()));
-    found.extend(faint_text(nodes, frame));
+    found.extend(faint_text(nodes, frame, window.scale_factor()));
     found.extend(roomy_fields(nodes));
     found.extend(cut_off(nodes));
     warn(found);

@@ -1,0 +1,103 @@
+# SPDX-FileCopyrightText: 2026 Woflo Labs
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Additional permission: Neuron-Woflo exception; see repository-root LICENSE.md.
+
+# Nightly high-pressure invariant & supply-chain sweep (1x Linux runner).
+# Runs deeper proptest case counts and fresh RustSec/license checks without adding wall-clock
+# time to every PR.
+
+name: nightly
+
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+    inputs:
+      proptest_cases:
+        description: "PROPTEST_CASES override for nightly fuzzing"
+        type: string
+        default: "1000"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  nightly-invariants:
+    name: nightly invariants & supply-chain
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.96.0
+          components: clippy
+      - name: Linux GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libfontconfig1-dev libasound2-dev libudev-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: true
+      - name: Cache the bundled CPython tarball
+        uses: actions/cache@v6
+        with:
+          path: vendor/pbs-cache
+          key: pbs-${{ runner.os }}-${{ hashFiles('crates/neuron-core/build.rs') }}
+          restore-keys: pbs-${{ runner.os }}-
+
+      - name: Install cargo-deny and cargo-audit
+        uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2
+        with:
+          tool: cargo-deny, cargo-audit
+
+      - name: Supply-chain check (fresh advisory DB)
+        run: |
+          cargo deny --locked check
+          cargo audit --deny warnings
+
+      - name: Deep proptest sweep
+        env:
+          PROPTEST_CASES: ${{ inputs.proptest_cases || '1000' }}
+        run: |
+          set -euo pipefail
+          [[ "$PROPTEST_CASES" =~ ^[1-9][0-9]*$ ]] || { echo "::error::PROPTEST_CASES must be a positive integer"; exit 1; }
+          cargo test --locked -p engram
+          cargo test --locked -p neuron-host --lib
+          cargo test --locked -p neuron --lib
+          cargo test --locked -p neuron --test core_math_invariants --test adversarial_input --test fringe_peripherals_harness --test headless_contracts --test universal_peripheral_harness
+
+      - name: Feature build checks
+        run: |
+          cargo check --locked -p neuron --features failpoints --all-targets
+          cargo check --locked -p neuron-host --no-default-features --all-targets
+          cargo check --locked -p neuron-app --features steam --all-targets
+
+  nightly-miri:
+    name: nightly miri (pure-rust soundness)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: nightly
+          components: miri
+      - name: Miri check on engram and pure-std neuron-host
+        env:
+          RAYON_NUM_THREADS: "1"
+          MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check"
+        run: |
+          cargo +nightly miri test --locked -p engram --lib
+          cargo +nightly miri test --locked -p neuron-host --lib --no-default-features

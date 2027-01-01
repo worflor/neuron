@@ -197,8 +197,14 @@ pub fn gate_write(class: WriteClass, vid: Option<u16>) -> anyhow::Result<()> {
 }
 
 pub fn set_state(state: SafetyState) {
-    set_input_armed(state.input_armed);
-    set_writes_paused(state.writes_paused);
+    if state.writes_paused {
+        // Close write admission immediately before waiting on any input disarm transition.
+        set_writes_paused(true);
+        set_input_armed(state.input_armed);
+    } else {
+        set_input_armed(state.input_armed);
+        set_writes_paused(false);
+    }
 }
 
 #[must_use]
@@ -357,47 +363,91 @@ mod tests {
     }
 
     #[test]
-    fn gate_write_enforces_pause_policy_and_unknown_vid() {
-        use crate::ambient_workplace::{
-            set_session_workplace_policy, VidPolicy, WorkplacePolicy,
-        };
-        let _r = Restore::acquire();
-        set_writes_paused(false);
-        set_session_workplace_policy(WorkplacePolicy::default());
-        assert!(gate_write(WriteClass::HardwareConfig, Some(0x1532)).is_ok());
-        assert!(gate_write(WriteClass::Lighting, None).is_ok());
-
-        set_writes_paused(true);
-        assert!(gate_write(WriteClass::Lighting, Some(0x1532)).is_err());
-        assert!(gate_write(WriteClass::BlackoutOrRelease, Some(0x1532)).is_err());
-        set_writes_paused(false);
-
-        let mut restricted = WorkplacePolicy::enterprise_restricted();
-        restricted.vid_policy = VidPolicy::AllowList(vec![0x1532]);
-        set_session_workplace_policy(restricted);
-        assert!(gate_write(WriteClass::HardwareConfig, Some(0x1532)).is_err());
-        assert!(gate_write(WriteClass::Lighting, Some(0x1532)).is_ok());
-        assert!(gate_write(WriteClass::BlackoutOrRelease, Some(0x1532)).is_ok());
-        assert!(gate_write(WriteClass::Assistive, Some(0x1532)).is_ok());
-        assert!(gate_write(WriteClass::Lighting, Some(0x046D)).is_err());
-        assert!(gate_write(WriteClass::Lighting, None).is_err());
-        assert!(gate_write(WriteClass::Assistive, None).is_err());
-        set_session_workplace_policy(WorkplacePolicy::default());
-    }
-
-    #[test]
-    fn experimental_hardware_write_gate_defaults_closed() {
+    fn experimental_hardware_write_rejects_blank_and_false_spellings() {
         let _r = Restore::acquire();
         let saved = std::env::var_os(EXPERIMENTAL_HARDWARE_WRITE_ENV);
         std::env::remove_var(EXPERIMENTAL_HARDWARE_WRITE_ENV);
-        assert!(gate_experimental_hardware_write("test-relay").is_err());
-        std::env::set_var(EXPERIMENTAL_HARDWARE_WRITE_ENV, "0");
-        assert!(gate_experimental_hardware_write("test-relay").is_err());
+        assert!(
+            gate_experimental_hardware_write("test-relay").is_err(),
+            "unset env must keep experimental hardware writes closed"
+        );
+        for off in ["", "0", "false", "FALSE", "False"] {
+            std::env::set_var(EXPERIMENTAL_HARDWARE_WRITE_ENV, off);
+            assert!(
+                gate_experimental_hardware_write("test-relay").is_err(),
+                "value {off:?} must keep experimental hardware writes closed"
+            );
+        }
         std::env::set_var(EXPERIMENTAL_HARDWARE_WRITE_ENV, "1");
         assert!(gate_experimental_hardware_write("test-relay").is_ok());
         match saved {
             Some(v) => std::env::set_var(EXPERIMENTAL_HARDWARE_WRITE_ENV, v),
             None => std::env::remove_var(EXPERIMENTAL_HARDWARE_WRITE_ENV),
         }
+    }
+
+    #[test]
+    fn input_armed_fails_closed_when_prohibit_input_on_exit_is_latched() {
+        let _r = Restore::acquire();
+        let was_stopping = INPUT_STOPPING.load(Ordering::SeqCst);
+        let was_epoch = INPUT_EPOCH.swap(1, Ordering::SeqCst);
+        assert!(input_armed());
+        prohibit_input_on_exit();
+        assert!(!input_armed(), "shutdown latch must override armed epoch");
+        assert!(while_input_armed().is_none());
+        INPUT_EPOCH.store(was_epoch, Ordering::SeqCst);
+        INPUT_STOPPING.store(was_stopping, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn gate_write_cartesian_policy_truth_table() {
+        use crate::ambient_workplace::{
+            set_session_workplace_policy, VidPolicy, WorkplacePolicy,
+        };
+        let _r = Restore::acquire();
+        let classes = [
+            WriteClass::HardwareConfig,
+            WriteClass::Lighting,
+            WriteClass::BlackoutOrRelease,
+            WriteClass::Assistive,
+        ];
+        let vids = [None, Some(0x1532), Some(0x046D)];
+        for &paused in &[false, true] {
+            set_writes_paused(paused);
+            for &allow_hw in &[false, true] {
+                for &allow_light in &[false, true] {
+                    for allow_list in [false, true] {
+                        let mut policy = WorkplacePolicy::default();
+                        policy.allow_hardware_writes = allow_hw;
+                        policy.allow_lighting = allow_light;
+                        policy.vid_policy = if allow_list {
+                            VidPolicy::AllowList(vec![0x1532])
+                        } else {
+                            VidPolicy::AllowAll
+                        };
+                        set_session_workplace_policy(policy);
+                        for &vid in &vids {
+                            for &class in &classes {
+                                let res = gate_write(class, vid);
+                                let vid_ok = !allow_list || vid == Some(0x1532);
+                                let class_ok = match class {
+                                    WriteClass::HardwareConfig => allow_hw,
+                                    WriteClass::Lighting => allow_light,
+                                    WriteClass::BlackoutOrRelease | WriteClass::Assistive => true,
+                                };
+                                let expected_ok = !paused && vid_ok && class_ok;
+                                assert_eq!(
+                                    res.is_ok(),
+                                    expected_ok,
+                                    "mismatch for paused={paused} hw={allow_hw} light={allow_light} allow_list={allow_list} vid={vid:?} class={class:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        set_writes_paused(false);
+        set_session_workplace_policy(WorkplacePolicy::default());
     }
 }

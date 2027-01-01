@@ -113,7 +113,11 @@ fn recover_staged_deletes(dir: &std::path::Path) -> io::Result<()> {
         let Some((sidecar_name, suffix)) = name.rsplit_once(".deleting-") else { continue };
         let Some(stem) = sidecar_name.strip_suffix(".rules.toml") else { continue };
         let Some((pid, id)) = suffix.split_once('-') else { continue };
-        if !pid.bytes().all(|b| b.is_ascii_digit()) || !id.bytes().all(|b| b.is_ascii_digit()) {
+        if pid.is_empty()
+            || id.is_empty()
+            || !pid.bytes().all(|b| b.is_ascii_digit())
+            || !id.bytes().all(|b| b.is_ascii_digit())
+        {
             continue;
         }
         let profile = dir.join(format!("{stem}.toml"));
@@ -336,7 +340,7 @@ impl Profile {
             }
             let id = DELETE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let temp = sidecar.with_extension(format!("toml.deleting-{}-{id}", std::process::id()));
-            if temp.exists() {
+            if path_present(&temp).map_err(|e| format!("{}: {e}", temp.display()))? {
                 return Err(format!("refusing to overwrite staged rules {}", temp.display()));
             }
             std::fs::rename(&sidecar, &temp)
@@ -389,7 +393,7 @@ impl Profile {
             if Self::file_key(n) == from_key {
                 return true;
             }
-            !Self::path(n).exists() && !Self::rules_path(n).exists()
+            !path_present(&Self::path(n)).unwrap_or(true) && !path_present(&Self::rules_path(n)).unwrap_or(true)
         })?;
         if Self::file_key(&target) == from_key {
             // same file (a case-only or punctuation-only edit): rewrite the display name in place.
@@ -1061,7 +1065,7 @@ pub fn active_missing() -> Vec<String> {
     let name = active();
     ACTIVE_APPLY.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
-        .filter(|(applied, _)| applied == &name)
+        .filter(|(applied, _)| Profile::file_key(applied) == Profile::file_key(&name))
         .map_or_else(Vec::new, |(_, missing)| missing.clone())
 }
 
@@ -2563,8 +2567,8 @@ persist = false
         assert!(r.gaming_mode.disable_alt_f4);
         assert!(r.gaming_mode.suppresses(writes::Chord::AltTab));
         assert!(!r.gaming_mode.suppresses(writes::Chord::Win));
-        // Nothing was applied (no device), but the report is coherent.
-        assert!(r.applied.is_empty() || !r.applied.is_empty()); // device-presence agnostic
+        // A profile with only host-side gaming-mode flags emits no hardware writes.
+        assert!(r.applied.is_empty(), "gaming-mode-only profile should emit no hardware writes");
         assert!(r.summary().contains("gaming-mode"));
     }
 

@@ -354,6 +354,7 @@ impl WsStream {
                         // (RFC 6455 §5.4) whether or not FIN is set — a lone FIN+continuation
                         // would otherwise be returned as a complete message assembled out of
                         // thin air, which is precisely what this guard exists to prevent.
+                        self.reset_partial();
                         return Err(io::Error::new(
                             ErrorKind::InvalidData,
                             "continuation frame with no message to continue",
@@ -419,8 +420,16 @@ impl WsStream {
                     let pong = encode_frame(0xA, &payload, mask);
                     self.sock.write_all(&pong)?;
                 }
-                // pong (0xA) and anything reserved — obs sends none of these meaningfully.
-                _ => {}
+                // pong (0xA): legal unsolicited control frame; keep reading.
+                0xA => {}
+                // RFC 6455 §5.2 forbids reserved data/control opcodes (0x3..=0x7, 0xB..=0xF).
+                _ => {
+                    self.reset_partial();
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!("reserved WebSocket opcode 0x{opcode:x}"),
+                    ));
+                }
             }
         }
     }
@@ -892,5 +901,97 @@ mod tests {
         let (mut ws, mut srv) = ws_pair();
         srv.write_all(&[0xC1, 0x02, b'o', b'k']).unwrap();
         assert_eq!(ws.poll(IDLE).unwrap_err().kind(), ErrorKind::InvalidData);
+    }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+        use std::net::Shutdown;
+
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(32), failure_persistence: None, ..ProptestConfig::default() })]
+
+            /// Any valid UTF-8 message (including 2-, 3-, and 4-byte codepoints split mid-character
+            /// across RFC 6455 fragments and TCP chunks, with optional interleaved Ping frames)
+            /// reassembles into the exact original text.
+            #[test]
+            fn fragmented_and_chopped_text_frames_reassemble_exactly(
+                msg in "[a-zA-Z0-9_{}:, é中🚀]{1,96}",
+                frag_count in 1usize..=6,
+                chunk_size in 1usize..=13,
+                interleave_ping in any::<bool>(),
+            ) {
+                let (mut ws, mut srv) = ws_pair();
+                let bytes = msg.as_bytes();
+                let mut wire = Vec::new();
+                let step = (bytes.len() / frag_count).max(1);
+                let chunks: Vec<&[u8]> = bytes.chunks(step).collect();
+                for (i, part) in chunks.iter().enumerate() {
+                    let fin = i + 1 == chunks.len();
+                    let opcode = u8::from(i == 0);
+                    wire.extend_from_slice(&server_frame(fin, opcode, part));
+                    if interleave_ping && !fin {
+                        wire.extend_from_slice(&server_frame(true, 0x9, b"hb"));
+                    }
+                }
+                let writer = std::thread::spawn(move || {
+                    for piece in wire.chunks(chunk_size) {
+                        let _ = srv.write_all(piece);
+                    }
+                    let _ = srv.shutdown(Shutdown::Write);
+                    // Keep the peer socket open and drain echoed Pong frames until client drops.
+                    let mut drain = [0u8; 64];
+                    while let Ok(n) = std::io::Read::read(&mut srv, &mut drain) {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                });
+                let got = ws.poll(IDLE);
+                drop(ws);
+                let _ = writer.join();
+                match got {
+                    Ok(WsIn::Text(t)) => prop_assert_eq!(t, msg),
+                    other => prop_assert!(false, "expected exact Text, got {other:?}"),
+                }
+            }
+
+            /// Valid-header-corrupted-payload frames (RSV=0, MASK=0, valid/invalid opcodes,
+            /// truncated 126/127 extended lengths, invalid UTF-8) never panic WsStream::poll.
+            #[test]
+            fn hostile_ws_bytes_never_panic(
+                fin in any::<bool>(),
+                opcode in prop_oneof![Just(0x0u8), Just(0x1), Just(0x2), Just(0x8), Just(0x9), Just(0xA), Just(0x3)],
+                len_byte in prop_oneof![0u8..=125, Just(126), Just(127)],
+                tail in prop::collection::vec(any::<u8>(), 0..96),
+            ) {
+                let mut raw = Vec::with_capacity(2 + tail.len());
+                raw.push((if fin { 0x80 } else { 0x00 }) | (opcode & 0x0F));
+                raw.push(len_byte);
+                raw.extend_from_slice(&tail);
+                let (mut ws, mut srv) = ws_pair();
+                let _ = srv.write_all(&raw);
+                let _ = srv.shutdown(Shutdown::Write);
+                for _ in 0..8 {
+                    match ws.poll(Duration::from_millis(50)) {
+                        Ok(WsIn::Closed | WsIn::Idle) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn reserved_opcodes_are_rejected_with_invalid_data() {
+            for opcode in [0x3u8, 0x4, 0x7, 0xB, 0xF] {
+                let (mut ws, mut srv) = ws_pair();
+                srv.write_all(&[0x80 | opcode, 0x00]).unwrap();
+                srv.shutdown(Shutdown::Write).unwrap();
+                let err = ws
+                    .poll(Duration::from_millis(200))
+                    .expect_err("reserved opcode must return InvalidData");
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "opcode {opcode:#x}");
+            }
+        }
     }
 }

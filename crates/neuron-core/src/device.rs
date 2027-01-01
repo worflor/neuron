@@ -357,9 +357,9 @@ impl Device {
             crate::safety::WriteClass::BlackoutOrRelease,
             Some(self.def.vendor_id),
         )?;
+        let dialect = self.dialect()?;
         crate::family::release_owned(self);
-        self.dialect()?
-            .release_custody(self.transport.as_ref(), &self.def)
+        dialect.release_custody(self.transport.as_ref(), &self.def)
     }
 
     /// Shutdown counterpart to [`release_custody`](Self::release_custody): clears any remaining
@@ -369,9 +369,9 @@ impl Device {
             crate::safety::WriteClass::BlackoutOrRelease,
             Some(self.def.vendor_id),
         )?;
+        let dialect = self.dialect()?;
         crate::family::release_unit(self);
-        self.dialect()?
-            .release_custody(self.transport.as_ref(), &self.def)
+        dialect.release_custody(self.transport.as_ref(), &self.def)
     }
 
     /// The open pipe, for a family's own lighting framing ([`crate::family`]).
@@ -1096,5 +1096,30 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(400));
         }
+    }
+
+    #[test]
+    fn on_wire_classed_gates_setter_0x7f_and_allows_getter_0x80_when_paused() {
+        use crate::transport::firmware::{Behaviour, Board, control};
+        let board = std::sync::Arc::new(Board::new(0x0221, Behaviour::standard(0x1F, 6, 22)));
+        let t = control(&board);
+        let reg = crate::registry::Registry::load().expect("load registry");
+        let def = reg
+            .find_by_pid(0x1532, 0x0221)
+            .expect("0x0221 razer def in registry")
+            .clone();
+        let dev = Device::with_transport(def, 0x0221, t);
+        let was = crate::safety::writes_paused(); crate::safety::set_writes_paused(true);
+        // Setter (id = 0x7F < 0x80) must be blocked by gate_write when writes are paused.
+        let setter_err = dev.exec_dynamic(0x00, 0x7F, 0x02, &[]);
+        assert!(setter_err.is_err(), "setter 0x7F must fail closed when writes are paused");
+        // Getter (id = 0x80 >= 0x80) must NOT be blocked by writes_paused (reaches transport).
+        let getter_res = dev.exec_dynamic(0x00, 0x80, 0x02, &[]);
+        assert!(
+            getter_res.is_ok()
+                || !getter_res.as_ref().unwrap_err().to_string().contains("paused"),
+            "getter >= 0x80 must not be blocked by writes_paused: {getter_res:?}"
+        );
+        crate::safety::set_writes_paused(was);
     }
 }

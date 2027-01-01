@@ -138,6 +138,8 @@ static TONE_BITS: AtomicU32 = AtomicU32::new(0);
 static ONSET_BITS: AtomicU32 = AtomicU32::new(0);
 /// Is a real PCM stream feeding the analysis? `false` → consumers fall back to the peak meter.
 static LIVE: AtomicBool = AtomicBool::new(false);
+/// Seqlock counter for tear-free multi-field snapshots (odd = publish in progress, even = stable).
+static PUBLISH_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Millis since the process epoch of the last [`signal`] read — drives the idle auto-stop.
 static LAST_ACCESS_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -224,7 +226,22 @@ pub fn signal() -> Option<Signal> {
     if crate::pattern::may_start_provider() {
         LAST_ACCESS_MS.store(now_ms(), Ordering::Relaxed);
     }
-    LIVE.load(Ordering::Acquire).then(|| {
+    // Lock-free seqlock read: retry on concurrent publish so consumers never observe a torn mix
+    // of frame N and frame N+1 across levels/bands/tone/onset.
+    for _ in 0..8 {
+        let s1 = PUBLISH_SEQ.load(Ordering::Acquire);
+        if s1 & 1 != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let live = LIVE.load(Ordering::Relaxed);
+        if !live {
+            std::sync::atomic::fence(Ordering::Acquire);
+            if PUBLISH_SEQ.load(Ordering::Relaxed) == s1 {
+                return None;
+            }
+            continue;
+        }
         let mut levels = [0f32; REGIONS];
         for (l, bits) in levels.iter_mut().zip(LEVEL_BITS.iter()) {
             *l = f32::from_bits(bits.load(Ordering::Relaxed));
@@ -233,16 +250,27 @@ pub fn signal() -> Option<Signal> {
         for (b, bits) in bands.iter_mut().zip(BAND_BITS.iter()) {
             *b = f32::from_bits(bits.load(Ordering::Relaxed));
         }
-        Signal {
+        let sig = Signal {
             levels,
             bands,
             tone: f32::from_bits(TONE_BITS.load(Ordering::Relaxed)),
             onset: f32::from_bits(ONSET_BITS.load(Ordering::Relaxed)),
+        };
+        std::sync::atomic::fence(Ordering::Acquire);
+        if PUBLISH_SEQ.load(Ordering::Relaxed) == s1 {
+            return Some(sig);
         }
-    })
+    }
+    None
 }
 
 fn publish(sig: Signal, live: bool) {
+    // Advance to odd sequence number, emit Release fence so readers see the write window, store
+    // all fields, then publish the next even sequence number with Release ordering.
+    let seq = PUBLISH_SEQ.load(Ordering::Relaxed);
+    let writing = seq.wrapping_add(1) | 1;
+    PUBLISH_SEQ.store(writing, Ordering::Relaxed);
+    std::sync::atomic::fence(Ordering::Release);
     for (l, bits) in sig.levels.iter().zip(LEVEL_BITS.iter()) {
         bits.store(l.to_bits(), Ordering::Relaxed);
     }
@@ -251,7 +279,8 @@ fn publish(sig: Signal, live: bool) {
     }
     TONE_BITS.store(sig.tone.to_bits(), Ordering::Relaxed);
     ONSET_BITS.store(sig.onset.to_bits(), Ordering::Relaxed);
-    LIVE.store(live, Ordering::Release);
+    LIVE.store(live, Ordering::Relaxed);
+    PUBLISH_SEQ.store(writing.wrapping_add(1), Ordering::Release);
 }
 
 /// The analyser loop — PLATFORM-NEUTRAL. Drain PCM through the [`Sampler`] seam, decimate toward
@@ -333,6 +362,9 @@ fn run(mut my_gen: u64, mut source: String) {
 /// across calls so no samples are dropped at tick boundaries. `factor == 1` is a plain append.
 fn decimate_into(carry: &mut Vec<f32>, chunk: &[f32], factor: usize, out: &mut Vec<f32>) {
     if factor <= 1 {
+        if !carry.is_empty() {
+            out.append(carry);
+        }
         out.extend_from_slice(chunk);
         return;
     }
@@ -1338,9 +1370,9 @@ mod tests {
                 let mut st = Loudness::new();
                 let sig = analyze(&ring, rate, dt, &mut st); // must not panic
                 for lvl in sig.levels {
-                    prop_assert!(lvl.is_nan() || (0.0..=1.0).contains(&lvl), "level out of bounds: {lvl}");
+                    prop_assert!(lvl.is_finite() && (0.0..=1.0).contains(&lvl), "level out of bounds or non-finite: {lvl}");
                 }
-                prop_assert!(sig.tone.is_nan() || (0.0..=1.0).contains(&sig.tone), "tone out of bounds: {}", sig.tone);
+                prop_assert!(sig.tone.is_finite() && (0.0..=1.0).contains(&sig.tone), "tone out of bounds or non-finite: {}", sig.tone);
             }
         }
     }
@@ -1421,4 +1453,30 @@ mod tests {
         assert!(s2.tone.is_finite());
     }
 
+
+    #[test]
+    fn decimate_into_is_chunk_boundary_invariant() {
+        let pcm: Vec<f32> = (0..1200).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let mut whole_carry = Vec::new();
+        let mut whole_out = Vec::new();
+        decimate_into(&mut whole_carry, &pcm, 3, &mut whole_out);
+
+        // Split the exact same PCM stream at irregular prime chunk boundaries.
+        let mut split_carry = Vec::new();
+        let mut split_out = Vec::new();
+        let mut pos = 0;
+        let sizes = [1usize, 2, 5, 7, 13, 29, 64, 101];
+        let mut k = 0;
+        while pos < pcm.len() {
+            let step = sizes[k % sizes.len()].min(pcm.len() - pos);
+            decimate_into(&mut split_carry, &pcm[pos..pos + step], 3, &mut split_out);
+            pos += step;
+            k += 1;
+        }
+        assert_eq!(whole_out.len(), split_out.len());
+        for (a, b) in whole_out.iter().zip(split_out.iter()) {
+            assert!((a - b).abs() < 1e-6, "chunk-split decimation mismatch: {a} vs {b}");
+        }
+        assert_eq!(whole_carry, split_carry);
+    }
 }

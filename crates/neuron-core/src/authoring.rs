@@ -661,10 +661,10 @@ fn build_volume(p: &str) -> Action {
     } else if mic && amt.starts_with('=') {
         Action::MicGainSet {
             device,
-            pct: amt.trim_start_matches('=').parse::<f32>().unwrap_or(0.0),
+            pct: amt.trim_start_matches('=').parse::<f32>().ok().filter(|v| v.is_finite()).unwrap_or(0.0),
         }
     } else {
-        let delta = amt.trim_start_matches('+').parse::<f32>().unwrap_or(0.0);
+        let delta = amt.trim_start_matches('+').parse::<f32>().ok().filter(|v| v.is_finite()).unwrap_or(0.0);
         if mic {
             Action::MicGain {
                 device,
@@ -716,7 +716,7 @@ fn parse_lighting_edit(p: &str) -> Option<crate::action::LightingLayerOp> {
             let (i, params) = tail.split_once(char::is_whitespace)?;
             let params = params.split([',', ' ']).filter(|s| !s.is_empty()).map(|kv| {
                 let (k, v) = kv.split_once('=')?;
-                Some((k.to_string(), v.parse::<f32>().ok()?))
+                Some((k.to_string(), v.parse::<f32>().ok().filter(|n| n.is_finite())?))
             }).collect::<Option<std::collections::BTreeMap<_, _>>>()?;
             (!params.is_empty()).then_some(Edit::Params { index: index(i)?, params })
         }
@@ -953,7 +953,7 @@ pub fn validate_action(id: &str, param: &str) -> Result<(), String> {
                 }
             } else {
                 match amt.trim_start_matches('+').parse::<f32>() {
-                    Ok(v) if v != 0.0 => Ok(()),
+                    Ok(v) if v.is_finite() && v != 0.0 => Ok(()),
                     _ => Err("volume: +4 / -4 to step, or 'dial' to slide".into()),
                 }
             }
@@ -1469,7 +1469,7 @@ pub fn add_rule_in(
     let layer = hypershift.then_some("hypershift");
     reject_disallowed_left_click(&trigger, layer)?;
     let mut rules = try_load_rules_in(store)?;
-    if let Some(existing) = rules.iter_mut().find(|r| r.trigger == trigger && r.layer.is_some() == hypershift) {
+    if let Some(existing) = rules.iter_mut().find(|r| r.trigger == trigger && r.layer.as_deref() == layer) {
         existing.action = action;
         existing.pass_through = pass_through;
         let n = rules.len();
@@ -3956,5 +3956,31 @@ mod tests {
 
     fn cwd_guard() -> super::TestRoot {
         super::test_run_root()
+    }
+
+    #[test]
+    fn validate_action_rejects_non_finite_volume() {
+        assert!(validate_action("volume", "NaN").is_err());
+        assert!(validate_action("volume", "inf").is_err());
+        assert!(validate_action("volume", "-inf").is_err());
+        assert!(validate_action("volume", "+4").is_ok());
+    }
+
+    #[test]
+    fn add_rule_in_hypershift_does_not_clobber_plate_layer() {
+        let _g = cwd_guard();
+        let store = BindStore::Every;
+        let trigger = Trigger::Input { page: 0x09, usage: 4, pid: Some(crate::registry::CanonicalPid::of(0x00A8)) };
+        let mut plate_rule = Rule::new(trigger.clone(), Action::Key { key: "a".into() });
+        plate_rule.layer = Some("plate:12-button".into());
+        save_rules_in(&store, &[plate_rule]).expect("seed plate rule");
+
+        let outcome = add_rule_in(&store, trigger.clone(), Action::Key { key: "b".into() }, true, false)
+            .expect("add hypershift rule");
+        assert!(matches!(outcome, AddOutcome::Added(2)));
+        let loaded = try_load_rules_in(&store).expect("reload rules");
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.iter().any(|r| r.layer.as_deref() == Some("plate:12-button")));
+        assert!(loaded.iter().any(|r| r.layer.as_deref() == Some("hypershift")));
     }
 }

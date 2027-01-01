@@ -64,6 +64,7 @@ impl Pattern for Life {
     }
 
     fn field(&mut self, rows: u8, cols: u8, t: f32) -> Field {
+        let t = super::safe_time_f32(t);
         let (events, missed, _) = crate::capture::key_observations_since(&mut self.cursor);
         if missed > 0 {
             self.sim.input_gap();

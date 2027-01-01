@@ -35,8 +35,12 @@ pub fn exec(
     }
     let out = req.to_buf();
     t.set_feature(&out).ok()?;
-    for i in 0..40 {
-        std::thread::sleep(Duration::from_millis(8));
+    let sync = t.is_synchronous();
+    let polls = if sync { 2 } else { 40 };
+    for i in 0..polls {
+        if !sync {
+            std::thread::sleep(Duration::from_millis(8));
+        }
         let mut b = [0u8; BUF_LEN];
         if t.get_feature(&mut b).is_ok_and(|n| n >= BUF_LEN) {
             if let Some(status) = razer_reply_status(&b, tid, class, id) {

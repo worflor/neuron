@@ -274,7 +274,7 @@ mod tests {
 
         // With 8-bit quantization, error is bounded
         assert!(
-            max_err < 1.0,
+            max_err < 0.05,
             "max roundtrip error = {max_err} (should be small for smooth signal)"
         );
     }
@@ -303,7 +303,7 @@ mod tests {
         }
 
         // Linear ramp should be nearly perfect (linear mode)
-        assert!(max_err < 0.5, "ramp roundtrip error = {max_err}");
+        assert!(max_err < 0.02, "ramp roundtrip error = {max_err}");
     }
 
     #[test]
@@ -355,10 +355,10 @@ mod tests {
         let decoded = decode(&packet);
         let dec_energy: f64 = decoded.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
 
-        // Energy should be within 50% (quantization loses some)
+        // Energy should be preserved within +/-10%
         let ratio = dec_energy / orig_energy;
         assert!(
-            ratio > 0.5 && ratio < 2.0,
+            ratio > 0.90 && ratio < 1.10,
             "energy ratio = {ratio} (should be ~1.0)"
         );
     }
