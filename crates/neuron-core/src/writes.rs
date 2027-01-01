@@ -540,9 +540,7 @@ pub fn set_dpi_stages(
     store: Store,
     cause: crate::dpi_origin::Cause,
 ) -> Result<()> {
-    if writes_paused() {
-        bail!("device writes are paused");
-    }
+    crate::safety::gate_write(crate::safety::WriteClass::HardwareConfig, Some(d.def.vendor_id))?;
     // HARDWARE-PROVEN (Naga V2 Pro, 2026-06): SET 0x04/0x06 write + 0x04/0x86 read-back verified
     // live — wrote a 3-stage [400/800/1600] change and the user's real 2-stage [800/30000] back,
     // both round-tripped. Opcode is OpenRazer-confirmed (razer_chroma_misc_set_dpi_stages, PR#1138).
@@ -1582,7 +1580,12 @@ pub fn ensure_custody_at(d: &Device, tx: u8) -> Option<u8> {
         _ => None,
     };
     if let Some(mode) = want {
-        let _ = d.exec_dynamic_tx(tx, CLASS_DEVICE_MODE, ID_DEVICE_MODE_SET, 0x02, &[mode, 0x00]);
+        let class = if mode == NORMAL_MODE {
+            crate::safety::WriteClass::BlackoutOrRelease
+        } else {
+            crate::safety::WriteClass::HardwareConfig
+        };
+        let _ = d.exec_classed_tx(tx, CLASS_DEVICE_MODE, ID_DEVICE_MODE_SET, 0x02, &[mode, 0x00], class);
     }
     prior
 }

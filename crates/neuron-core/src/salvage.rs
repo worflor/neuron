@@ -677,9 +677,16 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     // this step widens (or narrows) to the destination's true permissions, not just restricts.
     // On Windows this carries the readonly flag. Best-effort — a metadata hiccup must not fail
     // the save.
-    if let Ok(meta) = std::fs::metadata(path) {
-        if let Err(e) = std::fs::set_permissions(&tmp, meta.permissions()) {
-            eprintln!("neuron: could not carry {}'s permissions onto the new write ({e})", path.display());
+    // On Unix, match the existing regular file's mode bits (never following symlinks, which could
+    // widen 0600 temp permissions). On Windows, ReplaceFileW preserves the destination's ACL and
+    // attributes directly; copying a readonly attribute onto `tmp` would make ReplaceFileW fail
+    // with ERROR_ACCESS_DENIED and prevent cleanup of `tmp`.
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.file_type().is_symlink() {
+            if let Err(e) = std::fs::set_permissions(&tmp, meta.permissions()) {
+                eprintln!("neuron: could not carry {}'s permissions onto the new write ({e})", path.display());
+            }
         }
     }
     #[cfg(windows)]
@@ -796,9 +803,13 @@ fn publish_replace_windows(tmp: &Path, dest: &Path) -> std::io::Result<()> {
             std::thread::sleep(Duration::from_millis(25));
             continue;
         }
-        // 1176/1177 may already have removed the destination. Preserve the complete replacement for
-        // manual recovery if the bounded repair budget somehow expires; deleting it would lose both.
-        if !dest_may_be_removed {
+        // 1176/1177 may already have removed the destination. If we ran out of retries and `dest`
+        // is already gone, try one final plain rename before preserving `tmp` for manual recovery.
+        if dest_may_be_removed {
+            if std::fs::symlink_metadata(dest).is_err() && std::fs::rename(tmp, dest).is_ok() {
+                return Ok(());
+            }
+        } else {
             let _ = std::fs::remove_file(tmp);
         }
         return Err(err);

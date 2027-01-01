@@ -437,7 +437,8 @@ fn parse_num(b: &[u8], i: &mut usize) -> Option<Json> {
         if !matches!(b.get(*i), Some(b'0'..=b'9')) { return None; }
         while matches!(b.get(*i), Some(b'0'..=b'9')) { *i += 1; }
     }
-    std::str::from_utf8(&b[start..*i]).ok()?.parse().ok().map(Json::Num)
+    let n: f64 = std::str::from_utf8(&b[start..*i]).ok()?.parse().ok()?;
+    n.is_finite().then_some(Json::Num(n))
 }
 
 fn json_get<'a>(v: &'a Json, key: &str) -> Option<&'a Json> {

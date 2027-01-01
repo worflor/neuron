@@ -356,7 +356,7 @@ mod properties {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(64))]
+        #![proptest_config(ProptestConfig { cases: 64, failure_persistence: None, ..ProptestConfig::default() })]
 
         /// Wire + compact wire round-trip preserves dimensions, block modes, contiguous starts,
         /// and compact encoding never exceeds full wire size.
@@ -380,8 +380,11 @@ mod properties {
                 prop_assert_eq!(&orig.seed2, &got.seed2);
                 prop_assert_eq!(&orig.pair_rms, &got.pair_rms);
             }
+            // Wire format stores K/G coefficients in f32 (truncating from f64), so decoded
+            // samples can drift proportionally to magnitude over a block; check relative+abs bound.
             for (a, b) in orig_decoded.iter().zip(full_decoded.iter()) {
-                prop_assert!((a - b).abs() < 1e-4, "full wire decode drifted: {a} vs {b}");
+                let tol = 1e-3 + 2e-4 * a.abs().max(b.abs());
+                prop_assert!((a - b).abs() < tol, "full wire decode drifted: {a} vs {b} (tol={tol})");
             }
 
             let compact = to_wire_compact(&packet);
@@ -516,8 +519,8 @@ mod properties {
                 rms_sum += single.rms;
             }
             prop_assert!((all.mean_rms - rms_sum / pairs as f64).abs() < 1e-10);
-            let s1 = &z_c[..pairs];
-            let s2 = &z_c[pairs..2 * pairs];
+            let s2 = &z_c[..pairs];
+            let s1 = &z_c[pairs..2 * pairs];
             let pred = predict::predict_all(s1, s2, &all.k, &all.g, t - 2);
             let mut into = vec![Complex64::new(0.0, 0.0); (t - 2) * pairs];
             predict::predict_all_into(s1, s2, &all.k, &all.g, t - 2, &mut into);

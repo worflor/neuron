@@ -197,8 +197,14 @@ pub fn gate_write(class: WriteClass, vid: Option<u16>) -> anyhow::Result<()> {
 }
 
 pub fn set_state(state: SafetyState) {
-    set_input_armed(state.input_armed);
-    set_writes_paused(state.writes_paused);
+    if state.writes_paused {
+        // Close write admission immediately before waiting on any input disarm transition.
+        set_writes_paused(true);
+        set_input_armed(state.input_armed);
+    } else {
+        set_input_armed(state.input_armed);
+        set_writes_paused(false);
+    }
 }
 
 #[must_use]

@@ -1114,7 +1114,7 @@ mod tests {
         let setter_err = dev.exec_dynamic(0x00, 0x7F, 0x02, &[]);
         assert!(setter_err.is_err(), "setter 0x7F must fail closed when writes are paused");
         // Getter (id = 0x80 >= 0x80) must NOT be blocked by writes_paused (reaches transport).
-        let getter_res = dev.exec_dynamic(0x00, 0x81, 0x02, &[]);
+        let getter_res = dev.exec_dynamic(0x00, 0x80, 0x02, &[]);
         assert!(
             getter_res.is_ok()
                 || !getter_res.as_ref().unwrap_err().to_string().contains("paused"),

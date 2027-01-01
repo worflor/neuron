@@ -709,11 +709,12 @@ fn eval_curve(curve: &HapsCurve, local_t: f32, note_len: f32) -> f32 {
         if sample_t >= at && sample_t <= bt {
             let av = finite_or_zero(a.m_value);
             let bv = finite_or_zero(b.m_value);
-            let dt = bt - at;
-            if dt <= 1e-6 {
+            let dt_f64 = f64::from(bt) - f64::from(at);
+            if dt_f64 <= 1e-6 {
                 return bv;
             }
-            let u = ((sample_t - at) / dt).clamp(0.0, 1.0);
+            let u = ((f64::from(sample_t) - f64::from(at)) / dt_f64).clamp(0.0, 1.0) as f32;
+            let dt = dt_f64 as f32;
             if let (Some(m0), Some(m1)) = (a.m_out_slope, b.m_in_slope) {
                 if m0.is_finite() && m1.is_finite() {
                     let u2 = u * u;

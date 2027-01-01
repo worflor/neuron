@@ -189,6 +189,9 @@ pub fn ask(t: &dyn Transport, g: &Getter, tx: u8, window: Duration) -> Outcome {
     let mut stale = [0u8; BUF_LEN];
     let stale_len = t.get_feature(&mut stale).unwrap_or(0);
     let mut req = Report::command(tx, g.class, g.id, g.size);
+    if g.args.len() > req.args.len() {
+        return Outcome::Error { message: "getter args exceed report body".into() };
+    }
     req.args[..g.args.len()].copy_from_slice(g.args);
     let request = req.to_buf();
     if let Err(e) = t.set_feature(&request) {

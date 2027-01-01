@@ -761,7 +761,12 @@ pub fn flush_blocking(timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     let store_lock = prefs_store();
     let cv = prefs_cv();
+    let cur_path = resolved_prefs_path();
+    let cur_gen = PREFS_GEN.load(Ordering::Acquire);
     let mut store = store_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !store.loaded || store.path != cur_path || store.gen != cur_gen {
+        return true;
+    }
     let target_path = store.path.clone();
     let target_gen = store.gen;
     let target_rev = store.desired_rev;
@@ -790,14 +795,13 @@ pub fn flush_blocking(timeout: Duration) -> bool {
             return false;
         }
     }
-    if store.path == target_path
+    if target_rev == 0 {
+        return true;
+    }
+    store.path == target_path
         && store.gen == target_gen
         && PREFS_GEN.load(Ordering::Acquire) == target_gen
-    {
-        store.persisted_rev >= target_rev
-    } else {
-        true
-    }
+        && store.persisted_rev >= target_rev
 }
 
 /// Latest background persistence error, if any (cleared on the next successful flush).
@@ -2111,7 +2115,9 @@ pub fn refresh_lighting_snapshot() {
             store.current = snap;
             store.desired_rev = 0;
             store.persisted_rev = 0;
+            store.failed_rev = 0;
             store.pending = None;
+            store.last_error = None;
         }
     }
 }

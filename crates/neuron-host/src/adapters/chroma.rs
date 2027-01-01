@@ -811,9 +811,12 @@ fn parse_grid(v: &serde_json::Value) -> Option<Vec<Vec<u32>>> {
     }
     if arr[0].is_array() {
         let mut cell_count = 0usize;
+        let mut max_cols = 0usize;
         for row in arr {
-            cell_count = cell_count.checked_add(row.as_array()?.len())?;
-            if cell_count > MAX_GRID_CELLS {
+            let row_len = row.as_array()?.len();
+            max_cols = max_cols.max(row_len);
+            cell_count = cell_count.checked_add(row_len)?;
+            if cell_count > MAX_GRID_CELLS || arr.len().checked_mul(max_cols)? > MAX_GRID_CELLS {
                 return None;
             }
         }

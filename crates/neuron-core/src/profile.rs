@@ -340,7 +340,7 @@ impl Profile {
             }
             let id = DELETE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let temp = sidecar.with_extension(format!("toml.deleting-{}-{id}", std::process::id()));
-            if temp.exists() {
+            if path_present(&temp).map_err(|e| format!("{}: {e}", temp.display()))? {
                 return Err(format!("refusing to overwrite staged rules {}", temp.display()));
             }
             std::fs::rename(&sidecar, &temp)
@@ -393,7 +393,7 @@ impl Profile {
             if Self::file_key(n) == from_key {
                 return true;
             }
-            !Self::path(n).exists() && !Self::rules_path(n).exists()
+            !path_present(&Self::path(n)).unwrap_or(true) && !path_present(&Self::rules_path(n)).unwrap_or(true)
         })?;
         if Self::file_key(&target) == from_key {
             // same file (a case-only or punctuation-only edit): rewrite the display name in place.

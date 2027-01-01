@@ -354,6 +354,7 @@ impl WsStream {
                         // (RFC 6455 §5.4) whether or not FIN is set — a lone FIN+continuation
                         // would otherwise be returned as a complete message assembled out of
                         // thin air, which is precisely what this guard exists to prevent.
+                        self.reset_partial();
                         return Err(io::Error::new(
                             ErrorKind::InvalidData,
                             "continuation frame with no message to continue",
@@ -419,8 +420,16 @@ impl WsStream {
                     let pong = encode_frame(0xA, &payload, mask);
                     self.sock.write_all(&pong)?;
                 }
-                // pong (0xA) and anything reserved — obs sends none of these meaningfully.
-                _ => {}
+                // pong (0xA): legal unsolicited control frame; keep reading.
+                0xA => {}
+                // RFC 6455 §5.2 forbids reserved data/control opcodes (0x3..=0x7, 0xB..=0xF).
+                _ => {
+                    self.reset_partial();
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!("reserved WebSocket opcode 0x{opcode:x}"),
+                    ));
+                }
             }
         }
     }

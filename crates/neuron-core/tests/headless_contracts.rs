@@ -347,11 +347,21 @@ proptest! {
             );
         }
 
-        // Invariant 4: to_rules -> from_rules round-trip preserves resolved actions and order
-        let rebuilt = Engine::from_rules(engine.to_rules());
+        // Invariant 4: to_rules -> from_rules round-trip preserves base + layer actions and order
+        let mut rebuilt = Engine::from_rules(engine.to_rules());
+        let mut orig = Engine::from_rules(rules);
         let rebuilt_actions: Vec<_> = rebuilt.resolve(&trigger).into_iter().map(|r| r.action.clone()).collect();
-        let orig_actions: Vec<_> = Engine::from_rules(rules).resolve(&trigger).into_iter().map(|r| r.action.clone()).collect();
+        let orig_actions: Vec<_> = orig.resolve(&trigger).into_iter().map(|r| r.action.clone()).collect();
         prop_assert_eq!(rebuilt_actions, orig_actions);
+        for layer_name in ["hypershift", "fn_layer", "media"] {
+            rebuilt.hold(layer_name);
+            orig.hold(layer_name);
+            let r_act: Vec<_> = rebuilt.resolve(&trigger).into_iter().map(|r| r.action.clone()).collect();
+            let o_act: Vec<_> = orig.resolve(&trigger).into_iter().map(|r| r.action.clone()).collect();
+            prop_assert_eq!(r_act, o_act);
+            rebuilt.release(layer_name);
+            orig.release(layer_name);
+        }
     }
 
     /// Hostile ZIP/XML/UTF-16 fuzzing of `import_synapse3` and `import_mapping_log`:
@@ -436,7 +446,7 @@ fn executable_safety_contracts_across_public_entry_points() {
         safety::set_writes_paused(true);
         assert!(dev.exec_dynamic(0x00, 0x04, 0x02, &[0x00, 0x00]).is_err());
         assert!(dev.release_custody().is_err());
-        let getter = dev.exec_dynamic(0x00, 0x81, 0x02, &[]);
+        let getter = dev.exec_dynamic(0x00, 0x80, 0x02, &[]);
         assert!(
             getter.is_ok() || !getter.as_ref().unwrap_err().to_string().contains("paused"),
             "getter must not be rejected by writes_paused: {getter:?}"

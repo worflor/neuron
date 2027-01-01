@@ -364,7 +364,11 @@ impl Params {
     /// Read a toggle knob (or `default` if unset) — true at/above 0.5.
     #[must_use]
     pub fn bool(&self, key: &str, default: bool) -> bool {
-        self.0.get(key).map_or(default, |v| *v >= 0.5)
+        self.0
+            .get(key)
+            .copied()
+            .filter(|v| v.is_finite())
+            .map_or(default, |v| v >= 0.5)
     }
 
     /// Set a knob value.

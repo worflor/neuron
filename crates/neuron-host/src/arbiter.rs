@@ -908,6 +908,9 @@ impl Arbiter {
                 };
             // `sane_alpha`, not a bare clamp: clamp passes NaN through, and a NaN here would slip
             // past the floor check below (NaN <= x is false) straight into the per-channel blend.
+            if !alpha.is_finite() {
+                continue;
+            }
             let alpha = sane_alpha(alpha);
             if alpha <= MIN_VISIBLE_ALPHA {
                 if clear_uncovered {

@@ -909,7 +909,7 @@ impl ReconnectBackoff {
 
     fn on_connect_failure(&mut self) -> Duration {
         let wait = self.current;
-        self.current = (self.current * 2).min(self.max);
+        self.current = self.current.saturating_mul(2).min(self.max);
         wait
     }
 
@@ -941,7 +941,7 @@ fn obs_run(
     );
     while !stop.load(Ordering::Acquire) {
         // "127.0.0.1:4455" -> host header "127.0.0.1".
-        let host_hdr = addr.split(':').next().unwrap_or("localhost");
+        let host_hdr = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
         if let Ok(ws) = WsStream::connect_interruptible(addr, host_hdr, "/", stop) {
             let started = Instant::now();
             obs_session(ws, password, rx, host, stop, connected);

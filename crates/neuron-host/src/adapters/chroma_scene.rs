@@ -661,6 +661,9 @@ impl Scene {
             *a = self.last_change[i].is_some_and(|c| t_ms.saturating_sub(c) < self.cfg.settle_ms);
         }
 
+        if frame.is_empty() {
+            return;
+        }
         let mut sorted: Vec<Rgb> = frame.clone();
         sorted.sort_unstable();
         let mut best = (sorted[0], 0usize);

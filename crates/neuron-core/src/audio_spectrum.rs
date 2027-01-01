@@ -268,7 +268,7 @@ fn publish(sig: Signal, live: bool) {
     // Advance to odd sequence number, emit Release fence so readers see the write window, store
     // all fields, then publish the next even sequence number with Release ordering.
     let seq = PUBLISH_SEQ.load(Ordering::Relaxed);
-    let writing = (seq + 1) | 1;
+    let writing = seq.wrapping_add(1) | 1;
     PUBLISH_SEQ.store(writing, Ordering::Relaxed);
     std::sync::atomic::fence(Ordering::Release);
     for (l, bits) in sig.levels.iter().zip(LEVEL_BITS.iter()) {
@@ -362,6 +362,9 @@ fn run(mut my_gen: u64, mut source: String) {
 /// across calls so no samples are dropped at tick boundaries. `factor == 1` is a plain append.
 fn decimate_into(carry: &mut Vec<f32>, chunk: &[f32], factor: usize, out: &mut Vec<f32>) {
     if factor <= 1 {
+        if !carry.is_empty() {
+            out.append(carry);
+        }
         out.extend_from_slice(chunk);
         return;
     }

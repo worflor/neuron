@@ -661,10 +661,10 @@ fn build_volume(p: &str) -> Action {
     } else if mic && amt.starts_with('=') {
         Action::MicGainSet {
             device,
-            pct: amt.trim_start_matches('=').parse::<f32>().unwrap_or(0.0),
+            pct: amt.trim_start_matches('=').parse::<f32>().ok().filter(|v| v.is_finite()).unwrap_or(0.0),
         }
     } else {
-        let delta = amt.trim_start_matches('+').parse::<f32>().unwrap_or(0.0);
+        let delta = amt.trim_start_matches('+').parse::<f32>().ok().filter(|v| v.is_finite()).unwrap_or(0.0);
         if mic {
             Action::MicGain {
                 device,
@@ -716,7 +716,7 @@ fn parse_lighting_edit(p: &str) -> Option<crate::action::LightingLayerOp> {
             let (i, params) = tail.split_once(char::is_whitespace)?;
             let params = params.split([',', ' ']).filter(|s| !s.is_empty()).map(|kv| {
                 let (k, v) = kv.split_once('=')?;
-                Some((k.to_string(), v.parse::<f32>().ok()?))
+                Some((k.to_string(), v.parse::<f32>().ok().filter(|n| n.is_finite())?))
             }).collect::<Option<std::collections::BTreeMap<_, _>>>()?;
             (!params.is_empty()).then_some(Edit::Params { index: index(i)?, params })
         }

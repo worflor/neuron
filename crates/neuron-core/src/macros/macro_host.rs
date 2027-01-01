@@ -1183,11 +1183,9 @@ impl MacroHost {
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
             let shared = Arc::clone(&s.shared);
-            shared
-                .pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(rid, tx);
+            if !shared.try_insert_pending(rid, tx) {
+                return Err("sidecar pipe broken".into());
+            }
             let sent = s.send(&json!({
                 "t": "prepare_register",
                 "rid": rid,
@@ -1239,11 +1237,9 @@ impl MacroHost {
             let s = lane_session_mut(&mut g, mode).unwrap();
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
-            shared
-                .pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(rid, tx);
+            if !shared.try_insert_pending(rid, tx) {
+                return Err("sidecar pipe broke while committing macro".into());
+            }
             let sent = s.send(&json!({"t": "commit_register", "rid": rid, "token": token}));
             (rx, rid, sent)
         };
@@ -1591,9 +1587,9 @@ impl MacroHost {
                 process,
             });
         let (tx, rx) = channel();
-        session.shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(1, tx);
-        let result = if self.send_fire(&mut session, &frame) == FireSend::Sent {
+        let result = if session.shared.try_insert_pending(1, tx)
+            && self.send_fire(&mut session, &frame) == FireSend::Sent
+        {
             rx.recv_timeout(timeout)
         } else {
             Err(RecvTimeoutError::Disconnected)
@@ -2173,10 +2169,28 @@ impl MacroHost {
                                 seed_option_defaults(&id, &options);
                             }
                             Err(e) => {
-                                g.failed_startup.insert(id.clone(), src);
+                                g.options.remove(&id);
+                                // Only quarantine actual macro load errors on a live lane;
+                                // never quarantine healthy edited source when the lane pipe died.
+                                let still_live = lane_session(g, mode)
+                                    .map(|s| {
+                                        let st = s.shared.state.lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        st.warm && !st.dead
+                                    })
+                                    .unwrap_or(false);
+                                if still_live {
+                                    g.failed_startup.insert(id.clone(), src);
+                                }
                                 self.push_log_line(format!("[macro] '{id}' did not load: {e}"));
                                 continue;
                             }
+                        }
+                    }
+                    let old_mode = g.modes.get(&id).copied();
+                    if let Some(prev) = old_mode.filter(|&m| m != mode) {
+                        if let Some(old_s) = lane_session_mut(g, prev) {
+                            let _ = old_s.send(&json!({"t": "unregister", "id": id}));
                         }
                     }
                     g.failed_startup.remove(&id);
@@ -2222,11 +2236,9 @@ impl MacroHost {
         let (tx, rx) = channel();
         let shared = Arc::clone(&s.shared);
         let writer = s.writer.clone();
-        shared
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(rid, tx);
+        if !shared.try_insert_pending(rid, tx) {
+            return Err("sidecar registration pipe failed".into());
+        }
         if !s.send(&json!({
             "t": "register",
             "rid": rid,
@@ -2347,10 +2359,12 @@ impl MacroHost {
             for (id, src, generation) in registrations {
                 let rid = sess.shared.next_rid.fetch_add(1, Ordering::Relaxed);
                 let (tx, rx) = channel();
-                sess.shared.pending
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(rid, tx);
+                if !sess.shared.try_insert_pending(rid, tx) {
+                    lane_breaker_mut(g, mode).record_crash();
+                    sess.process.terminate();
+                    sess.shared.mark_dead();
+                    return Err(format!("{} macro sidecar registration pipe failed", mode.label()));
+                }
                 if !sess.send(&json!({
                     "t": "register", "rid": rid, "id": id, "source": src, "generation": generation,
                 })) {
@@ -2818,23 +2832,22 @@ fn run_cross_invoke(
         let shared = Arc::clone(&s.shared);
         if wait {
             let (tx, rx) = channel();
-            shared
-                .pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(rid, tx);
-            let sent = host.send_fire(s, &json!({
-                "t": "fire",
-                "rid": rid,
-                "id": target,
-                "generation": generation,
-                "ctx": ctx,
-                "options": options,
-                "mock": mock,
-                "authorized": authorized,
-                "arm_generation": arm_generation,
-            }));
-            (Some(rx), shared, rid, sent)
+            if !shared.try_insert_pending(rid, tx) {
+                (None, shared, rid, FireSend::Dead)
+            } else {
+                let sent = host.send_fire(s, &json!({
+                    "t": "fire",
+                    "rid": rid,
+                    "id": target,
+                    "generation": generation,
+                    "ctx": ctx,
+                    "options": options,
+                    "mock": mock,
+                    "authorized": authorized,
+                    "arm_generation": arm_generation,
+                }));
+                (Some(rx), shared, rid, sent)
+            }
         } else {
             let sent = host.send_fire(s, &json!({
                 "t": "fire",
