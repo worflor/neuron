@@ -180,6 +180,11 @@ fn lighting_session_lifecycle_and_atomic_rollback_contract() {
     let snap = session.latest_sim_snapshot().expect("snapshot after tick");
     assert_eq!(snap.layer_fields.len(), 2);
     // Disabled overlay must emit zero/black while enabled base emits non-zero.
+    match snap.layer_fields[0].1.as_ref() {
+        Field::Scalar(c) => assert!(c.iter().any(|x| x.intensity > 0.0), "enabled base must emit non-zero"),
+        Field::Color(c) => assert!(c.iter().any(|x| *x != Rgb::BLACK), "enabled base must emit non-black"),
+        Field::Emissive(c) => assert!(c.iter().any(|x| *x != [0.0; 3]), "enabled base must emit non-zero"),
+    }
     match snap.layer_fields[1].1.as_ref() {
         Field::Scalar(c) => assert!(c.iter().all(|x| x.intensity == 0.0)),
         Field::Color(c) => assert!(c.iter().all(|x| *x == Rgb::BLACK)),
@@ -342,9 +347,11 @@ proptest! {
             );
         }
 
-        // Invariant 4: to_rules -> from_rules round-trip preserves base resolution
+        // Invariant 4: to_rules -> from_rules round-trip preserves resolved actions and order
         let rebuilt = Engine::from_rules(engine.to_rules());
-        prop_assert_eq!(rebuilt.resolve(&trigger).len(), Engine::from_rules(rules).resolve(&trigger).len());
+        let rebuilt_actions: Vec<_> = rebuilt.resolve(&trigger).into_iter().map(|r| r.action.clone()).collect();
+        let orig_actions: Vec<_> = Engine::from_rules(rules).resolve(&trigger).into_iter().map(|r| r.action.clone()).collect();
+        prop_assert_eq!(rebuilt_actions, orig_actions);
     }
 
     /// Hostile ZIP/XML/UTF-16 fuzzing of `import_synapse3` and `import_mapping_log`:
@@ -410,17 +417,31 @@ fn executable_safety_contracts_across_public_entry_points() {
         .clone();
     let dev = Device::with_transport(razer_def.clone(), 0x0221, Box::new(SilentSyncTransport));
 
+    struct PauseGuard(bool);
+    impl Drop for PauseGuard {
+        fn drop(&mut self) {
+            safety::set_writes_paused(self.0);
+        }
+    }
+    struct PolicyGuard;
+    impl Drop for PolicyGuard {
+        fn drop(&mut self) {
+            set_session_workplace_policy(WorkplacePolicy::default());
+        }
+    }
+
     // Contract 1: Emergency pause blocks setters (id < 0x80) and release_custody, allows getters.
-    let prev_paused = safety::writes_paused();
-    safety::set_writes_paused(true);
-    assert!(dev.exec_dynamic(0x00, 0x04, 0x02, &[0x00, 0x00]).is_err());
-    assert!(dev.release_custody().is_err());
-    let getter = dev.exec_dynamic(0x00, 0x81, 0x02, &[]);
-    assert!(
-        getter.is_ok() || !getter.as_ref().unwrap_err().to_string().contains("paused"),
-        "getter must not be rejected by writes_paused: {getter:?}"
-    );
-    safety::set_writes_paused(prev_paused);
+    {
+        let _pause = PauseGuard(safety::writes_paused());
+        safety::set_writes_paused(true);
+        assert!(dev.exec_dynamic(0x00, 0x04, 0x02, &[0x00, 0x00]).is_err());
+        assert!(dev.release_custody().is_err());
+        let getter = dev.exec_dynamic(0x00, 0x81, 0x02, &[]);
+        assert!(
+            getter.is_ok() || !getter.as_ref().unwrap_err().to_string().contains("paused"),
+            "getter must not be rejected by writes_paused: {getter:?}"
+        );
+    }
 
     // Contract 2: Unknown dialect fails closed on custody release (zero bytes emitted).
     let mut bad_def = razer_def;
@@ -429,16 +450,19 @@ fn executable_safety_contracts_across_public_entry_points() {
     assert!(bad_dev.release_custody().is_err());
 
     // Contract 3: Workplace policy survives hostile external archive parsing intact.
-    let mut strict = WorkplacePolicy::enterprise_restricted();
-    strict.allow_lighting = false;
-    strict.vid_policy = VidPolicy::AllowList(vec![0x1532]);
-    set_session_workplace_policy(strict);
-    let _ = import_synapse3(b"PK\x03\x04hostile-payload");
-    assert!(safety::gate_write(WriteClass::HardwareConfig, Some(0x1532)).is_err());
-    assert!(safety::gate_write(WriteClass::Lighting, Some(0x1532)).is_err());
-    assert!(safety::gate_write(WriteClass::Lighting, Some(0x046D)).is_err());
-    assert!(safety::gate_write(WriteClass::BlackoutOrRelease, Some(0x1532)).is_ok());
-    set_session_workplace_policy(WorkplacePolicy::default());
+    {
+        let _policy = PolicyGuard;
+        let mut strict = WorkplacePolicy::enterprise_restricted();
+        strict.allow_lighting = true;
+        strict.vid_policy = VidPolicy::AllowList(vec![0x1532]);
+        set_session_workplace_policy(strict);
+        let _ = import_synapse3(b"PK\x03\x04hostile-payload");
+        assert!(safety::gate_write(WriteClass::HardwareConfig, Some(0x1532)).is_err());
+        assert!(safety::gate_write(WriteClass::Lighting, Some(0x1532)).is_ok());
+        // With allow_lighting=true, 0x046D is blocked specifically by VidPolicy::AllowList.
+        assert!(safety::gate_write(WriteClass::Lighting, Some(0x046D)).is_err());
+        assert!(safety::gate_write(WriteClass::BlackoutOrRelease, Some(0x1532)).is_ok());
+    }
 
     // Contract 4: Every accepted key-down has a deterministic release path on stand-down.
     let mut ic = Interceptor::new();
@@ -468,9 +492,16 @@ fn accelerated_lifecycle_endurance_and_fault_recovery_500_cycles() {
     use neuron::intercept::{Interceptor, KeyOut, Remap};
     use neuron::salvage::atomic_write;
 
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
     let dir = std::env::temp_dir().join(format!("neuron_endurance_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create endurance dir");
+    let _dir_guard = TempDirGuard(dir.clone());
     let cfg_path = dir.join("state.toml");
     let blocked_path = dir.join("obstructed.toml");
     std::fs::create_dir_all(&blocked_path).expect("obstruct target with directory");

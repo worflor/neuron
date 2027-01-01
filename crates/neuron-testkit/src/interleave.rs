@@ -455,24 +455,24 @@ mod tests {
         struct WriterModel {
             paused: bool,
             stop: bool,
-            writes_after_stop: usize,
             writer_exited: bool,
         }
 
+        // Verifies termination liveness: a writer parked on `paused` must always wake and exit
+        // when `stop` becomes true (matching `wait_while(guard, |s| s.pause > 0 && !s.stop)`).
         let schedules = explore_interleavings(
             2,
             usize::MAX,
             || WriterModel {
                 paused: false,
                 stop: false,
-                writes_after_stop: 0,
                 writer_exited: false,
             },
             |st, tid, pc| match (tid, pc) {
                 // Thread 0: controller pauses, then stops (without unpausing!)
                 (0, 0) => { st.paused = true; StepOutcome::Continue }
                 (0, 1) => { st.stop = true; StepOutcome::Done }
-                // Thread 1: writer tick loop
+                // Thread 1: writer tick loop checking stop before parking on pause
                 (1, 0) | (1, 1) => {
                     if st.stop {
                         st.writer_exited = true;
@@ -482,9 +482,6 @@ mod tests {
                         // Must wake when stop becomes true, never stay blocked forever!
                         return StepOutcome::Blocked;
                     }
-                    if st.stop {
-                        st.writes_after_stop += 1;
-                    }
                     StepOutcome::Continue
                 }
                 (1, 2) => {
@@ -493,9 +490,7 @@ mod tests {
                 }
                 _ => StepOutcome::Done,
             },
-            |st, trace| {
-                assert_eq!(st.writes_after_stop, 0, "write after stop under {trace:?}");
-            },
+            |_st, _trace| {},
             |st, trace| {
                 assert!(st.writer_exited, "writer failed to exit under {trace:?}");
             },

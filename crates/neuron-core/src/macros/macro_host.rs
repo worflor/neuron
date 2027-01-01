@@ -1361,7 +1361,9 @@ impl MacroHost {
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
             let shared = Arc::clone(&s.shared);
-            shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(rid, tx);
+            if !shared.try_insert_pending(rid, tx) {
+                return Err("sidecar pipe broken".into());
+            }
             let ok = s.send(&json!({
                 "t": "check", "rid": rid, "source": source, "mode": mode_name
             }));
@@ -1407,7 +1409,9 @@ impl MacroHost {
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
             let shared = Arc::clone(&s.shared);
-            shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(rid, tx);
+            if !shared.try_insert_pending(rid, tx) {
+                return Err(host_err("sidecar pipe broken"));
+            }
             let ok = s.send(&json!({"t": "parse", "rid": rid, "source": source}));
             (rx, shared, rid, ok)
         };
@@ -1941,7 +1945,9 @@ impl MacroHost {
             let rid = s.shared.next_rid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel();
             let shared = Arc::clone(&s.shared);
-            shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(rid, tx);
+            if !shared.try_insert_pending(rid, tx) {
+                return Err("macro sidecar pipe broken".into());
+            }
             let sent = self.send_fire(s, &json!({
                 "t": "fire", "rid": rid, "id": id, "generation": generation,
                 "ctx": ctx_json(&transform_ctx, armed), "options": load_option_values(id),

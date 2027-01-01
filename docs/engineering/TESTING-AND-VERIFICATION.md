@@ -76,7 +76,7 @@ Individual subsystem tests do not prove compositional recovery when multiple fai
 
 | Lane | Config | Purpose |
 |---|---|---|
-| **Local / Runner Policy** | `.config/nextest.toml`, `validate.ps1` | Process-per-test isolation, `slow-timeout = 10s` (hard kill `30s`), `leak-timeout = 500ms`, `retries = 0`, JUnit XML, `gui-display`/`py-sidecar` test groups. |
+| **Local / Runner Policy** | `.config/nextest.toml`, `validate.ps1` | Process-per-test isolation (`[profile.ci]`: `slow-timeout = 10s`, hard kill `30s`, `leak-timeout = 500ms`, `retries = 0`), JUnit XML, `gui-display`/`py-sidecar` test groups. |
 | **PR Gate** | `.github/workflows/ci.yml` | Least-privilege `permissions: contents: read`; path-based `gate` job; Windows + Linux `validate.ps1` (Linux runs under `xvfb-run -a` with `NEURON_REQUIRE_GUI=1` so the full dual-theme GUI suite executes); PR `clippy` (`-D warnings`) + `cargo-deny`. |
 | **Nightly Deep Lane** | `.github/workflows/nightly.yml` | `PROPTEST_CASES=1000` across `engram`, `neuron-host --lib`, `neuron --lib`, and core contract suites; `cargo deny` + `cargo audit --deny warnings`; feature matrix checks; observational `nightly-miri` job. |
 | **Release Gate** | `.github/workflows/release.yml` | Full validation, signed updates, provenance attestation, and observational `budget_lane` resource-footprint checks. |

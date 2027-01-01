@@ -302,11 +302,18 @@ fn compositional_multi_fault_disconnect_obstruction_and_emergency_pause() -> Res
     ensure!(std::fs::read_to_string(&good_cfg)? == "ok = true\n");
 
     // 4. Emergency write pause blocks writes while healthy recovery works once unpaused
-    let prev = neuron::safety::writes_paused();
-    neuron::safety::set_writes_paused(true);
+    struct PauseGuard(bool);
+    impl Drop for PauseGuard {
+        fn drop(&mut self) {
+            neuron::safety::set_writes_paused(self.0);
+        }
+    }
     let dev_ok = Device::with_transport(def, 0x0221, control(&board));
-    ensure!(dev_ok.exec_dynamic(0x00, 0x04, 0x02, &[0, 0]).is_err(), "paused write must fail");
-    neuron::safety::set_writes_paused(prev);
+    {
+        let _pause = PauseGuard(neuron::safety::writes_paused());
+        neuron::safety::set_writes_paused(true);
+        ensure!(dev_ok.exec_dynamic(0x00, 0x04, 0x02, &[0, 0]).is_err(), "paused write must fail");
+    }
 
     // 5. After faults clear, healthy getter succeeds cleanly
     ensure!(dev_ok.exec_dynamic(0x00, 0x81, 0x02, &[]).is_ok(), "recovered device must answer");

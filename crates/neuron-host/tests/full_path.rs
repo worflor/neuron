@@ -107,10 +107,10 @@ fn wire_bytes_to_device_frames_with_clean_fallback() {
     }
 }
 
-/// Compositional fault-injection & accelerated lifecycle endurance (1,000 deterministic cycles):
-/// Cycles surface attach/detach, external OpenRGB/session claims, TTL expiry, emergency pause
-/// (undeclare/redeclare), and rapid disconnect/reconnects. Asserts zero leaked layers, zero
-/// leaked surfaces, stale handles cannot mutate new sessions, and exact `next_expiry()` quiescence.
+/// Accelerated Arbiter lifecycle endurance (1,000 deterministic cycles):
+/// Cycles surface attach/detach, session claims, TTL expiry, undeclare/redeclare teardown,
+/// and rapid disconnect/reconnects. Asserts zero leaked layers, zero leaked surfaces,
+/// stale handles cannot mutate new sessions, and exact `next_expiry()` quiescence.
 #[test]
 fn accelerated_host_lifecycle_endurance_1000_cycles() {
     use neuron_host::arbiter::{Arbiter, Lease};

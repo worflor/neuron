@@ -56,7 +56,7 @@ use bus::Bus;
 /// transport policy only covers its own `cfg(test)` build, and this crate's bridge links it as a
 /// plain dependency (see neuron-core/src/transport.rs). Leaked deliberately: the denial is
 /// process-lifetime; a hardware probe opts back in with `transport::allow_real_hardware()`.
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 #[ctor::ctor]
 fn deny_hardware_for_all_tests() {
     std::mem::forget(neuron::transport::deny_hardware());

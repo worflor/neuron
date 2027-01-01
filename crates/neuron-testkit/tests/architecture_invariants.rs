@@ -31,21 +31,45 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Count top-level / module-level `static` declarations outside `#[cfg(test)]` blocks.
+/// Count top-level / module-level `static` declarations outside `#[cfg(test)]` items/modules.
+/// Tracks brace depth for each `#[cfg(test)]` item so production statics appearing later in the
+/// same file are never silently skipped.
 fn count_non_test_statics(src_dir: &Path) -> usize {
     let mut files = Vec::new();
     collect_rs_files(src_dir, &mut files);
     let mut total = 0usize;
     for file in files {
         let Ok(text) = fs::read_to_string(&file) else { continue };
-        let mut in_test_mod = false;
+        let mut pending_cfg_test = false;
+        let mut test_brace_depth: usize = 0;
         for line in text.lines() {
             let trimmed = line.trim();
-            if trimmed == "#[cfg(test)]" {
-                in_test_mod = true;
+            if trimmed.starts_with("//") {
                 continue;
             }
-            if in_test_mod {
+            if test_brace_depth > 0 {
+                let opens = trimmed.bytes().filter(|&b| b == b'{').count();
+                let closes = trimmed.bytes().filter(|&b| b == b'}').count();
+                test_brace_depth = test_brace_depth.saturating_add(opens).saturating_sub(closes);
+                continue;
+            }
+            if trimmed.starts_with("#[cfg(test)]") {
+                pending_cfg_test = true;
+                continue;
+            }
+            if pending_cfg_test {
+                if trimmed.is_empty() || trimmed.starts_with("#[") {
+                    continue;
+                }
+                let opens = trimmed.bytes().filter(|&b| b == b'{').count();
+                let closes = trimmed.bytes().filter(|&b| b == b'}').count();
+                if opens > 0 {
+                    test_brace_depth = opens.saturating_sub(closes);
+                    pending_cfg_test = false;
+                } else if trimmed.ends_with(';') {
+                    // Single-statement `#[cfg(test)]` item (e.g. `static`, `use`, `mod foo;`).
+                    pending_cfg_test = false;
+                }
                 continue;
             }
             if trimmed.starts_with("static ")
@@ -92,7 +116,7 @@ fn integration_test_binary_budget_ratchet() {
     }
 }
 
-/// Keep `neuron-host` pure and global-state-free (<= 5 non-test module-level statics),
+/// Keep `neuron-host` minimal in global state (<= 9 non-test module-level statics),
 /// and ratchet `neuron-core` and `neuron-app` so mutable singleton count can only go down.
 #[test]
 fn global_static_ratchet() {
@@ -114,7 +138,9 @@ fn global_static_ratchet() {
     );
 }
 
-/// Every GitHub Actions workflow must explicitly declare top-level `permissions:` (least privilege).
+/// Every GitHub Actions workflow must explicitly declare a least-privilege top-level `permissions:`
+/// block (rejecting `write-all` or top-level `write` scopes; jobs needing elevated scopes must
+/// declare them narrowly on that job).
 #[test]
 fn ci_workflows_declare_explicit_permissions() {
     let wf_dir = repo_root().join(".github/workflows");
@@ -124,13 +150,39 @@ fn ci_workflows_declare_explicit_permissions() {
             continue;
         }
         let text = fs::read_to_string(&path).expect("read workflow");
-        let has_top_level_permissions = text
-            .lines()
-            .any(|l| l.starts_with("permissions:"));
+        let lines: Vec<&str> = text.lines().collect();
+        let perm_idx = lines.iter().position(|l| l.starts_with("permissions:"));
+        let Some(idx) = perm_idx else {
+            panic!(
+                "{} must declare a top-level `permissions:` block (least-privilege CI invariant)",
+                path.display()
+            );
+        };
+        let header_val = lines[idx]["permissions:".len()..].trim();
         assert!(
-            has_top_level_permissions,
-            "{} must declare a top-level `permissions:` block (least-privilege CI invariant)",
+            !header_val.contains("write-all"),
+            "{} must not grant top-level `permissions: write-all`",
             path.display()
         );
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if header_val.is_empty() && matches!(file_name, "ci.yml" | "nightly.yml") {
+            for &sub in &lines[idx + 1..] {
+                if !sub.starts_with(' ') && !sub.trim().is_empty() && !sub.trim_start().starts_with('#') {
+                    break;
+                }
+                let trimmed = sub.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if let Some((_, val)) = trimmed.split_once(':') {
+                    let v = val.split('#').next().unwrap_or("").trim();
+                    assert!(
+                        matches!(v, "read" | "none"),
+                        "{} top-level permissions must be read/none (found `{trimmed}`)",
+                        path.display()
+                    );
+                }
+            }
+        }
     }
 }

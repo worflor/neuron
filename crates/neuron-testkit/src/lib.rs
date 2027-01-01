@@ -14,7 +14,7 @@
 //! those recordings, and generators that only
 //! explore the space the real protocol grammar admits.
 //!
-//! Includes [`harness`] (hermetic [`HeadlessEnv`] / [`IsolatedRunRoot`]), [`compat`] &
+//! Includes [`harness`] (hermetic [`HeadlessEnv`] / [`IsolatedRunRoot`]), [`interleave`] (deterministic interleaving explorer), [`compat`] &
 //! [`compat_bus`] (recorded protocol replay), [`census`] & [`budget`] (Windows leak/footprint
 //! gates), [`atlas_extract`], and [`tape`] — the ChromaTape format (a sampled recording of the native Chroma
 //! shared-memory sections while a real game paints) and its decoder. The reference tape in

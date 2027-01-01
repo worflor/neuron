@@ -748,6 +748,7 @@ fn publish_replace_windows(tmp: &Path, dest: &Path) -> std::io::Result<()> {
                 | ERROR_UNABLE_TO_MOVE_REPLACEMENT_2
         ))
     };
+    let mut dest_may_be_removed = false;
     for attempt in 0..RETRIES {
         let ok = unsafe {
             ReplaceFileW(
@@ -763,6 +764,12 @@ fn publish_replace_windows(tmp: &Path, dest: &Path) -> std::io::Result<()> {
             return Ok(());
         }
         let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT | ERROR_UNABLE_TO_MOVE_REPLACEMENT_2)
+        ) {
+            dest_may_be_removed = true;
+        }
         if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
             // destination vanished between the exists() check and here — nothing left to preserve,
             // so a plain rename finishes the publish. ReplaceFileW can also leave this exact state
@@ -774,7 +781,10 @@ fn publish_replace_windows(tmp: &Path, dest: &Path) -> std::io::Result<()> {
                     continue;
                 }
                 Err(rename_err) => {
-                    let _ = std::fs::remove_file(tmp);
+                    // Never delete `tmp` if an earlier 1176/1177 may already have removed `dest`.
+                    if !dest_may_be_removed {
+                        let _ = std::fs::remove_file(tmp);
+                    }
                     return Err(rename_err);
                 }
             }
@@ -788,10 +798,7 @@ fn publish_replace_windows(tmp: &Path, dest: &Path) -> std::io::Result<()> {
         }
         // 1176/1177 may already have removed the destination. Preserve the complete replacement for
         // manual recovery if the bounded repair budget somehow expires; deleting it would lose both.
-        if !matches!(
-            err.raw_os_error(),
-            Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT | ERROR_UNABLE_TO_MOVE_REPLACEMENT_2)
-        ) {
+        if !dest_may_be_removed {
             let _ = std::fs::remove_file(tmp);
         }
         return Err(err);
